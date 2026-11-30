@@ -1,0 +1,960 @@
+[
+  {
+    "name": "unknown",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source",
+      "unknown": true
+    }
+  },
+  {
+    "name": "route-case",
+    "declaration": {
+      "route": "Import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "route-separator",
+    "declaration": {
+      "route": "../import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "folder-dot",
+    "declaration": {
+      "route": "import",
+      "folder": "Good.type",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "folder-path",
+    "declaration": {
+      "route": "import",
+      "folder": "Good/type",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "folder-empty",
+    "declaration": {
+      "route": "import",
+      "folder": "",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "folder-long",
+    "declaration": {
+      "route": "import",
+      "folder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "pattern",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": ".*"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "text-limit",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 201
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "empty-limit",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 0
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "duplicate-param",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "file",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "missing-string",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "missing-key"
+    }
+  },
+  {
+    "name": "detail-count",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        },
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        },
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "enum-too-many",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "key-0": "lecture",
+            "key-1": "lecture",
+            "key-2": "lecture",
+            "key-3": "lecture",
+            "key-4": "lecture",
+            "key-5": "lecture",
+            "key-6": "lecture",
+            "key-7": "lecture",
+            "key-8": "lecture",
+            "key-9": "lecture",
+            "key-10": "lecture",
+            "key-11": "lecture",
+            "key-12": "lecture",
+            "key-13": "lecture",
+            "key-14": "lecture",
+            "key-15": "lecture",
+            "key-16": "lecture"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "enum-invalid",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "../bad": "lecture"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "range-order",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            8,
+            7
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "range-limit",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            1000001
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "negative",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            -1,
+            2
+          ],
+          "label": "number"
+        }
+      ],
+      "label": "source"
+    }
+  },
+  {
+    "name": "unknown-detail",
+    "declaration": {
+      "route": "import",
+      "folder": "Goodtype",
+      "version": {
+        "param": "v",
+        "value": "1"
+      },
+      "file": {
+        "param": "file",
+        "pattern": "hex16-pdf"
+      },
+      "group": {
+        "param": "course",
+        "maxLength": 200
+      },
+      "groupTitle": {
+        "param": "courseTitle",
+        "maxLength": 200
+      },
+      "title": {
+        "param": "title",
+        "maxLength": 200
+      },
+      "details": [
+        {
+          "param": "category",
+          "enum": {
+            "lecture": "lecture",
+            "exercise": "exercise",
+            "solution": "solution",
+            "exam": "exam",
+            "other": "other"
+          }
+        },
+        {
+          "param": "item",
+          "integer": [
+            0,
+            9999
+          ],
+          "label": "number",
+          "extra": true
+        }
+      ],
+      "label": "source"
+    }
+  }
+]

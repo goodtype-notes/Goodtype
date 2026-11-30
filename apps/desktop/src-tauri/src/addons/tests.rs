@@ -1064,6 +1064,7 @@ fn catalog_exposes_only_frontend_metadata() {
             { "id": "engineering-shapes", "kind": "content", "i18nPrefix": "addons.engineeringShapes" },
             { "id": "study-templates", "kind": "content", "i18nPrefix": "addons.studyTemplates" },
             { "id": "connectors", "kind": "objects", "i18nPrefix": "addons.connectors" },
+            {"id": catalog::OPAL_HANDOFF.id, "kind":"content", "i18nPrefix":"handoff"},
         ])
     );
 }
@@ -1257,6 +1258,7 @@ fn dismiss_leaves_pending_or_reserved_jobs_intact() {
     for activity in [
         Activity::AwaitingApproval {
             approval: Approval {
+                handoff_folder: None,
                 token: "token".into(),
                 version: VERSION.into(),
                 permissions: vec![],

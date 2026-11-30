@@ -17,36 +17,156 @@
   ],
   "if": { "properties": { "transport": { "const": "content" } } },
   "then": {
-    "required": ["contents"],
-    "not": { "required": ["entrypoint"] },
+    "required": [
+      "contents"
+    ],
+    "not": {
+      "required": [
+        "entrypoint"
+      ]
+    },
     "properties": {
-      "permissions": { "maxItems": 0 },
-      "commands": { "maxItems": 0 },
-      "tools": { "maxItems": 0 },
-      "settings": { "maxItems": 0 }
-    }
+      "permissions": {
+        "maxItems": 1,
+        "items": {
+          "const": "handoff-folder"
+        }
+      },
+      "commands": {
+        "maxItems": 0
+      },
+      "tools": {
+        "maxItems": 0
+      },
+      "settings": {
+        "maxItems": 0
+      }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "contents": {
+              "required": [
+                "handoffs"
+              ],
+              "properties": {
+                "handoffs": {
+                  "minItems": 1
+                }
+              }
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "requires"
+          ],
+          "properties": {
+            "requires": {
+              "contains": {
+                "const": "link-handoff-v0"
+              }
+            },
+            "permissions": {
+              "const": [
+                "handoff-folder"
+              ]
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "permissions": {
+              "maxItems": 0
+            }
+          }
+        }
+      }
+    ]
   },
   "else": {
     "allOf": [
-    {
-      "if": { "required": ["wasm"] },
-      "then": {
-        "required": ["requires"],
-        "properties": {
-          "requires": { "contains": { "const": "wasm-v0" } },
-          "transport": { "const": "stdio-jsonrpc" }
+      {
+        "if": {
+          "required": [
+            "wasm"
+          ]
+        },
+        "then": {
+          "required": [
+            "requires"
+          ],
+          "properties": {
+            "requires": {
+              "contains": {
+                "const": "wasm-v0"
+              }
+            },
+            "transport": {
+              "const": "stdio-jsonrpc"
+            }
+          }
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "target": {
+              "const": "wasm32-goodtype-v0"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "wasm"
+          ],
+          "not": {
+            "required": [
+              "entrypoint"
+            ]
+          }
+        },
+        "else": {
+          "required": [
+            "entrypoint"
+          ]
         }
       }
-    },{
-      "if": { "properties": { "target": { "const": "wasm32-goodtype-v0" } } },
-      "then": { "required": ["wasm"], "not": { "required": ["entrypoint"] } },
-      "else": { "required": ["entrypoint"] }
-    }],
-    "not": { "required": ["contents"] },
+    ],
+    "not": {
+      "required": [
+        "contents"
+      ]
+    },
     "anyOf": [
-      { "properties": { "commands": { "minItems": 1 } } },
-      { "required": ["tools"], "properties": { "tools": { "minItems": 1 } } }
-    ]
+      {
+        "properties": {
+          "commands": {
+            "minItems": 1
+          }
+        }
+      },
+      {
+        "required": [
+          "tools"
+        ],
+        "properties": {
+          "tools": {
+            "minItems": 1
+          }
+        }
+      }
+    ],
+    "properties": {
+      "permissions": {
+        "items": {
+          "not": {
+            "const": "handoff-folder"
+          }
+        }
+      }
+    }
   },
   "allOf": [
     {
@@ -107,23 +227,134 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "shapes": { "allOf": [{ "$ref": "#/$defs/contentFiles" }, { "items": { "pattern": "^content/shapes/" } }] },
-        "templates": { "allOf": [{ "$ref": "#/$defs/contentFiles" }, { "items": { "pattern": "^content/templates/" } }] },
-        "palettes": { "allOf": [{ "$ref": "#/$defs/contentFiles" }, { "items": { "pattern": "^content/palettes/" } }] },
-        "themes": { "allOf": [{ "$ref": "#/$defs/contentFiles" }, { "items": { "pattern": "^content/themes/" } }] },
+        "shapes": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/contentFiles"
+            },
+            {
+              "items": {
+                "pattern": "^content/shapes/"
+              }
+            }
+          ]
+        },
+        "templates": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/contentFiles"
+            },
+            {
+              "items": {
+                "pattern": "^content/templates/"
+              }
+            }
+          ]
+        },
+        "palettes": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/contentFiles"
+            },
+            {
+              "items": {
+                "pattern": "^content/palettes/"
+              }
+            }
+          ]
+        },
+        "themes": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/contentFiles"
+            },
+            {
+              "items": {
+                "pattern": "^content/themes/"
+              }
+            }
+          ]
+        },
         "typstPackages": {
           "type": "array",
           "maxItems": 16,
           "uniqueItems": true,
-          "items": { "type": "string", "pattern": "^content/typst/preview/[^/]+/[0-9]+[.][0-9]+[.][0-9]+(?![\\s\\S])" }
+          "items": {
+            "type": "string",
+            "pattern": "^content/typst/preview/[^/]+/[0-9]+[.][0-9]+[.][0-9]+(?![\\s\\S])"
+          }
+        },
+        "handoffs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^content/handoffs/[^/\\\\]+[.]json$"
+          }
         }
       },
       "anyOf": [
-        { "required": ["shapes"], "properties": { "shapes": { "minItems": 1 } } },
-        { "required": ["templates"], "properties": { "templates": { "minItems": 1 } } },
-        { "required": ["palettes"], "properties": { "palettes": { "minItems": 1 } } },
-        { "required": ["themes"], "properties": { "themes": { "minItems": 1 } } },
-        { "required": ["typstPackages"], "properties": { "typstPackages": { "minItems": 1 } } }
+        {
+          "required": [
+            "shapes"
+          ],
+          "properties": {
+            "shapes": {
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "templates"
+          ],
+          "properties": {
+            "templates": {
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "palettes"
+          ],
+          "properties": {
+            "palettes": {
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "themes"
+          ],
+          "properties": {
+            "themes": {
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "typstPackages"
+          ],
+          "properties": {
+            "typstPackages": {
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "handoffs"
+          ],
+          "properties": {
+            "handoffs": {
+              "minItems": 1
+            }
+          }
+        }
       ]
     },
     "permissions": {
@@ -137,7 +368,8 @@
           "add-page-objects",
           "read-pages",
           "own-objects",
-          "react-to-changes"
+          "react-to-changes",
+          "handoff-folder"
         ]
       },
       "uniqueItems": true
@@ -547,6 +779,208 @@
         },
         "default": {
           "type": "number"
+        }
+      }
+    },
+    "handoffDeclaration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route",
+        "folder",
+        "version",
+        "file",
+        "group",
+        "label"
+      ],
+      "properties": {
+        "route": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "maxLength": 48
+        },
+        "folder": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9 _-]{1,48}$"
+        },
+        "version": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "param",
+            "value"
+          ],
+          "properties": {
+            "param": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "minLength": 1,
+              "maxLength": 48
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          }
+        },
+        "file": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "param",
+            "pattern"
+          ],
+          "properties": {
+            "param": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "minLength": 1,
+              "maxLength": 48
+            },
+            "pattern": {
+              "const": "hex16-pdf"
+            }
+          }
+        },
+        "group": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "param",
+            "maxLength"
+          ],
+          "properties": {
+            "param": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "minLength": 1,
+              "maxLength": 48
+            },
+            "maxLength": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          }
+        },
+        "groupTitle": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "param",
+            "maxLength"
+          ],
+          "properties": {
+            "param": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "minLength": 1,
+              "maxLength": 48
+            },
+            "maxLength": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          }
+        },
+        "title": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "param",
+            "maxLength"
+          ],
+          "properties": {
+            "param": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "minLength": 1,
+              "maxLength": 48
+            },
+            "maxLength": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          }
+        },
+        "label": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "maxLength": 48
+        },
+        "details": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "param",
+                  "enum"
+                ],
+                "properties": {
+                  "param": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]+$",
+                    "minLength": 1,
+                    "maxLength": 48
+                  },
+                  "enum": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "maxProperties": 16,
+                    "propertyNames": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                      "maxLength": 48
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                      "maxLength": 48
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "param",
+                  "integer",
+                  "label"
+                ],
+                "properties": {
+                  "param": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]+$",
+                    "minLength": 1,
+                    "maxLength": 48
+                  },
+                  "integer": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1000000
+                    }
+                  },
+                  "label": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                    "maxLength": 48
+                  }
+                }
+              }
+            ]
+          }
         }
       }
     }

@@ -108,6 +108,7 @@ pub(super) static CATALOG: &[&Addon] = &[
     &ENGINEERING,
     &STUDY,
     &CONNECTORS,
+    &OPAL_HANDOFF,
 ];
 
 /// Connectors between parts (ADR 0046): one `connect` tool, re-routing as a reaction and
@@ -182,5 +183,29 @@ pub(super) static STUDY: Addon = Addon {
 impl Addon {
     pub(super) fn allows_path_edit(&self, command: &str) -> bool {
         self.id == CONNECTORS.id && command == "change-routing"
+    }
+}
+
+pub(super) static OPAL_HANDOFF: Addon = Addon {
+    id: "opal-handoff",
+    legacy: None,
+    en: ("OPAL Redesign handoff", ""),
+    de: ("OPAL-Redesign-\u{dc}bergabe", ""),
+    i18n_prefix: "handoff",
+    name: "",
+    package: "goodtype-opal-handoff",
+    repository: "/goodtype-notes/Goodtype-OPAL-Handoff",
+    public_key: None,
+    pinned: None,
+    contribution_surfaces: &[],
+    kind: Kind::Content,
+};
+impl Addon {
+    pub(super) fn approved_handoff_route(&self) -> Option<&'static str> {
+        if self.id == OPAL_HANDOFF.id {
+            Some("import")
+        } else {
+            None
+        }
     }
 }

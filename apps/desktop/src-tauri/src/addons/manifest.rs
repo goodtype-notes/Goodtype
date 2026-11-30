@@ -12,6 +12,7 @@ const MAX_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum Permission {
+    HandoffFolder,
     PickedImportFile,
     DerivedImportArtwork,
     PublishImportBatch,
@@ -198,6 +199,8 @@ pub(super) struct Strings {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Manifest {
+    #[serde(skip)]
+    pub handoff_folder: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -242,6 +245,7 @@ pub(super) enum Error {
 
 pub(super) fn supported_feature(feature: &str) -> bool {
     [
+        "link-handoff-v0",
         "end-caps",
         "group-stretch",
         "path-edit-v0",
@@ -300,6 +304,7 @@ impl Addon {
             }
             Kind::Recognize { .. } => &[SelectedInk, AddPageObjects],
             Kind::Objects { permissions, .. } => permissions,
+            Kind::Content if self.approved_handoff_route().is_some() => &[HandoffFolder],
             Kind::Content => &[],
         }
     }
@@ -354,6 +359,7 @@ impl Addon {
                 vec![]
             },
             entrypoint: (!self.is_content()).then(|| self.executable()),
+            handoff_folder: None,
             contents: None,
             transport: if self.is_content() {
                 Transport::Content
@@ -571,7 +577,11 @@ pub(super) fn parse(bytes: &[u8], addon: &Addon, version: &str) -> Result<Manife
             !ceiling.permissions.contains(permission) || !permissions.insert(permission)
         })
         || if addon.is_content() {
-            shape.get("entrypoint").is_some()
+            shape
+                .get("contents")
+                .and_then(|c| c.get("handoffs"))
+                .is_some_and(|v| v.as_array().is_none_or(|a| a.len() != 1))
+                || shape.get("entrypoint").is_some()
                 || !manifest.commands.is_empty()
                 || !manifest
                     .contents
@@ -582,6 +592,16 @@ pub(super) fn parse(bytes: &[u8], addon: &Addon, version: &str) -> Result<Manife
                 || manifest.commands.len() > 16
                 || (manifest.commands.is_empty() && manifest.tools.is_empty())
         }
+        || (addon.is_content()
+            && manifest.contents.as_ref().is_some_and(|c| {
+                let handoff = !c.handoffs.is_empty();
+                handoff != manifest.permissions.contains(&Permission::HandoffFolder)
+                    || (handoff && !manifest.requires.iter().any(|f| f == "link-handoff-v0"))
+                    || manifest
+                        .permissions
+                        .iter()
+                        .any(|p| *p != Permission::HandoffFolder)
+            }))
         || manifest.tools.len() > 8
         || (!manifest.tools.is_empty() && !permissions.contains(&Permission::OwnObjects))
         || manifest.tools.iter().any(|tool| {
@@ -714,7 +734,13 @@ pub(super) fn load(
     match fs::symlink_metadata(&file) {
         Ok(_) => {
             let bytes = read_bounded(&file, MAX_BYTES).map_err(|_| Error::Invalid)?;
-            let declaration = parse(&bytes, addon, version)?;
+            let mut declaration = parse(&bytes, addon, version)?;
+            if let Some(contents) = &declaration.contents {
+                declaration.handoff_folder =
+                    super::handoffs::load(addon, path, &declaration.strings, &contents.handoffs)
+                        .map_err(|_| Error::Invalid)?
+                        .map(|s| s.declaration.folder);
+            }
             if declaration.target != inventory.target {
                 return Err(Error::Invalid);
             }
@@ -737,6 +763,42 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    #[test]
+    fn handoff_pack_manifest_fixture_roundtrip_and_permission_contract() {
+        let bytes = include_bytes!(
+            "../../../../../fixtures/addon-handoff/opal-handoff/goodtype-addon.json"
+        );
+        let value: Value = serde_json::from_slice(bytes).unwrap();
+        let addon = CATALOG
+            .iter()
+            .find(|a| a.id == value["id"].as_str().unwrap())
+            .unwrap();
+        let parsed = parse(bytes, addon, "0.1.0").unwrap();
+        let round = serde_json::to_vec(&parsed).unwrap();
+        assert!(parse(&round, addon, "0.1.0").is_ok());
+        for key in ["permissions", "requires"] {
+            let mut invalid = value.clone();
+            invalid[key] = json!([]);
+            assert!(parse(&serde_json::to_vec(&invalid).unwrap(), addon, "0.1.0").is_err());
+        }
+        let mut invalid = value.clone();
+        invalid["contents"]["handoffs"] = json!(["../escape.json"]);
+        assert!(parse(&serde_json::to_vec(&invalid).unwrap(), addon, "0.1.0").is_err());
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../../../formats/addon-manifest-v1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["properties"]["contents"]["properties"]["handoffs"]["maxItems"],
+            1
+        );
+        assert!(
+            schema["properties"]["permissions"]["items"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("handoff-folder"))
+        );
+    }
     #[test]
     fn wasm_manifest_requires_a_valid_profile_and_explicit_gate() {
         let addon = &catalog::CONNECTORS;

@@ -27,6 +27,7 @@ pub(crate) mod content;
 pub(crate) mod contributions;
 pub(crate) mod details;
 pub(crate) mod export;
+pub(crate) mod handoffs;
 pub(crate) mod import;
 pub(crate) mod manager;
 mod manifest;
@@ -1269,6 +1270,8 @@ pub enum InstallProblem {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Approval {
+    #[serde(rename = "handoffFolder")]
+    handoff_folder: Option<String>,
     token: String,
     version: String,
     permissions: Vec<manifest::Permission>,

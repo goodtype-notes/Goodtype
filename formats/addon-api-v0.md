@@ -473,15 +473,16 @@ can retain valid completed results after cancellation.
 ## Content packs
 
 Content packs use the same signed ZIP, staged install, activation and rollback as
-other addons. They omit `entrypoint` and supply empty `permissions`, `commands`
-and `settings`. No executable probe or addon process runs. Debug builds can
+other addons. They omit `entrypoint` and supply empty `commands` and `settings`.
+Their permissions are empty except for `handoff-folder`, which is permitted
+only with a `link-handoff-v0` handoff contribution. No executable probe or addon process runs. Debug builds can
 load a local folder for a catalog-known content addon. Registry releases use
 `content-update.json` and `content-update.json.sig` beside the ZIP. The
 descriptor uses the release archive and source fields without importer version
 fields and with an empty `decoderCommit`.
 
 `contents` is an object with optional `shapes`, `templates`, `palettes`,
-`themes` and `typstPackages` arrays. At least one must be nonempty. JSON
+`themes`, `typstPackages` and `handoffs` arrays. At least one must be nonempty. JSON
 contributions live at `content/<kind>/<file>.json` with at most 32 files per
 kind and 1 MiB per file. The entire ZIP expands to at most 16 MiB. JSON rejects
 unknown fields and duplicate keys. Labels and search keywords refer to the
@@ -525,10 +526,50 @@ manifest's English and German string tables.
   regular local Typst packages first, then app-owned offline copies, then
   downloads when allowed. Offline copies support saved labels after addon removal.
 
+## Declarative link handoffs (`link-handoff-v0`)
+
+Content packs MAY declare exactly one `contents.handoffs` file under
+`content/handoffs/<file>.json`, at most 16 KiB. They MUST require
+`link-handoff-v0` and request `handoff-folder`; this is the only permission a
+content pack may request, and only together with a handoff. There is no addon
+process or direct filesystem, registry, network or OS-link capability.
+
+The handoff is a closed JSON object with `route`, `folder`, `version`, `file`,
+`group`, optional `groupTitle` and `title`, optional `details`, and `label`.
+`route` is a catalog-approved kebab-case identifier, unique among enabled,
+compatible addons. The first owner retains the route; a conflicting addon is
+unavailable with a visible reason. `folder` is one Downloads subfolder, 1?48
+ASCII characters from `[A-Za-z0-9 _-]`, with no dots or separators.
+`version` is `{param,value}`; `file` is `{param,pattern}` with the sole supported
+pattern `hex16-pdf` (`^[0-9a-f]{16}\.pdf$`). Addon-defined regexes and paths are
+forbidden. Text rules are `{param,maxLength}`, with limits from 1 through 200;
+`group` is required in a link, while missing display titles use host fallbacks.
+A trailing `.pdf`, case-insensitive, is stripped for display.
+
+Up to four optional details are `{param,enum:{value:stringKey}}` (at most 16
+identifier values) or `{param,integer:[min,max],label:stringKey}` with
+`0 <= min <= max <= 1000000`. Labels MUST exist in both manifest string tables,
+be plain text with no interpolation tokens, and are rendered without evaluation.
+Integer details render as their localized label followed by the formatted number.
+All parameter names are unique. Links are at most 2000 characters; duplicate
+known parameters and invalid values are rejected, unknown parameters ignored.
+
+The host registers `goodtype://` only while a compatible enabled owner exists,
+never overwriting or deleting foreign registration. Pipe forwarding remains
+per-user and rejects remote clients. Reads use one handle whose final path is
+validated against the canonical folder, bounded PDF bytes and magic checks,
+blocking workers and a 60-second deadline. A link only creates an expiring,
+bounded proposal. The user confirms an allowed notebook before copying through
+the ordinary PDF reference and single-undo page-import flow. Downloads are
+never modified. Folder overrides and Rust-recorded remembered targets are
+per-addon policy state and are removed with the addon. Install/enable approval
+and addon details disclose the named Downloads folder and the one-PDF scope.
+
 ## Changelog
 
 | API | Changes | Breaking changes |
 | --- | --- | --- |
+| `goodtype-api 0.1` (2026-11-30) | `link-handoff-v0`: declarative content-pack handoffs, `handoff-folder` permission, per-addon folder and confirmed-target state. | Additive; older hosts reject the required host feature. |
 | `goodtype-api 0.1` | Initial beta specification for manifest v1, index format 1 and session v0. Documents the retained CLI adapter. | Initial version. |
 
 Step 2 implemented strict manifest validation, exact legacy declarations, and the local Addons manager without changing the 0.1 wire contract.
@@ -649,7 +690,7 @@ free endpoint releases follow proposal review or the two direct-apply opt-ins.
 
 ## Minimum host features
 
-Manifests may declare `requires: ["end-caps", "group-stretch", "path-edit-v0", "scoped-reads-v0"]`.
+Manifests may declare `requires: ["end-caps", "group-stretch", "path-edit-v0", "scoped-reads-v0", "link-handoff-v0"]`.
 The field is optional and omitted when empty. The host accepts at most 16 unique
 identifier-safe feature names (lowercase ASCII letters/digits separated by hyphens,
 using the same bounded identifier validation as contribution IDs). Unknown requirements

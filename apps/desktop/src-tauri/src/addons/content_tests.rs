@@ -856,3 +856,25 @@ fn span_stretch_wraps_a_single_shape_and_keeps_geometry_at_insertion() {
         serde_json::from_value::<ShapeGeometry>(value["objects"][0]["geometry"].clone()).unwrap()
     );
 }
+
+#[test]
+fn handoff_fixture_uses_the_debug_archive_path_without_an_executable() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/addon-handoff/opal-handoff")
+        .canonicalize()
+        .unwrap();
+    let (addon, version, archive) = sideload_archive(&root).unwrap();
+    let bytes = fs::read(root.join(manifest::FILE)).unwrap();
+    let declaration = manifest::parse(&bytes, addon, &version).unwrap();
+    assert!(
+        load(
+            addon,
+            &root,
+            &declaration.strings,
+            declaration.contents.as_ref().unwrap()
+        )
+        .is_ok()
+    );
+    let mut zip = zip::ZipArchive::new(fs::File::open(archive).unwrap()).unwrap();
+    assert!((0..zip.len()).all(|i| !zip.by_index(i).unwrap().name().ends_with(".exe")));
+}

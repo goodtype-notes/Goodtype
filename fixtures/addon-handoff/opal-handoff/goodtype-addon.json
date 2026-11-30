@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 1,
+  "id": "opal-handoff",
+  "version": "0.1.0",
+  "apiVersion": "goodtype-api 0.1",
+  "target": "x86_64-pc-windows-msvc",
+  "transport": "content",
+  "requires": [
+    "link-handoff-v0"
+  ],
+  "permissions": [
+    "handoff-folder"
+  ],
+  "commands": [],
+  "settings": [],
+  "strings": {
+    "en": {
+      "name": "OPAL Redesign handoff",
+      "source": "OPAL",
+      "lecture": "Lecture",
+      "exercise": "Exercise",
+      "solution": "Solution",
+      "exam": "Exam",
+      "other": "Other",
+      "number": "No."
+    },
+    "de": {
+      "name": "OPAL-Redesign-Übergabe",
+      "source": "OPAL",
+      "lecture": "Vorlesung",
+      "exercise": "Übung",
+      "solution": "Lösung",
+      "exam": "Prüfung",
+      "other": "Sonstiges",
+      "number": "Nr."
+    }
+  },
+  "contents": {
+    "handoffs": [
+      "content/handoffs/opal.json"
+    ]
+  }
+}

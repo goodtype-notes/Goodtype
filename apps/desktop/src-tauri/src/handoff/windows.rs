@@ -87,7 +87,7 @@ fn registration(enabled: bool) -> Result<(), String> {
         };
         if status != 0 || kind != REG_SZ || bytes > 32768 {
             return if enabled {
-                Err("opal.foreign".into())
+                Err("handoff.foreign".into())
             } else {
                 Ok(())
             };
@@ -119,14 +119,14 @@ fn registration(enabled: bool) -> Result<(), String> {
         }
         if status != 0 || !is_ours(&text) {
             return if enabled {
-                Err("opal.foreign".into())
+                Err("handoff.foreign".into())
             } else {
                 Ok(())
             };
         }
     } else if key(base, false).is_ok() {
         return if enabled {
-            Err("opal.foreign".into())
+            Err("handoff.foreign".into())
         } else {
             Ok(())
         };
@@ -152,8 +152,8 @@ fn registration(enabled: bool) -> Result<(), String> {
         }
     }
 }
-fn folder(settings: &crate::settings::AppSettings) -> Result<PathBuf, String> {
-    if let Some(folder) = &settings.opal_folder {
+fn folder(subfolder: &str, override_folder: Option<String>) -> Result<PathBuf, String> {
+    if let Some(folder) = override_folder {
         return Ok(PathBuf::from(folder));
     }
     unsafe {
@@ -165,7 +165,7 @@ fn folder(settings: &crate::settings::AppSettings) -> Result<PathBuf, String> {
             &mut path,
         ) < 0
         {
-            return Err("opal.missing".into());
+            return Err("handoff.missing".into());
         }
         let mut len = 0;
         while *path.add(len) != 0 {
@@ -174,7 +174,7 @@ fn folder(settings: &crate::settings::AppSettings) -> Result<PathBuf, String> {
         let folder = PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(
             path, len,
         )))
-        .join("Goodtype");
+        .join(subfolder);
         CoTaskMemFree(path.cast());
         Ok(folder)
     }
@@ -183,7 +183,7 @@ fn pipe_name() -> String {
     use sha2::{Digest, Sha256};
     let user = std::env::var("USERPROFILE").unwrap_or_default();
     format!(
-        r"\\.\pipe\goodtype-opal-{:x}",
+        r"\\.\pipe\goodtype-handoff-{:x}",
         Sha256::digest(user.as_bytes())
     )
 }
@@ -217,12 +217,9 @@ pub fn forward(link: Option<&str>) -> bool {
 }
 static SERVER: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>> =
     std::sync::Mutex::new(None);
-pub fn apply(
-    app: &tauri::AppHandle,
-    settings: &crate::settings::AppSettings,
-) -> Result<(), String> {
+pub fn apply(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let mut task = SERVER.lock().unwrap_or_else(|e| e.into_inner());
-    if !settings.opal_enabled {
+    if !enabled {
         if let Some(task) = task.take() {
             task.abort();
         }
@@ -232,7 +229,7 @@ pub fn apply(
         proposals.clear();
         displays.clear();
     }
-    let registration = registration(settings.opal_enabled);
+    let registration = registration(enabled);
     *app.state::<Intake>()
         .3
         .lock()
@@ -241,7 +238,7 @@ pub fn apply(
         report(app, &error);
         return Ok(());
     }
-    if !settings.opal_enabled {
+    if !enabled {
         return Ok(());
     }
     if task.is_some() {
@@ -295,38 +292,51 @@ static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 pub fn receive(app: tauri::AppHandle, raw: String) {
     tauri::async_runtime::spawn(async move {
         let Ok(_permit) = WAITERS.try_acquire() else {
-            report(&app, "opal.busy");
+            report(&app, "handoff.busy");
             return;
+        };
+        // A timed-out blocking read may still be in flight. Keep its slot until the
+        // worker actually returns, so repeated slow links cannot accumulate threads.
+        let permit = std::sync::Arc::new(_permit);
+        let requested_route = match route(&raw) {
+            Ok(route) => route.to_owned(),
+            Err(error) => {
+                report(&app, &error);
+                return;
+            }
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let config_app = app.clone();
+        let worker_permit = permit.clone();
         let resolved = tokio::time::timeout_at(deadline, async move {
             tauri::async_runtime::spawn_blocking(move || {
-                let settings = crate::settings::load_app_settings(config_app)?;
-                if !settings.opal_enabled {
-                    return Ok(None);
-                }
-                folder(&settings).map(Some)
+                let _permit = worker_permit;
+                let source = crate::addons::handoffs::owners(&config_app)?
+                    .into_iter()
+                    .find(|s| s.declaration.route == requested_route)
+                    .ok_or("handoff.noOwner")?;
+                let state = crate::addons::handoffs::state(&config_app, &source.addon_id)?;
+                let folder = folder(&source.declaration.folder, state.folder)?;
+                Ok::<_, String>((source, folder))
             })
             .await
-            .map_err(|_| "opal.invalid".to_owned())?
+            .map_err(|_| "handoff.invalid".to_owned())?
         })
         .await;
-        let folder = match resolved {
-            Ok(Ok(Some(folder))) => folder,
-            Ok(Ok(None)) => return,
+        let (source, folder) = match resolved {
+            Ok(Ok(value)) => value,
             error => {
                 report(
                     &app,
                     &match error {
                         Ok(Err(error)) => error,
-                        _ => "opal.timeout".into(),
+                        _ => "handoff.timeout".into(),
                     },
                 );
                 return;
             }
         };
-        let link = match parse(&raw) {
+        let link = match parse(&raw, &source.declaration) {
             Ok(link) => link,
             Err(error) => {
                 report(&app, &error);
@@ -339,7 +349,9 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
         }
         let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let mut display = Display {
+            raw: raw.clone(),
             id: id.clone(),
+            source: source.clone(),
             link: link.clone(),
             status: "waiting".into(),
             folder: folder.to_string_lossy().into(),
@@ -362,15 +374,17 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
                     .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&id)
                 {
-                    return Err("opal.expired".to_owned());
+                    return Err("handoff.expired".to_owned());
                 }
                 let folder = folder.clone();
                 let filename = link.file.clone();
+                let worker_permit = permit.clone();
                 let observation = tauri::async_runtime::spawn_blocking(move || {
+                    let _permit = worker_permit;
                     inspect(&folder, &filename, previous)
                 })
                 .await
-                .map_err(|_| "opal.pdf".to_owned())??;
+                .map_err(|_| "handoff.pdf".to_owned())??;
                 match observation {
                     Observation::Waiting(size) => {
                         found |= size.is_some();
@@ -384,15 +398,16 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
                             .unwrap_or_else(|e| e.into_inner())
                             .contains_key(&id)
                         {
-                            return Err("opal.expired".into());
+                            return Err("handoff.expired".into());
                         }
                         if proposals.len() >= 4 {
-                            return Err("opal.busy".to_owned());
+                            return Err("handoff.busy".to_owned());
                         }
                         proposals.insert(
                             id.clone(),
                             Proposal {
                                 created: Instant::now(),
+                                addon_id: source.addon_id.clone(),
                                 bytes,
                                 link: link.clone(),
                             },
@@ -413,9 +428,9 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
                     _ => format!(
                         "{}|{}",
                         if found {
-                            "opal.timeout"
+                            "handoff.timeout"
                         } else {
-                            "opal.missing"
+                            "handoff.missing"
                         },
                         folder.display()
                     ),
@@ -439,7 +454,7 @@ fn report(app: &tauri::AppHandle, error: &str) {
         .2
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(error.to_owned());
-    let _ = app.emit("opal-error", error);
+    let _ = app.emit("handoff-error", error);
 }
 fn publish(app: &tauri::AppHandle, display: &Display) {
     app.state::<Intake>().sweep();
@@ -449,7 +464,7 @@ fn publish(app: &tauri::AppHandle, display: &Display) {
         .unwrap_or_else(|e| e.into_inner())
         .insert(display.id.clone(), (Instant::now(), display.clone()));
     app.state::<Intake>().sweep();
-    let _ = app.emit("opal-proposal", display);
+    let _ = app.emit("handoff-proposal", display);
 }
 
 enum Observation {
@@ -459,7 +474,7 @@ enum Observation {
 fn inspect(folder: &Path, filename: &str, previous: Option<u64>) -> Result<Observation, String> {
     use std::{fs::File, io::Read};
     if !valid_filename(filename) {
-        return Err("opal.invalid".into());
+        return Err("handoff.invalid".into());
     }
     let base = match folder.canonicalize() {
         Ok(p) => p,
@@ -471,10 +486,10 @@ fn inspect(folder: &Path, filename: &str, previous: Option<u64>) -> Result<Obser
         Err(_) => return Ok(Observation::Waiting(None)),
     };
     validate_handle(&file, &base)?;
-    let size = file.metadata().map_err(|_| "opal.pdf")?.len();
+    let size = file.metadata().map_err(|_| "handoff.pdf")?.len();
     let limit = goodtype_core::storage::MAX_PDF_BYTES;
     if size > limit as u64 {
-        return Err("opal.large".into());
+        return Err("handoff.large".into());
     }
     if !finished(
         size,
@@ -488,12 +503,12 @@ fn inspect(folder: &Path, filename: &str, previous: Option<u64>) -> Result<Obser
     (&mut file)
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "opal.pdf")?;
+        .map_err(|_| "handoff.pdf")?;
     if bytes.len() > limit {
-        return Err("opal.large".into());
+        return Err("handoff.large".into());
     }
     if !bytes.starts_with(b"%PDF-") {
-        return Err("opal.pdf".into());
+        return Err("handoff.pdf".into());
     }
     Ok(Observation::Ready(bytes))
 }
@@ -512,11 +527,11 @@ fn validate_handle(file: &std::fs::File, base: &Path) -> Result<(), String> {
         )
     } as usize;
     if len == 0 || len >= path.len() {
-        return Err("opal.invalid".into());
+        return Err("handoff.invalid".into());
     }
     let actual = PathBuf::from(String::from_utf16_lossy(&path[..len]));
     if !actual.starts_with(base) {
-        return Err("opal.invalid".into());
+        return Err("handoff.invalid".into());
     }
     Ok(())
 }
