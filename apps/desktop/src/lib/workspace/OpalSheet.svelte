@@ -1,12 +1,11 @@
 ﻿<script lang="ts">
   import { dismissable } from "./dismiss";
   import { onMount } from "svelte";
-  import { listen } from "@tauri-apps/api/event";
-  import { invoke } from "@tauri-apps/api/core";
+  import { opalDisplayTitle, opalDismiss, opalProposals, opalError, opalLinkedNotebook, listenOpalProposal, listenOpalError, type OpalProposal, type OpalCourses } from "../ipc/opal";
   import { t, notice, renderMessage, type UiText } from "../i18n";
 
-  let {current, courses, onInsert}: {current: string; courses: Record<string,string>; onInsert: (id:string,target:string,course:string,title:string,remember:boolean)=>Promise<void>} = $props();
-  type Proposal = {id:string;link:{title:string;course:string;courseTitle:string;category:"lecture"|"exercise"|"solution"|"exam"|"other"|null;item:number|null};status:string;folder:string};
+  let {current, courses, onInsert}: {current: string; courses: OpalCourses; onInsert: (id:string,target:string,course:string,title:string,remember:boolean)=>Promise<void>} = $props();
+  type Proposal = OpalProposal;
   let proposal = $state<Proposal>();
   let error = $state<UiText>();
   let target = $state("new");
@@ -16,6 +15,7 @@
   let panel = $state<HTMLElement>();
   $effect(() => { panel?.querySelector<HTMLElement>("button:not(:disabled)")?.focus(); });
   function keydown(event: KeyboardEvent) {
+    if (event.key === "Enter" && (event.target as HTMLElement).tagName !== "BUTTON" && proposal?.status === "ready" && !busy) { event.preventDefault(); void insert(); }
     if (event.key !== "Tab" || !panel) return;
     const stops = [...panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
     const first = stops[0], last = stops[stops.length - 1];
@@ -23,50 +23,52 @@
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
   }
   function failed(raw: unknown) {
-    const [key, folder] = String(raw).split("|");
-    const known = ["invalid","version","missing","timeout","pdf","large","expired","disabled","foreign","busy"] as const;
+    const [key, folder] = (raw instanceof Error ? raw.message : String(raw)).split("|");
+    const known = ["noLibrary","invalid","version","missing","timeout","pdf","large","expired","disabled","foreign","busy"] as const;
     const name = known.find(name => key === `opal.${name}`);
     error = name ? notice(`opal.${name}`, {folder: folder ?? proposal?.folder ?? ""}) : notice("opal.error",{error:String(raw)});
   }
   async function receive(next: Proposal) {
-    if (proposal?.id === next.id) { proposal = next; return; }
-    if (proposal && proposal.id !== next.id) return;
+    if (proposal?.id === next.id) { proposal = next; if (next.error) failed(next.error); return; }
+    if (proposal && proposal.status !== "failed" && proposal.id !== next.id) return;
     proposal = next; error = undefined; remember = false; linked = "";
     const candidate = courses[next.link.course];
-    if (candidate) { try { linked = await invoke<string | null>("opal_linked_notebook", {course:next.link.course}) ?? ""; } catch { linked = ""; } }
+    if (candidate) { try { linked = await opalLinkedNotebook(next.link.course) ?? ""; } catch { linked = ""; } }
     target = linked || current || "new";
+    if (next.error) failed(next.error);
   }
   async function nextProposal() {
-    const pending = await invoke<Proposal[]>("opal_proposals");
-    if (pending[0]) await receive(pending[0]);
+    const pending = await opalProposals();
+    const next = pending.find(p => p.status !== "failed") ?? pending[0];
+    if (next) await receive(next);
   }
   async function dismiss() {
     const id = proposal?.id;
     proposal = undefined; error = undefined;
-    if (id) await invoke("opal_dismiss", {proposalId:id});
+    if (id) await opalDismiss(id);
     await nextProposal();
   }
   async function insert() {
     if (!proposal) return;
     busy = true; error = undefined;
-    try { await onInsert(proposal.id,target,proposal.link.course,proposal.link.courseTitle,remember); await invoke("opal_dismiss", {proposalId:proposal.id}); proposal = undefined; await nextProposal(); }
+    try { await onInsert(proposal.id,target,proposal.link.course,proposal.link.courseTitle,remember); await opalDismiss(proposal.id); proposal = undefined; await nextProposal(); }
     catch (e) { failed(e); } finally { busy = false; }
   }
   onMount(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
-    const events = [listen<Proposal>("opal-proposal",e => { void receive(e.payload); }),listen<string>("opal-error",e => failed(e.payload))];
-    void Promise.all(events).then(async () => { const all = await invoke<Proposal[]>("opal_proposals"); if (all[0]) await receive(all[0]); const error = await invoke<string | null>("opal_error"); if (error) failed(error); });
+    const events = [listenOpalProposal(next => { void receive(next); }),listenOpalError(failed)];
+    void Promise.all(events).then(async () => { const all = await opalProposals(); const next = all.find(p => p.status !== "failed") ?? all[0]; if (next) await receive(next); const error = await opalError(); if (error) failed(error); });
     return () => { for (const event of events) void event.then(stop => stop()); };
   });
 </script>
 {#if proposal || error}
   <div bind:this={panel} use:dismissable={{onClose: () => { if (!busy) void dismiss(); }, swallow:true}} class="add-page-panel" role="dialog" aria-modal="true" aria-label={$t("opal.confirm")} tabindex="-1" onkeydown={keydown}>
-    <header><strong>{proposal?.link.title ?? $t("opal.confirm")}</strong></header>
+    <header><strong>{opalDisplayTitle(proposal?.link.title ?? "") || $t("opal.file")}</strong></header>
     <div class="body">
       {#if proposal}
-        <p>{proposal.link.courseTitle}</p>
+        <p>{proposal.link.courseTitle || proposal.link.course}</p>
         <p>{proposal.link.category ? $t(`opal.${proposal.link.category}`) : ""} {proposal.link.item ?? ""}</p>
-        <p role="status">{proposal.status === "waiting" ? $t("opal.waiting") : $t("opal.ready")}</p>
+        <p role="status">{proposal.status === "waiting" ? $t("opal.waiting") : proposal.status === "failed" ? "" : $t("opal.ready")}</p>
         <div class="chips">
           {#if linked}<button class:active={target===linked} onclick={() => target=linked}>{$t("opal.linked")}</button>{/if}
           {#if current}<button class:active={target===current} onclick={() => target=current}>{$t("opal.current")}</button>{/if}

@@ -111,7 +111,7 @@ export type HelperPermissions = { pages: HelperPermission; presets: HelperPermis
 export type AppSettings = {
   opalEnabled: boolean;
   opalFolder: string | null;
-  opalCourses: Record<string,string>;
+  opalCourses: Record<string,{root: string; courseTitle: string}>;
   themeId: string;
   aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
   uiLanguage: "en" | "de";

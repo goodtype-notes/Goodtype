@@ -4,6 +4,9 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const de = {
   opal: {
+    "file": "OPAL-Datei",
+    "noLibrary": "Wähle einen Bibliotheksordner, bevor du ein Notebook erstellst.",
+
     "enabled": "Dateien von OPAL Redesign annehmen",
     "description": "Dateien kommen nur von OPAL Redesign auf diesem PC. Goodtype stellt keine Netzwerkanfrage.",
     "search": "OPAL Download PDF Kurs",

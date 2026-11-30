@@ -2,6 +2,9 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const en = {
   opal: {
+    "file": "OPAL file",
+    "noLibrary": "Choose a library folder before creating a notebook.",
+
     "enabled": "Accept files from OPAL Redesign",
     "description": "Files arrive only from OPAL Redesign on this PC. Goodtype makes no network request.",
     "search": "OPAL download PDF course",

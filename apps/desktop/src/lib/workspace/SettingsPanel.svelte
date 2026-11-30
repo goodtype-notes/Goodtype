@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
+  import { opalRegistrationStatus, opalPickFolder, opalForget } from "../ipc/opal";
   import AppUpdates from "./AppUpdates.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import AddonSettings from "./addons/AddonSettings.svelte";
@@ -10,7 +10,7 @@
   import HelperSetup from "../helper/HelperSetup.svelte";
   import { onMount, tick, untrack } from "svelte";
   import { typstFontFamilies } from "../ipc/typst";
-  import { t } from "../i18n";
+  import { t, notice, renderMessage, type UiText } from "../i18n";
   import type { AppSettings } from "../settings";
   import {
     settingGroups,
@@ -57,6 +57,17 @@
 
   let fonts = $state<string[]>(["DejaVu Sans Mono", "Libertinus Serif", "New Computer Modern"]);
   let fontLoadFailed = $state(false);
+  let opalRegistration = $state<UiText>();
+  $effect(() => {
+    settings.opalEnabled;
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const timer = setTimeout(() => {
+      void opalRegistrationStatus().then(error => {
+        opalRegistration = error ? notice(error === "opal.foreign" ? "opal.foreign" : "opal.error", {error}) : undefined;
+      }).catch(error => { opalRegistration = notice("opal.error", {error:String(error)}); });
+    }, 800);
+    return () => clearTimeout(timer);
+  });
   onMount(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
     void typstFontFamilies().then(value => { fonts = value; }).catch(() => { fontLoadFailed = true; });
@@ -375,11 +386,12 @@
               {@render setting(item)}
             {/each}
             {#if group.id === "opal"}
+              {#if opalRegistration}<p role="status">{renderMessage(opalRegistration,$t)}</p>{/if}
               <p>{settings.opalFolder ?? $t("opal.folder")}</p>
-              <button type="button" onclick={async () => { const folder = await invoke<string | null>("opal_pick_folder", {uiLanguage: settings.uiLanguage}); if (folder) onChange({...settings,opalFolder:folder}); }}>{$t("opal.pickFolder")}</button>
+              <button type="button" onclick={async () => { const folder = await opalPickFolder(settings.uiLanguage); if (folder) onChange({...settings,opalFolder:folder}); }}>{$t("opal.pickFolder")}</button>
               <h3>{$t("opal.courses")}</h3>
-              {#each Object.entries(settings.opalCourses) as [course, root]}
-                <p>{course}: {root} <button type="button" onclick={() => { const courses = {...settings.opalCourses}; delete courses[course]; onChange({...settings,opalCourses:courses}); }}>{$t("opal.remove")}</button></p>
+              {#each Object.entries(settings.opalCourses) as [course, link]}
+                <p>{link.courseTitle || course}: {link.root.split(/[\\/]/).pop()} <button type="button" onclick={async () => { await opalForget(course); const courses = {...settings.opalCourses}; delete courses[course]; onChange({...settings,opalCourses:courses}); }}>{$t("opal.remove")}</button></p>
               {/each}
             {/if}
             {#if group.id === "updates"}{#key settings.includeBetaReleases}<AppUpdates autoCheck={initialGroup === "updates"} restart={actions.restartForUpdate} beta={settings.includeBetaReleases} />{/key}{/if}
