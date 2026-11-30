@@ -59,6 +59,9 @@ impl Default for LassoTargets {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
+    pub opal_enabled: bool,
+    pub opal_folder: Option<String>,
+    pub opal_courses: std::collections::BTreeMap<String, String>,
     pub theme_id: String,
     pub ai_helper: crate::helper::HelperSettings,
     pub ui_language: String,
@@ -248,6 +251,9 @@ pub enum UndoScope {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            opal_enabled: false,
+            opal_folder: None,
+            opal_courses: Default::default(),
             ui_language: "en".into(),
             inline_text_font: String::new(),
             pen_presets: vec![
@@ -644,6 +650,7 @@ pub async fn save_app_settings(
         )?;
         app.state::<crate::helper::Helper>()
             .apply(&app, settings.ai_helper.clone())?;
+        crate::opal::apply(&app, &settings)?;
         Ok(settings)
     })
     .await

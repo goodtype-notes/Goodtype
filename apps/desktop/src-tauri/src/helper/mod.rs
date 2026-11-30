@@ -10,7 +10,7 @@ mod proposal_tests;
 pub(crate) mod proposals;
 mod request_scope;
 #[cfg(windows)]
-mod security;
+pub(crate) mod security;
 mod snapshot;
 mod terminal_presets;
 #[cfg(test)]

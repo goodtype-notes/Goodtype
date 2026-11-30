@@ -472,7 +472,19 @@ pub async fn pick_pdf_reference(
     let bytes = storage::files::read_bounded(&picked, storage::MAX_PDF_BYTES)
         .map_err(|error| NotebookError::other(format!("PDF: {error}")))?;
     let filename = safe_pdf_filename(&picked);
-    on_notebook(&roots, &histories, root, move |root, _| {
+    store_imported_pdf(&roots, &histories, root, filename, bytes)
+        .await
+        .map(Some)
+}
+
+pub(crate) async fn store_imported_pdf(
+    roots: &tauri::State<'_, AllowedRoots>,
+    histories: &tauri::State<'_, NotebookHistories>,
+    root: String,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<String, NotebookError> {
+    on_notebook(roots, histories, root, move |root, _| {
         let stem = filename.trim_end_matches(".pdf");
         for suffix in 0..1_000 {
             let candidate = if suffix == 0 {
@@ -481,7 +493,7 @@ pub async fn pick_pdf_reference(
                 format!("{stem}-{suffix}.pdf")
             };
             match storage::store_pdf_reference(root, &candidate, &bytes) {
-                Ok(relative) => return Ok(Some(relative)),
+                Ok(relative) => return Ok(relative),
                 Err(storage::StorageError::AlreadyExists(_)) => {}
                 Err(error) => return Err(error.into()),
             }

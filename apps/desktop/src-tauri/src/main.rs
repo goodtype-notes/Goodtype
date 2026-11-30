@@ -6,6 +6,7 @@ mod export;
 mod helper;
 mod library;
 mod notebook;
+mod opal;
 mod preset;
 mod recognition;
 pub mod sandbox;
@@ -22,8 +23,15 @@ fn main() {
     if updates::install::helper_entry() {
         return;
     }
+    let handoff = std::env::args()
+        .nth(1)
+        .filter(|arg| arg.starts_with("goodtype://"));
+    if opal::forward(handoff.as_deref()) {
+        return;
+    }
     tauri::Builder::default()
         .manage(updates::install::Pending::default())
+        .manage(opal::Intake::default())
         .plugin(tauri_plugin_dialog::init())
         .manage(notebook::NotebookHistories::default())
         .manage(workspace::AllowedRoots::default())
@@ -38,7 +46,7 @@ fn main() {
         .manage(addons::objects::Reactions::default())
         .manage(addons::selection::Proposals::default())
         .manage(addons::contributions::PendingForms::default())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             if let Err(error) = addons::content::setup(&handle) {
                 eprintln!("Content package setup failed: {error}");
@@ -53,6 +61,12 @@ fn main() {
             let policy = app.state::<settings::RemotePackages>();
             if let Ok(settings) = settings::load_app_settings(handle.clone()) {
                 policy.set(settings.remote_packages);
+                if let Err(error) = opal::apply(&handle, &settings) {
+                    eprintln!("OPAL: {error}");
+                }
+                if let Some(link) = handoff.clone() {
+                    opal::receive(handle.clone(), link);
+                }
                 if let Err(error) = app
                     .state::<helper::Helper>()
                     .apply(&handle, settings.ai_helper)
@@ -68,6 +82,12 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            opal::opal_pick_folder,
+            opal::opal_dismiss,
+            opal::opal_error,
+            opal::opal_linked_notebook,
+            opal::opal_accept,
+            opal::opal_proposals,
             helper::codex::helper_codex_status,
             helper::codex::helper_codex_run,
             helper::codex::helper_codex_stop,
