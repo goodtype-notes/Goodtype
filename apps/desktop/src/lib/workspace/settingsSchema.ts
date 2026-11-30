@@ -316,6 +316,10 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
     ],
   },
   {
+    id: "opal", title: "OPAL Redesign", icon: "M4 5h16M4 12h16M4 19h16",
+    items: [{ id: "opalEnabled", label: t("opal.enabled"), hint: t("opal.description"), keywords: [t("opal.search")], control: { kind: "toggle", read: s => s.opalEnabled, write: (s,value) => ({...s, opalEnabled: value}) } }],
+  },
+  {
     id: "typst",
     title: "Typst",
     icon: "M5 4.5h14M12 4.5v15M8 19.5h8",

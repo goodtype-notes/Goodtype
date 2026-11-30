@@ -1,4 +1,23 @@
 <script lang="ts">
+  import OpalSheet from "../workspace/OpalSheet.svelte";
+  import { invoke as opalInvoke } from "@tauri-apps/api/core";
+  import { createLibraryNotebook as opalCreate, libraryRoot as opalLibrary } from "../ipc/library";
+  async function insertOpal(id: string, target: string, course: string, title: string, remember: boolean) {
+    let destination = target;
+    if (target === "new") {
+      const library = await opalLibrary();
+      if (!library) throw new Error($t("opal.invalid"));
+      destination = await opalCreate(library, title || course);
+      if (!await session.openNotebookAt(destination, { createIfMissing: true })) throw new Error($t("opal.invalid"));
+    } else {
+
+      if (!await session.openNotebookAt(destination)) throw new Error($t("opal.invalid"));
+    }
+    const reference = await opalInvoke<string>("opal_accept", { root: destination, proposalId: id });
+    if (!await session.importPdf({ kind: "last" }, undefined, undefined, reference)) throw new Error($t("opal.invalid"));
+    if (remember) { changeSettings({ ...settings, opalCourses: { ...settings.opalCourses, [course]: destination } }); await flushSettings(); }
+  }
+
   import WasmGhost from "./WasmGhost.svelte";
   import { addonPorts } from "./addonPorts";
   import { cancelAddonCommand, dismissAddonProposal, type AddonReview, type PathEdit } from "../ipc/addons";
@@ -2666,6 +2685,8 @@
   }
 
 </script>
+
+<OpalSheet current={session.root} courses={settings.opalCourses} onInsert={insertOpal} />
 
 {#snippet typstSizeControls()}
   {#if sideEditorBlockId}

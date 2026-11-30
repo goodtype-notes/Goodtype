@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
   import AppUpdates from "./AppUpdates.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import AddonSettings from "./addons/AddonSettings.svelte";
@@ -373,6 +374,14 @@
               {/if}
               {@render setting(item)}
             {/each}
+            {#if group.id === "opal"}
+              <p>{settings.opalFolder ?? $t("opal.folder")}</p>
+              <button type="button" onclick={async () => { const folder = await invoke<string | null>("opal_pick_folder", {uiLanguage: settings.uiLanguage}); if (folder) onChange({...settings,opalFolder:folder}); }}>{$t("opal.pickFolder")}</button>
+              <h3>{$t("opal.courses")}</h3>
+              {#each Object.entries(settings.opalCourses) as [course, root]}
+                <p>{course}: {root} <button type="button" onclick={() => { const courses = {...settings.opalCourses}; delete courses[course]; onChange({...settings,opalCourses:courses}); }}>{$t("opal.remove")}</button></p>
+              {/each}
+            {/if}
             {#if group.id === "updates"}{#key settings.includeBetaReleases}<AppUpdates autoCheck={initialGroup === "updates"} restart={actions.restartForUpdate} beta={settings.includeBetaReleases} />{/key}{/if}
             {#if group.id === "aiHelper" && settings.aiHelper.enabled}<CodexSettings {settings} {onChange} /><HelperSetup />{/if}
           </div>
