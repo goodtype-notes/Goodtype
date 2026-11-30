@@ -7,7 +7,7 @@ use tokio::{
 use windows_sys::Win32::{
     System::Com::CoTaskMemFree,
     System::Registry::*,
-    UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath},
+    UI::Shell::{FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
 };
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -85,7 +85,11 @@ fn registration(enabled: bool) -> Result<(), String> {
             )
         };
         if status != 0 || kind != REG_SZ || bytes > 32768 {
-            return Err("opal.foreign".into());
+            return if enabled {
+                Err("opal.foreign".into())
+            } else {
+                Ok(())
+            };
         }
         let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
         let status = unsafe {
@@ -101,11 +105,33 @@ fn registration(enabled: bool) -> Result<(), String> {
         let text = String::from_utf16_lossy(&buffer)
             .trim_end_matches('\0')
             .to_owned();
+        if status == 0
+            && enabled
+            && text
+                == command(
+                    &std::env::current_exe()
+                        .map_err(|e| e.to_string())?
+                        .to_string_lossy(),
+                )
+        {
+            return Ok(());
+        }
         if status != 0 || !is_ours(&text) {
-            return Err("opal.foreign".into());
+            return if enabled {
+                Err("opal.foreign".into())
+            } else {
+                Ok(())
+            };
         }
     } else if key(base, false).is_ok() {
-        return Err("opal.foreign".into());
+        return if enabled {
+            Err("opal.foreign".into())
+        } else {
+            Ok(())
+        };
+    }
+    if !enabled && key(base, false).is_err() {
+        return Ok(());
     }
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -131,7 +157,13 @@ fn folder(settings: &crate::settings::AppSettings) -> Result<PathBuf, String> {
     }
     unsafe {
         let mut path = std::ptr::null_mut();
-        if SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut path) < 0 {
+        if SHGetKnownFolderPath(
+            &FOLDERID_Downloads,
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut path,
+        ) < 0
+        {
             return Err("opal.missing".into());
         }
         let mut len = 0;
@@ -193,20 +225,20 @@ pub fn apply(
         if let Some(task) = task.take() {
             task.abort();
         }
-        app.state::<Intake>()
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        app.state::<Intake>()
-            .1
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let state = app.state::<Intake>();
+        let mut proposals = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut displays = state.1.lock().unwrap_or_else(|e| e.into_inner());
+        proposals.clear();
+        displays.clear();
     }
-    if let Err(error) = registration(settings.opal_enabled) {
+    let registration = registration(settings.opal_enabled);
+    *app.state::<Intake>()
+        .3
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = registration.as_ref().err().cloned();
+    if let Err(error) = registration {
         report(app, &error);
-        return Err(error);
+        return Ok(());
     }
     if !settings.opal_enabled {
         return Ok(());
@@ -265,23 +297,38 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
             report(&app, "opal.busy");
             return;
         };
-        let Ok(settings) = crate::settings::load_app_settings(app.clone()) else {
-            return;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let config_app = app.clone();
+        let resolved = tokio::time::timeout_at(deadline, async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                let settings = crate::settings::load_app_settings(config_app)?;
+                if !settings.opal_enabled {
+                    return Ok(None);
+                }
+                folder(&settings).map(Some)
+            })
+            .await
+            .map_err(|_| "opal.invalid".to_owned())?
+        })
+        .await;
+        let folder = match resolved {
+            Ok(Ok(Some(folder))) => folder,
+            Ok(Ok(None)) => return,
+            error => {
+                report(
+                    &app,
+                    &match error {
+                        Ok(Err(error)) => error,
+                        _ => "opal.timeout".into(),
+                    },
+                );
+                return;
+            }
         };
-        if !settings.opal_enabled {
-            return;
-        }
         let link = match parse(&raw) {
             Ok(link) => link,
             Err(error) => {
                 report(&app, &error);
-                return;
-            }
-        };
-        let folder = match folder(&settings) {
-            Ok(f) => f,
-            Err(e) => {
-                report(&app, &e);
                 return;
             }
         };
@@ -290,101 +337,79 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
             return;
         }
         let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let cleanup = app.clone();
-        let cleanup_id = id.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(360)).await;
-            cleanup
-                .state::<Intake>()
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&cleanup_id);
-            cleanup
-                .state::<Intake>()
-                .1
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&cleanup_id);
-        });
         let mut display = Display {
             id: id.clone(),
             link: link.clone(),
             status: "waiting".into(),
             folder: folder.to_string_lossy().into(),
+            error: None,
         };
         publish(&app, &display);
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
             let _ = window.set_focus();
         }
-        let started = Instant::now();
-        let mut previous = None;
         let mut found = false;
-        loop {
-            if !app
-                .state::<Intake>()
-                .1
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&id)
-            {
-                return;
-            }
-            if !crate::settings::load_app_settings(app.clone()).is_ok_and(|s| s.opal_enabled) {
-                return;
-            }
-            let path = contained(&folder, &link.file);
-            if let Ok(path) = path {
-                found = true;
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                if size > goodtype_core::storage::MAX_PDF_BYTES as u64 {
-                    report(&app, "opal.large");
-                    return;
+        let result = tokio::time::timeout_at(deadline, async {
+            let mut previous = None;
+            loop {
+                let state = app.state::<Intake>();
+                state.sweep();
+                if !state
+                    .1
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&id)
+                {
+                    return Err("opal.expired".to_owned());
                 }
-                if finished(
-                    size,
-                    previous,
-                    folder.join(format!("{}.crdownload", link.file)).exists(),
-                    folder.join(format!("{}.part", link.file)).exists(),
-                ) {
-                    let result =
-                        crate::store::read_bounded(&path, goodtype_core::storage::MAX_PDF_BYTES);
-                    match result {
-                        Ok(bytes) if bytes.starts_with(b"%PDF-") => {
-                            let state = app.state::<Intake>();
-                            let mut proposals = state.0.lock().unwrap_or_else(|e| e.into_inner());
-                            proposals.retain(|_, p| !expired(p.created, Instant::now()));
-                            if proposals.len() >= 4 {
-                                report(&app, "opal.busy");
-                                return;
-                            }
-                            proposals.insert(
-                                id,
-                                Proposal {
-                                    created: Instant::now(),
-                                    bytes,
-                                    link,
-                                },
-                            );
-                            display.status = "ready".into();
-                            publish(&app, &display);
-                            return;
+                let folder = folder.clone();
+                let filename = link.file.clone();
+                let observation = tauri::async_runtime::spawn_blocking(move || {
+                    inspect(&folder, &filename, previous)
+                })
+                .await
+                .map_err(|_| "opal.pdf".to_owned())??;
+                match observation {
+                    Observation::Waiting(size) => {
+                        found |= size.is_some();
+                        previous = size;
+                    }
+                    Observation::Ready(bytes) => {
+                        let mut proposals = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if !state
+                            .1
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&id)
+                        {
+                            return Err("opal.expired".into());
                         }
-                        _ => {
-                            report(&app, "opal.pdf");
-                            return;
+                        if proposals.len() >= 4 {
+                            return Err("opal.busy".to_owned());
                         }
+                        proposals.insert(
+                            id.clone(),
+                            Proposal {
+                                created: Instant::now(),
+                                bytes,
+                                link: link.clone(),
+                            },
+                        );
+                        return Ok(());
                     }
                 }
-                previous = Some(size);
-            } else {
-                previous = None;
+                tokio::time::sleep(Duration::from_millis(550)).await;
             }
-            if started.elapsed() >= Duration::from_secs(60) {
-                report(
-                    &app,
-                    &format!(
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => display.status = "ready".into(),
+            result => {
+                display.status = "failed".into();
+                display.error = Some(match result {
+                    Ok(Err(error)) => error,
+                    _ => format!(
                         "{}|{}",
                         if found {
                             "opal.timeout"
@@ -393,10 +418,17 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
                         },
                         folder.display()
                     ),
-                );
-                return;
+                });
             }
-            tokio::time::sleep(Duration::from_millis(550)).await;
+        }
+        if app
+            .state::<Intake>()
+            .1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
+        {
+            publish(&app, &display);
         }
     });
 }
@@ -409,10 +441,108 @@ fn report(app: &tauri::AppHandle, error: &str) {
     let _ = app.emit("opal-error", error);
 }
 fn publish(app: &tauri::AppHandle, display: &Display) {
+    app.state::<Intake>().sweep();
     app.state::<Intake>()
         .1
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(display.id.clone(), (Instant::now(), display.clone()));
+    app.state::<Intake>().sweep();
     let _ = app.emit("opal-proposal", display);
+}
+
+enum Observation {
+    Waiting(Option<u64>),
+    Ready(Vec<u8>),
+}
+fn inspect(folder: &Path, filename: &str, previous: Option<u64>) -> Result<Observation, String> {
+    use std::{fs::File, io::Read};
+    if !valid_filename(filename) {
+        return Err("opal.invalid".into());
+    }
+    let base = match folder.canonicalize() {
+        Ok(p) => p,
+        Err(_) => return Ok(Observation::Waiting(None)),
+    };
+    // Open exactly once. All validation and reads below use this handle, not its pathname.
+    let mut file = match File::open(folder.join(filename)) {
+        Ok(f) => f,
+        Err(_) => return Ok(Observation::Waiting(None)),
+    };
+    validate_handle(&file, &base)?;
+    let size = file.metadata().map_err(|_| "opal.pdf")?.len();
+    let limit = goodtype_core::storage::MAX_PDF_BYTES;
+    if size > limit as u64 {
+        return Err("opal.large".into());
+    }
+    if !finished(
+        size,
+        previous,
+        folder.join(format!("{filename}.crdownload")).exists(),
+        folder.join(format!("{filename}.part")).exists(),
+    ) {
+        return Ok(Observation::Waiting(Some(size)));
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "opal.pdf")?;
+    if bytes.len() > limit {
+        return Err("opal.large".into());
+    }
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("opal.pdf".into());
+    }
+    Ok(Observation::Ready(bytes))
+}
+fn validate_handle(file: &std::fs::File, base: &Path) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    let mut path = vec![0u16; 32768];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle().cast(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    } as usize;
+    if len == 0 || len >= path.len() {
+        return Err("opal.invalid".into());
+    }
+    let actual = PathBuf::from(String::from_utf16_lossy(&path[..len]));
+    if !actual.starts_with(base) {
+        return Err("opal.invalid".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn junction_escape_is_rejected() {
+        let folder = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let junction = folder.path().join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            eprintln!("junction creation unavailable; skipping");
+            return;
+        }
+        std::fs::write(outside.path().join("0123456789abcdef.pdf"), b"%PDF-test").unwrap();
+        let file = std::fs::File::open(junction.join("0123456789abcdef.pdf")).unwrap();
+        assert!(validate_handle(&file, &folder.path().canonicalize().unwrap()).is_err());
+        drop(file);
+        // Filename validation also prevents an intermediate path component.
+        assert!(inspect(folder.path(), "junction/0123456789abcdef.pdf", None).is_err());
+        std::fs::remove_dir(junction).unwrap();
+    }
 }

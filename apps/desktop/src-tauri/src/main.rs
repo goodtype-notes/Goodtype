@@ -85,6 +85,8 @@ fn main() {
             opal::opal_pick_folder,
             opal::opal_dismiss,
             opal::opal_error,
+            opal::opal_forget,
+            opal::opal_registration_status,
             opal::opal_linked_notebook,
             opal::opal_accept,
             opal::opal_proposals,

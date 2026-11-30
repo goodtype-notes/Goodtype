@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-static SETTINGS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SETTINGS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) static PAGE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
@@ -61,7 +61,8 @@ impl Default for LassoTargets {
 pub struct AppSettings {
     pub opal_enabled: bool,
     pub opal_folder: Option<String>,
-    pub opal_courses: std::collections::BTreeMap<String, String>,
+    #[serde(deserialize_with = "crate::opal::deserialize_courses")]
+    pub opal_courses: std::collections::BTreeMap<String, crate::opal::CourseLink>,
     pub theme_id: String,
     pub ai_helper: crate::helper::HelperSettings,
     pub ui_language: String,
@@ -650,7 +651,7 @@ pub async fn save_app_settings(
         )?;
         app.state::<crate::helper::Helper>()
             .apply(&app, settings.ai_helper.clone())?;
-        crate::opal::apply(&app, &settings)?;
+        let _ = crate::opal::apply(&app, &settings);
         Ok(settings)
     })
     .await
@@ -665,7 +666,18 @@ fn persist_settings(
     downloads: &std::sync::atomic::AtomicBool,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let settings = sanitize(settings);
+    let mut settings = sanitize(settings);
+    // Course grants originate only in a confirmed Rust import, never frontend settings.
+    settings.opal_courses = if path.exists() {
+        serde_json::from_slice::<AppSettings>(&crate::store::read_bounded(
+            path,
+            MAX_SETTINGS_BYTES,
+        )?)
+        .map_err(|e| e.to_string())?
+        .opal_courses
+    } else {
+        Default::default()
+    };
     crate::store::write_json(path, &settings, MAX_SETTINGS_BYTES)
         .map_err(|error| format!("settings.json: {error}"))?;
     packages.set(settings.remote_packages);
@@ -926,8 +938,66 @@ impl RemotePackages {
     }
 }
 
+pub(crate) async fn update_opal_course(
+    app: tauri::AppHandle,
+    course: String,
+    link: Option<crate::opal::CourseLink>,
+) -> Result<(), String> {
+    let _permit = SETTINGS_WRITES.lock().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut settings = load_app_settings(app.clone())?;
+        if let Some(link) = link {
+            settings.opal_courses.insert(course, link);
+        } else {
+            settings.opal_courses.remove(&course);
+        }
+        crate::store::write_json(
+            &config_file(&app, "settings.json")?,
+            &settings,
+            MAX_SETTINGS_BYTES,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frontend_settings_cannot_create_replace_or_remove_course_grants() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut stored = super::AppSettings::default();
+        stored.opal_courses.insert(
+            "trusted".into(),
+            crate::opal::CourseLink {
+                root: "approved-root".into(),
+                course_title: "Math".into(),
+            },
+        );
+        crate::store::write_json(&path, &stored, super::MAX_SETTINGS_BYTES).unwrap();
+        let mut incoming = super::AppSettings::default();
+        incoming.opal_courses.insert(
+            "injected".into(),
+            crate::opal::CourseLink {
+                root: "outside-root".into(),
+                course_title: "Injected".into(),
+            },
+        );
+        let saved = super::persist_settings(
+            &path,
+            &super::RemotePackages::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            incoming,
+        )
+        .unwrap();
+        assert_eq!(saved.opal_courses.len(), 1);
+        assert_eq!(saved.opal_courses["trusted"].root, "approved-root");
+        let legacy: super::AppSettings =
+            serde_json::from_str(r#"{"opalCourses":{"legacy":"untrusted-root"}}"#).unwrap();
+        assert!(legacy.opal_courses.is_empty());
+    }
     #[test]
     fn failed_settings_write_keeps_both_policies() {
         let temporary = tempfile::tempdir().unwrap();
