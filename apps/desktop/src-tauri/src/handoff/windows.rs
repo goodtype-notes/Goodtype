@@ -406,6 +406,7 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
                         proposals.insert(
                             id.clone(),
                             Proposal {
+                                confirmation: None,
                                 created: Instant::now(),
                                 addon_id: source.addon_id.clone(),
                                 bytes,

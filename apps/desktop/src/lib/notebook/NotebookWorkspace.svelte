@@ -121,7 +121,7 @@
       if (!await session.openNotebookAt(destination)) throw new Error("handoff.invalid");
     }
     const reference = await handoffAccept(destination, id, remember);
-    if (!await session.importPdf({ kind: "last" }, undefined, undefined, reference)) throw new Error("handoff.invalid");
+    if (!await session.importPdf({ kind: "last" }, undefined, undefined, reference, id)) throw new Error("handoff.invalid");
   }
 
   const session = createSession({

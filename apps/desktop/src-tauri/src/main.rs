@@ -72,11 +72,8 @@ fn main() {
                     std::sync::atomic::Ordering::SeqCst,
                 );
             }
-            handoff::refresh(&handle);
-            if let Some(link) = handoff.clone() {
-                handoff::receive(handle.clone(), link);
-            }
             updates::install::confirm_start();
+            handoff::startup(handle, handoff.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

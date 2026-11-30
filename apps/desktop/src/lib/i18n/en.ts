@@ -2,6 +2,7 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const en = {
   handoff: {
+    "rememberFailed": "Pages were imported, but the target could not be remembered.",
     "label": "PDF handoff",
     "defaultFolder": "Downloads\\{{folder}}",
     "retry": "Retry",

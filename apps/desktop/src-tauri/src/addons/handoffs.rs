@@ -243,6 +243,10 @@ pub(crate) fn remember(
     target: crate::handoff::Target,
 ) -> Result<(), String> {
     manager::patch(app, |p| {
+        // Removal/disable may race a confirmed page transaction; never revive its state.
+        if !p.addons.get(id).is_some_and(|pref| pref.enabled) {
+            return;
+        }
         p.handoffs
             .entry(id.into())
             .or_default()

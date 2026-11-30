@@ -175,7 +175,14 @@ fn finished(size: u64, previous: Option<u64>, chromium: bool, firefox: bool) -> 
     size > 0 && previous == Some(size) && !chromium && !firefox
 }
 
+#[derive(Clone)]
+struct ImportConfirmation {
+    root: std::path::PathBuf,
+    source_path: String,
+    remember: bool,
+}
 struct Proposal {
+    confirmation: Option<ImportConfirmation>,
     created: Instant,
     bytes: Vec<u8>,
     link: Link,
@@ -249,6 +256,51 @@ pub fn refresh(app: &tauri::AppHandle) {
     }
     let _ = apply(app, !owners.is_empty());
 }
+/// Setup never waits for package hashing or route registration. The initial link is
+/// processed by this same worker only after refresh; frontend pickup remains managed state.
+pub fn startup(app: tauri::AppHandle, initial_link: Option<String>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        refresh(&app);
+        if let Some(link) = initial_link {
+            receive(app, link);
+        }
+    });
+}
+
+pub(crate) struct ConfirmedImport {
+    pub addon_id: String,
+    pub group: String,
+    pub target: Option<Target>,
+}
+impl Intake {
+    pub(crate) fn consume_import(
+        &self,
+        id: &str,
+        root: &Path,
+        source_path: &str,
+    ) -> Result<ConfirmedImport, String> {
+        self.sweep();
+        let mut proposals = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let proposal = proposals.get_mut(id).ok_or("handoff.expired")?;
+        let confirmation = proposal
+            .confirmation
+            .as_ref()
+            .filter(|c| c.root == root && c.source_path == source_path)
+            .ok_or("handoff.invalid")?;
+        let target = confirmation.remember.then(|| Target {
+            root: root.to_string_lossy().into_owned(),
+            group_title: proposal.link.group_title.clone(),
+            notebook_title: String::new(),
+        });
+        proposal.confirmation = None;
+        Ok(ConfirmedImport {
+            addon_id: proposal.addon_id.clone(),
+            group: proposal.link.group.clone(),
+            target,
+        })
+    }
+}
+
 #[tauri::command]
 pub fn handoff_proposals(state: tauri::State<'_, Intake>) -> Vec<Display> {
     state.sweep();
@@ -326,24 +378,17 @@ pub async fn handoff_accept(
     )
     .await
     .map_err(|e| e.to_string())?;
-    if remember {
-        let remember_app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            crate::addons::handoffs::remember(
-                &remember_app,
-                &addon_id,
-                link.group,
-                Target {
-                    root,
-                    group_title: link.group_title,
-                    notebook_title: String::new(),
-                },
-            )?;
-            Ok::<_, String>(())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-    }
+    // Copying a reference does not prove PDF parsing or page publication succeeded.
+    let confirmed_root = crate::workspace::ensure_allowed(&app.state(), &root)?;
+    let state = app.state::<Intake>();
+    let mut proposals = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    let proposal = proposals.get_mut(&proposal_id).ok_or("handoff.expired")?;
+    proposal.confirmation = Some(ImportConfirmation {
+        root: confirmed_root,
+        source_path: reference.clone(),
+        remember,
+    });
+
     Ok(reference)
 }
 #[tauri::command]
@@ -484,6 +529,72 @@ mod tests {
             .unwrap(),
         )
     }
+    #[test]
+    fn handoff_confirmation_is_one_shot_and_bound_to_root_and_reference() {
+        let (declaration, fixture) = fixture();
+        let link = parse(fixture["real"].as_str().unwrap(), &declaration).unwrap();
+        let source = Source {
+            addon_id: "source".into(),
+            declaration,
+            strings: crate::addons::handoffs::Tables {
+                en: BTreeMap::new(),
+                de: BTreeMap::new(),
+            },
+        };
+        let state = Intake::default();
+        let now = Instant::now();
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().to_path_buf();
+        state.1.lock().unwrap().insert(
+            "id".into(),
+            (
+                now,
+                Display {
+                    raw: String::new(),
+                    id: "id".into(),
+                    source,
+                    link: link.clone(),
+                    status: "ready".into(),
+                    folder: String::new(),
+                    error: None,
+                },
+            ),
+        );
+        state.0.lock().unwrap().insert(
+            "id".into(),
+            Proposal {
+                confirmation: Some(ImportConfirmation {
+                    root: root.clone(),
+                    source_path: "references/copied.pdf".into(),
+                    remember: true,
+                }),
+                created: now,
+                bytes: vec![],
+                link,
+                addon_id: "source".into(),
+            },
+        );
+        assert!(
+            state
+                .consume_import("id", &root.join("other"), "references/copied.pdf")
+                .is_err()
+        );
+        assert!(
+            state
+                .consume_import("id", &root, "references/other.pdf")
+                .is_err()
+        );
+        let confirmed = state
+            .consume_import("id", &root, "references/copied.pdf")
+            .unwrap();
+        assert!(confirmed.target.is_some());
+        assert!(
+            state
+                .consume_import("id", &root, "references/copied.pdf")
+                .is_err()
+        );
+    }
+
     #[test]
     fn handoff_display_entries_are_bounded_and_expire_on_access() {
         let (declaration, fixture) = fixture();

@@ -4,6 +4,7 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const de = {
   handoff: {
+    "rememberFailed": "Die Seiten wurden importiert, aber das Ziel konnte nicht gespeichert werden.",
     "label": "PDF-Übergabe",
     "defaultFolder": "Downloads\\{{folder}}",
     "retry": "Erneut versuchen",

@@ -1464,7 +1464,7 @@ export function createSession(env: SessionEnvironment) {
 
   /** `replacing` names a page the PDF takes the place of: a new notebook's blank first page. */
   /** `pageList` picks PDF pages in print-dialog form ("1-3, 7"); empty or absent takes them all. */
-  async function importPdf(position: PagePosition, replacing?: string, pageList?: string, referencePath?: string) {
+  async function importPdf(position: PagePosition, replacing?: string, pageList?: string, referencePath?: string, handoffProposalId?: string) {
     env.moreOpen = false;
     if (!env.tauriAvailable) return;
     return await replacingPage(async () => {
@@ -1493,6 +1493,7 @@ export function createSession(env: SessionEnvironment) {
           activePageId,
           replacing,
           chosen,
+          handoffProposalId,
         );
         resetPageEntries();
         applySnapshot(result.snapshot);

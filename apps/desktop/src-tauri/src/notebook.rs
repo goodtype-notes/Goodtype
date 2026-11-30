@@ -522,6 +522,8 @@ pub async fn read_pdf_reference(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPdfPagesRequest {
+    #[serde(default)]
+    handoff_proposal_id: Option<String>,
     modified_at: String,
     position: PagePosition,
     source_path: String,
@@ -537,26 +539,66 @@ pub struct ImportPdfPagesRequest {
 
 #[tauri::command]
 pub async fn import_pdf_pages(
+    app: tauri::AppHandle,
     roots: tauri::State<'_, AllowedRoots>,
     histories: tauri::State<'_, NotebookHistories>,
     root: String,
     request: ImportPdfPagesRequest,
 ) -> Result<StructureHistoryResult, NotebookError> {
     on_notebook(&roots, &histories, root, move |root, store| {
-        observe_structure(store, root, &request.active_page_id)?;
-        let snapshot = storage::import_pdf_pages(
-            root,
-            &request.modified_at,
-            &request.position,
-            &request.source_path,
-            &request.geometries,
-            request.pdf_pages.as_deref(),
-            request.replacing.as_deref(),
-        )
-        .map_err(NotebookError::from)?;
-        advance_structure_result(store, root, snapshot)
+        let confirmation = request
+            .handoff_proposal_id
+            .as_deref()
+            .map(|id| {
+                use tauri::Manager;
+                app.state::<crate::handoff::Intake>()
+                    .consume_import(id, root, &request.source_path)
+                    .map_err(NotebookError::other)
+            })
+            .transpose()?;
+        let (result, warning) = import_pdf_pages_commit(root, store, &request, || {
+            if let Some(confirmation) = confirmation
+                && let Some(target) = confirmation.target
+            {
+                crate::addons::handoffs::remember(
+                    &app,
+                    &confirmation.addon_id,
+                    confirmation.group,
+                    target,
+                )?;
+            }
+            Ok(())
+        })?;
+        // The page commit has succeeded. A device-policy failure must not invite a
+        // retry of the page transaction and duplicate the imported pages.
+        if let Some(error) = warning {
+            use tauri::Emitter;
+            eprintln!("Could not remember imported handoff target: {error}");
+            let _ = app.emit("handoff-error", "handoff.rememberFailed");
+        }
+        Ok(result)
     })
     .await
+}
+
+fn import_pdf_pages_commit(
+    root: &Path,
+    store: &mut HistoryStore,
+    request: &ImportPdfPagesRequest,
+    remember: impl FnOnce() -> Result<(), String>,
+) -> Result<(StructureHistoryResult, Option<String>), NotebookError> {
+    observe_structure(store, root, &request.active_page_id)?;
+    let snapshot = storage::import_pdf_pages(
+        root,
+        &request.modified_at,
+        &request.position,
+        &request.source_path,
+        &request.geometries,
+        request.pdf_pages.as_deref(),
+        request.replacing.as_deref(),
+    )?;
+    let result = advance_structure_result(store, root, snapshot)?;
+    Ok((result, remember().err()))
 }
 
 #[tauri::command]
@@ -1517,4 +1559,66 @@ pub async fn apply_helper_page_proposal(
         crate::helper::new_page::apply(&helper, Some(&app), root, store, input)
     })
     .await
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    #[test]
+    fn handoff_failed_page_import_preserves_previous_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("book");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/notebooks/minimal");
+        let initial = storage::open_notebook(&fixture).unwrap();
+        std::fs::create_dir_all(root.join("references")).unwrap();
+        std::fs::copy(
+            fixture.join("references/lecture.pdf"),
+            root.join("references/lecture.pdf"),
+        )
+        .unwrap();
+        storage::create_notebook(&root, &initial).unwrap();
+        let policy_path = temp.path().join("targets.json");
+        let mut target = crate::handoff::DeviceState::default();
+        target.targets.insert(
+            "group".into(),
+            crate::handoff::Target {
+                root: "previous-notebook".into(),
+                group_title: "Group".into(),
+                notebook_title: String::new(),
+            },
+        );
+        crate::store::write_json(&policy_path, &target, 65536).unwrap();
+        let before = std::fs::read(&policy_path).unwrap();
+        let mut request = ImportPdfPagesRequest {
+            handoff_proposal_id: None,
+            modified_at: "2026-11-30T12:00:00Z".into(),
+            position: PagePosition::Last,
+            source_path: "references/lecture.pdf".into(),
+            geometries: vec![],
+            pdf_pages: None,
+            active_page_id: initial.page.id.clone(),
+            replacing: None,
+        };
+        let mut history = HistoryStore::default();
+        let result = import_pdf_pages_commit(&root, &mut history, &request, || {
+            target.targets.get_mut("group").unwrap().root = root.to_string_lossy().into_owned();
+            crate::store::write_json(&policy_path, &target, 65536)
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&policy_path).unwrap(), before);
+        assert_eq!(
+            storage::open_notebook(&root).unwrap().manifest.pages.len(),
+            initial.manifest.pages.len()
+        );
+        // The same callback is reached only after a valid transaction publishes pages.
+        request.geometries.push(initial.page.geometry);
+        let result = import_pdf_pages_commit(&root, &mut history, &request, || {
+            target.targets.get_mut("group").unwrap().root = root.to_string_lossy().into_owned();
+            crate::store::write_json(&policy_path, &target, 65536)
+        })
+        .unwrap();
+        assert!(result.1.is_none());
+        assert_ne!(std::fs::read(&policy_path).unwrap(), before);
+    }
 }

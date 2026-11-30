@@ -16,7 +16,7 @@
   $effect(() => { proposal?.status; panel?.querySelector<HTMLElement>(".add:not(:disabled), button")?.focus(); });
   function failed(raw:unknown) {
     const [key,folder] = (raw instanceof Error ? raw.message : String(raw)).split("|");
-    const known = ["noLibrary","invalid","version","noOwner","missing","timeout","pdf","large","expired","foreign","busy"] as const;
+    const known = ["rememberFailed","noLibrary","invalid","version","noOwner","missing","timeout","pdf","large","expired","foreign","busy"] as const;
     const name = known.find(name => key === `handoff.${name}`);
     error = name ? notice(`handoff.${name}`,{folder:folder ?? proposal?.folder ?? ""}) : notice("handoff.error",{error:String(raw)});
   }
