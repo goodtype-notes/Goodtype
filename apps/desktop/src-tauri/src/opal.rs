@@ -2,7 +2,7 @@
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -107,9 +107,11 @@ pub fn parse(raw: &str) -> Result<Link, String> {
         item,
     })
 }
+#[cfg(any(windows, test))]
 pub fn command(exe: &str) -> String {
     format!("\"{exe}\" \"%1\"")
 }
+#[cfg(any(windows, test))]
 pub fn is_ours(command: &str) -> bool {
     let Some(rest) = command.strip_prefix('"') else {
         return false;
@@ -123,6 +125,7 @@ pub fn is_ours(command: &str) -> bool {
                 || name.eq_ignore_ascii_case("goodtype-desktop.exe")
         })
 }
+#[cfg(any(windows, test))]
 fn finished(size: u64, previous: Option<u64>, chromium: bool, firefox: bool) -> bool {
     size > 0 && previous == Some(size) && !chromium && !firefox
 }
