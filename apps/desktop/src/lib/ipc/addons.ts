@@ -43,13 +43,14 @@ export async function mathRecognitionAddon(): Promise<RecognitionAddon | undefin
 
 export type AddonPermission =
   | "picked-import-file" | "derived-import-artwork" | "publish-import-batch"
-  | "selected-ink" | "add-page-objects" | "read-pages" | "own-objects" | "react-to-changes";
+  | "handoff-folder" | "selected-ink" | "add-page-objects" | "read-pages" | "own-objects" | "react-to-changes";
 
 type Release = { version: string; sizeBytes: number };
 
-export type AddonApproval = { token: string; version: string; permissions: AddonPermission[] };
+export type AddonApproval = { handoffFolder?: string | null; token: string; version: string; permissions: AddonPermission[] };
 
 export type ManagedAddon = {
+  handoffFolder?: string | null;
   id: string;
   name: { en: string; de: string };
   summary: AddonName | null;

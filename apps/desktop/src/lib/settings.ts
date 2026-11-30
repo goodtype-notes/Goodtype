@@ -109,9 +109,6 @@ export type HelperPermission = "allow" | "ask" | "never";
 export type HelperPermissions = { pages: HelperPermission; presets: HelperPermission; pageNames: HelperPermission };
 
 export type AppSettings = {
-  opalEnabled: boolean;
-  opalFolder: string | null;
-  opalCourses: Record<string,{root: string; courseTitle: string}>;
   themeId: string;
   aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
   uiLanguage: "en" | "de";
@@ -196,7 +193,6 @@ export type AppSettings = {
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  opalEnabled: false, opalFolder: null, opalCourses: {},
   themeId: "",
   aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow" }, pageLimit: 8 },
   uiLanguage: "en",
