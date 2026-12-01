@@ -109,13 +109,13 @@
   import { SHELF_ROOT, type ShelfLocation } from "../library/location";
   import { DEFAULT_SETTINGS, loadSettings, saveSettings, ERASER_RADIUS_PT, HIGHLIGHTER_TAPER, MAX_SWATCHES, MAX_WIDTHS, MM_PER_PT, colorName, penType, withRecentColor, type AppSettings, type PenPreset } from "../settings";
 
-  async function insertHandoff(id: string, destination: HandoffDestination, remember: boolean) {
+  async function insertHandoff(id: string, destination: HandoffDestination) {
     if (!await handoffLibrary()) throw new Error("handoff.noLibrary");
     const root = destination.kind === "new"
       ? await handoffCreate(destination.parent, destination.name)
       : await handoffOpen(destination.path);
     if (!await session.openNotebookAt(root, {createIfMissing:destination.kind === "new"})) throw new Error("handoff.openFailed");
-    const reference = await handoffAccept(root,id,remember);
+    const reference = await handoffAccept(root,id,destination.kind === "new");
     const starter = destination.kind === "new" ? session.activePageId : undefined;
     const position = starter ? {kind:"before" as const,pageId:starter} : {kind:"last" as const};
     if (!await session.importPdf(position,starter,undefined,reference,id)) throw new Error("handoff.importFailed");

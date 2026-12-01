@@ -44,5 +44,9 @@
   "label": "source",
   "subgroup": {
     "param": "category"
+  },
+  "open": {
+    "url": "https://bildungsportal.sachsen.de/opal/",
+    "label": "openSource"
   }
 }

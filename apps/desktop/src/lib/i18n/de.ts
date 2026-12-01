@@ -4,6 +4,7 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const de = {
   handoff: {
+    "openSourceFailed": "Der Browser konnte nicht geöffnet werden. Bitte versuche es erneut.",
     "other": "Anderes Notebook…",
     "notebookName": "Notebookname",
     "libraryFolder": "Bibliotheksordner",
@@ -11,7 +12,6 @@ export const de = {
     "useFolder": "Diesen Ordner verwenden",
     "libraryFailed": "Der Bibliotheksordner konnte nicht geöffnet werden.",
     "outsideLibrary": "Wähle ein Notebook innerhalb der aktuellen Bibliothek.",
-    "remember": "Für {{group}} merken",
 
     "pdfUnreadable": "Diese PDF ist passwortgeschützt oder beschädigt und kann nicht importiert werden.",
     "openFailed": "Das Notebook konnte nicht geöffnet werden.",

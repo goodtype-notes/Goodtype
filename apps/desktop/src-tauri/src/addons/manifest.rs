@@ -263,6 +263,13 @@ pub(super) fn release_version(version: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// String table keys also accept camelCase (for example `openSource`).
+pub(crate) fn string_key(value: &str) -> bool {
+    value.len() <= 48
+        && value
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
 pub(crate) fn identifier(value: &str) -> bool {
     value.len() <= 48
         && value.split('-').all(|part| {
@@ -668,7 +675,7 @@ pub(super) fn parse(bytes: &[u8], addon: &Addon, version: &str) -> Result<Manife
             .into_iter()
             .flatten()
             .any(|(key, text)| {
-                !identifier(key)
+                !string_key(key)
                     || !(1..=256).contains(&text.chars().count())
                     || text.contains(['<', '>'])
                     || text.contains("{{")

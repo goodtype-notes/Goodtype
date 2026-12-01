@@ -2,6 +2,7 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const en = {
   handoff: {
+    "openSourceFailed": "The browser could not be opened. Please try again.",
     "other": "Other notebook…",
     "notebookName": "Notebook name",
     "libraryFolder": "Library folder",
@@ -9,7 +10,6 @@ export const en = {
     "useFolder": "Use this folder",
     "libraryFailed": "The library folder could not be opened.",
     "outsideLibrary": "Choose a notebook inside the current library.",
-    "remember": "Remember for {{group}}",
 
     "pdfUnreadable": "This PDF is password-protected or damaged and can't be imported.",
     "openFailed": "The notebook could not be opened.",

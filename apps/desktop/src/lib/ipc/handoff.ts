@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 export type HandoffSource = {
   addonId: string;
-  declaration: { route:string; folder:string; label:string };
+  declaration: { route:string; folder:string; label:string;open?:{url:string;label:string} };
   strings: {en: Record<string,string>;de:Record<string,string>};
 };
 export type HandoffProposal = {
@@ -11,7 +11,7 @@ export type HandoffProposal = {
   status:"waiting"|"ready"|"failed";folder:string;error:string|null;
 };
 export type HandoffState = {folder:string|null;targets:Record<string,{root:string;groupTitle:string;group?:string;subgroup?:string|null;subgroupLabel?:string|null;notebookTitle?:string}>};
-export const handoffAccept = (root:string,proposalId:string,remember:boolean) => invoke<string>("handoff_accept",{root,proposalId,remember});
+export const handoffAccept = (root:string,proposalId:string,newNotebook=false) => invoke<string>("handoff_accept",{root,proposalId,newNotebook});
 export const handoffDismiss = (proposalId:string) => invoke<void>("handoff_dismiss",{proposalId});
 export const handoffProposals = () => invoke<HandoffProposal[]>("handoff_proposals");
 export const handoffError = () => invoke<string|null>("handoff_error");
@@ -38,3 +38,6 @@ export function relativeHandoffPath(library:string,root:string):string|null {
   if(path.toLowerCase()===parent.toLowerCase()) return "";
   return path.toLowerCase().startsWith(parent.toLowerCase()+"/") ? path.slice(parent.length+1) : null;
 }
+
+export const handoffOpenEntries = () => invoke<HandoffSource[]>("handoff_open_entries");
+export const handoffOpenSource = (addonId:string,folder:string) => invoke<void>("handoff_open_source",{addonId,folder});

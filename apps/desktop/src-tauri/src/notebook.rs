@@ -565,6 +565,7 @@ pub async fn import_pdf_pages(
                     &confirmation.addon_id,
                     confirmation.group,
                     target,
+                    confirmation.last_folder,
                 )?;
             }
             Ok(())

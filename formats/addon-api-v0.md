@@ -560,7 +560,7 @@ present, remembered targets are keyed by both the group and raw enum value;
 otherwise they use the group alone. Group-only legacy targets remain group-level.
 Exact matches preselect that notebook. Otherwise a remembered target of the same
 group suggests a new notebook in that target's library folder, named
-"<groupTitle> ? <localized subgroup label>". The sheet also offers the current
+"<groupTitle> – <localized subgroup label>". The sheet also offers the current
 notebook and a browser for any other notebook, an editable new name and an
 existing library folder. Every destination is resolved inside the selected
 library by Rust; frontend absolute paths never expand notebook authority.
@@ -580,7 +580,7 @@ and addon details disclose the named Downloads folder and the one-PDF scope.
 
 | API | Changes | Breaking changes |
 | --- | --- | --- |
-| `goodtype-api 0.1` (2026-12-01) | Optional enum-backed `subgroup`, library-contained destination choices, and successful-import-only remembered targets. | Additive. |
+| `goodtype-api 0.1` (2026-12-01) | Optional enum-backed `subgroup`, validated HTTPS `open` Library entries with persisted last folder, library-contained destination choices, and successful-import-only remembered targets. | Additive. |
 | `goodtype-api 0.1` (2026-11-30) | `link-handoff-v0`: declarative content-pack handoffs, `handoff-folder` permission, per-addon folder and confirmed-target state. | Additive; older hosts reject the required host feature. |
 | `goodtype-api 0.1` | Initial beta specification for manifest v1, index format 1 and session v0. Documents the retained CLI adapter. | Initial version. |
 
@@ -894,3 +894,21 @@ The flag never enables Rust execution. There is no environment-variable sideload
 After the outstanding W1 evidence is accepted, enable `wasm-tier` in the shipping build and apply
 only the experimental config's `wasm-unsafe-eval`/`worker-src 'self'` CSP additions to the normal
 config in one reviewed change. Do not claim production acceptance from Rust or Node tests.
+
+#### Library entry for a handoff
+
+A declaration may include `open: {"url":"https://example.org/","label":"openSource"}`.
+The URL must be HTTPS, include a host, contain no credentials, and be at most 512 bytes.
+The label key must exist in both manifest language tables. The Windows Library lists enabled
+handoff owners with this entry beside the notebook creation actions. The host resolves the URL
+from the declaration and opens the default browser; Goodtype makes no network request.
+The command accepts only the addon ID and a Library-relative folder, validated by Rust.
+That folder is persisted per addon as `lastFolder` in addon policy, also updated after successful
+handoff imports into newly created notebooks. Preselection uses the exact group/subgroup target,
+then a new notebook in a same-group target's folder, then a new notebook in the last folder,
+then the Library root. Rust resolves stored relative folders at use time; a missing, renamed or
+out-of-library folder silently falls back to root. Every confirmed successful page import learns
+the target automatically through a one-shot Rust confirmation. There is no Remember toggle.
+Removing the addon removes its last folder and learned targets.
+
+String table keys accept camelCase as well as existing kebab-case keys; `openSource` is a valid key.

@@ -22,7 +22,8 @@
       "solution": "Solution",
       "exam": "Exam",
       "other": "Other",
-      "number": "No."
+      "number": "No.",
+      "openSource": "Import from OPAL"
     },
     "de": {
       "name": "OPAL-Redesign-Übergabe",
@@ -32,7 +33,8 @@
       "solution": "Lösung",
       "exam": "Prüfung",
       "other": "Sonstiges",
-      "number": "Nr."
+      "number": "Nr.",
+      "openSource": "Aus OPAL importieren"
     }
   },
   "contents": {

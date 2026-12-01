@@ -196,7 +196,7 @@ fn finished(size: u64, previous: Option<u64>, chromium: bool, firefox: bool) -> 
 struct ImportConfirmation {
     root: std::path::PathBuf,
     source_path: String,
-    remember: bool,
+    new_folder: Option<String>,
 }
 struct Proposal {
     confirmation: Option<ImportConfirmation>,
@@ -231,6 +231,8 @@ pub struct Display {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceState {
     pub folder: Option<String>,
+    #[serde(default)]
+    pub last_folder: String,
     pub targets: BTreeMap<String, Target>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -308,6 +310,7 @@ pub(crate) struct ConfirmedImport {
     pub addon_id: String,
     pub group: String,
     pub target: Option<Target>,
+    pub last_folder: Option<String>,
 }
 impl Intake {
     pub(crate) fn consume_import(
@@ -324,7 +327,7 @@ impl Intake {
             .as_ref()
             .filter(|c| c.root == root && c.source_path == source_path)
             .ok_or("handoff.invalid")?;
-        let target = confirmation.remember.then(|| Target {
+        let target = Some(Target {
             root: root.to_string_lossy().into_owned(),
             group: proposal.link.group.clone(),
             subgroup: proposal.link.subgroup.clone(),
@@ -332,11 +335,13 @@ impl Intake {
             group_title: proposal.link.group_title.clone(),
             notebook_title: String::new(),
         });
+        let last_folder = confirmation.new_folder.clone();
         proposal.confirmation = None;
         Ok(ConfirmedImport {
             addon_id: proposal.addon_id.clone(),
             group: target_key(&proposal.link.group, proposal.link.subgroup.as_deref()),
             target,
+            last_folder,
         })
     }
 }
@@ -389,7 +394,7 @@ pub async fn handoff_accept(
     app: tauri::AppHandle,
     root: String,
     proposal_id: String,
-    remember: bool,
+    new_notebook: Option<bool>,
 ) -> Result<String, String> {
     app.state::<Intake>().sweep();
     let (bytes, link, addon_id) = {
@@ -411,7 +416,7 @@ pub async fn handoff_accept(
     }
     let check_app = app.clone();
     let check_root = root.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let (_, parent) = tauri::async_runtime::spawn_blocking(move || {
         crate::library::handoff_location(&check_app, &check_app.state(), Path::new(&check_root))
     })
     .await
@@ -433,7 +438,7 @@ pub async fn handoff_accept(
     proposal.confirmation = Some(ImportConfirmation {
         root: confirmed_root,
         source_path: reference.clone(),
-        remember,
+        new_folder: new_notebook.unwrap_or(false).then_some(parent),
     });
 
     Ok(reference)
@@ -487,12 +492,14 @@ pub async fn handoff_linked_notebook(
     let roots = crate::workspace::AllowedRoots(roots.0.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let state = crate::addons::handoffs::state(&app, &addon_id)?;
-        Ok(lookup_targets(
-            &state.targets,
-            &group,
-            subgroup.as_deref(),
-            |target| crate::library::handoff_location(&app, &roots, Path::new(&target.root)).ok(),
-        ))
+        let mut result = lookup_targets(&state.targets, &group, subgroup.as_deref(), |target| {
+            crate::library::handoff_location(&app, &roots, Path::new(&target.root)).ok()
+        });
+        if result.folder.is_none() {
+            let library = crate::library::current_root(&app, &roots)?;
+            result.folder = Some(valid_last_folder(&library, &state.last_folder));
+        }
+        Ok(result)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -596,6 +603,61 @@ pub fn forward(_: Option<&str>) -> bool {
 }
 #[cfg(not(windows))]
 pub fn receive(_: tauri::AppHandle, _: String) {}
+
+#[tauri::command]
+pub async fn handoff_open_entries(app: tauri::AppHandle) -> Result<Vec<Source>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(crate::addons::handoffs::owners(&app)?
+            .into_iter()
+            .filter(|s| s.declaration.open.is_some())
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn handoff_open_source(
+    app: tauri::AppHandle,
+    addon_id: String,
+    folder: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = crate::addons::handoffs::owners(&app)?
+            .into_iter()
+            .find(|s| s.addon_id == addon_id)
+            .ok_or("handoff.noOwner")?;
+        let open = source.declaration.open.ok_or("handoff.noOwner")?;
+        let library = crate::library::current_root(&app, &app.state())?;
+        let target = crate::library::resolve(&library, &folder)?;
+        if !target.is_dir() || crate::library::is_notebook(&target) {
+            return Err("handoff.outsideLibrary".into());
+        }
+        #[cfg(windows)]
+        windows::open_source(&open.url)?;
+        #[cfg(not(windows))]
+        {
+            let _ = open;
+            return Err("handoff.openSourceFailed".into());
+        }
+        #[cfg(windows)]
+        {
+            crate::addons::handoffs::set_last_folder(&app, &addon_id, folder)?;
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn valid_last_folder(library: &Path, folder: &str) -> String {
+    if crate::library::resolve(library, folder)
+        .is_ok_and(|p| p.is_dir() && !crate::library::is_notebook(&p))
+    {
+        folder.into()
+    } else {
+        String::new()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -706,7 +768,7 @@ mod tests {
                 confirmation: Some(ImportConfirmation {
                     root: root.clone(),
                     source_path: "references/copied.pdf".into(),
-                    remember: true,
+                    new_folder: None,
                 }),
                 created: now,
                 bytes: vec![],
@@ -839,4 +901,28 @@ mod tests {
         assert!(!expired(now, now + Duration::from_secs(299)));
         assert!(expired(now, now + Duration::from_secs(300)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn handoff_last_folder_is_persisted_and_validated_at_use() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("subject")).unwrap();
+    assert_eq!(valid_last_folder(home.path(), "subject"), "subject");
+    for folder in ["missing", "../escape", "C:/outside"] {
+        assert_eq!(valid_last_folder(home.path(), folder), "");
+    }
+    std::fs::remove_dir(home.path().join("subject")).unwrap();
+    assert_eq!(valid_last_folder(home.path(), "subject"), "");
+    let state = DeviceState {
+        last_folder: "subject".into(),
+        ..Default::default()
+    };
+    let encoded = serde_json::to_string(&state).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DeviceState>(&encoded)
+            .unwrap()
+            .last_folder,
+        "subject"
+    );
 }

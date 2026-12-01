@@ -6,7 +6,7 @@
   import { dismissable } from "./dismiss";
   import { t, locale, formatNumber, notice, renderMessage, type UiText } from "../i18n";
   import { handoffRetry, handoffDisplayTitle, sourceText, handoffDismiss, handoffProposals, handoffError, handoffLinkedNotebook, listenHandoffProposal, listenHandoffError, type HandoffDestination, type HandoffProposal } from "../ipc/handoff";
-  let { current, currentTitle, onInsert }: {current:string;currentTitle:string;onInsert:(id:string,target:HandoffDestination,remember:boolean)=>Promise<void>} = $props();
+  let { current, currentTitle, onInsert }: {current:string;currentTitle:string;onInsert:(id:string,target:HandoffDestination)=>Promise<void>} = $props();
   let proposal = $state<HandoffProposal>();
   let error = $state<UiText>();
   let library = $state<string|null>(null), hasGroup = $state(false);
@@ -14,12 +14,11 @@
   let otherPath = $state(""), otherName = $state("");
   const currentPath = $derived(library ? relativeHandoffPath(library,current) : null);
   let target = $state("new"), linked = $state(""), linkedTitle = $state("");
-  let remember = $state(false), busy = $state(false);
+  let busy = $state(false);
   let panel = $state<HTMLElement>();
   const title = $derived(handoffDisplayTitle(proposal?.link.title ?? "") || $t("handoff.file"));
   const groupTitle = $derived(proposal?.link.groupTitle || proposal?.link.group || "");
   const subgroupTitle = $derived(proposal?.link.subgroupLabel ? sourceText(proposal.source,proposal.link.subgroupLabel,$locale) : "");
-  const scopeTitle = $derived(groupTitle + (subgroupTitle ? ` \u00b7 ${subgroupTitle}` : ""));
   const notebookTitle = $derived(target === "new" ? newName : target === "current" ? currentTitle : target === "other" ? otherName : linkedTitle);
   $effect(()=>{if(!nameEdited) newName = hasGroup && subgroupTitle ? `${groupTitle} \u2013 ${subgroupTitle}` : groupTitle;});
   const detail = $derived(proposal?.link.details.map(([label,n]) => sourceText(proposal!.source,label,$locale) + (n === null ? "" : ` ${formatNumber(n)}`)).join(" \u00b7 ") ?? "");
@@ -33,7 +32,7 @@
   async function receive(next:HandoffProposal) {
     if (proposal?.id === next.id) { proposal = next; if (next.error) failed(next.error); return; }
     if (proposal && proposal.status !== "failed") return;
-    proposal = next; error = undefined; remember = false; linked = "";
+    proposal = next; error = undefined; linked = "";
     nameEdited=false;hasGroup=false;newFolder="";otherPath="";otherName="";choosingFolder=false;
     try {
       library = await libraryRoot();
@@ -42,7 +41,7 @@
       if (proposal?.id !== next.id) return;
       linked = lookup.path ?? ""; linkedTitle = lookup.notebookTitle ?? "";
       hasGroup=lookup.hasGroup;newFolder=lookup.folder ?? "";
-      target=lookup.path!==null ? "linked" : lookup.hasGroup ? "new" : currentPath!==null ? "current" : "new";
+      target=lookup.path!==null ? "linked" : "new";
     } catch(error) { linked="";target="new";failed(error); }
     if (next.error) failed(next.error);
   }
@@ -66,7 +65,7 @@
     busy = true; error = undefined;
     try {
       const destination:HandoffDestination = target === "new" ? {kind:"new",parent:newFolder,name:newName} : {kind:"existing",path:target === "linked" ? linked : target === "current" ? currentPath! : otherPath};
-      await onInsert(proposal.id,destination,remember);
+      await onInsert(proposal.id,destination);
       await handoffDismiss(proposal.id); proposal = undefined; await nextProposal();
     } catch(error) { failed(error); } finally { busy = false; }
   }
@@ -107,7 +106,6 @@
       {:else if target==="other"}
         <HandoffLibraryPicker disabled={busy} mode="notebook" initialPath={newFolder} selected={otherPath} onPick={(path,name)=>{otherPath=path;otherName=name;}} />
       {/if}
-      <div class="field"><span class="field-label">{$t("handoff.group")}</span><button class="chip" aria-pressed={remember} class:on={remember} disabled={busy} onclick={()=>remember=!remember}>{$t("handoff.remember",{group:scopeTitle})}</button></div>
     {/if}
     {#if error}<p role="alert" class="problem">{renderMessage(error,$t)}</p>{/if}
   </div>
