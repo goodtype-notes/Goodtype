@@ -4,6 +4,7 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const de = {
   developer: {
+    "forced": "In Entwicklungs-Builds immer an",
     "title": "Entwicklermodus",
     "hint": "Lokale Addons laden und Testfunktionen aktivieren.",
     "confirm": "Lokale Addons werden von Goodtype weder geprüft noch signiert. Sie laufen mit den Berechtigungen, denen du zustimmst. Lade Addons nur von Personen, denen du vertraust.",

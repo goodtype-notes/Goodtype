@@ -2,6 +2,7 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const en = {
   developer: {
+    "forced": "Always on in development builds",
     "title": "Developer mode",
     "hint": "Load local addons and enable testing features.",
     "confirm": "Local addons are not checked or signed by Goodtype. They run with the permissions you approve. Load addons only from people you trust.",

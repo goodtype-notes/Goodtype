@@ -134,6 +134,7 @@
 
   function apply(item: SettingItem, value: boolean | string | number) {
     if (item.id === "inlineTextFont" && onFontChange) { onFontChange(value as string); return; }
+    if (item.id === "developerMode" && settings.developerModeForced) return;
     if (item.id === "developerMode" && value === true) { confirmDeveloper = true; return; }
     const control = item.control;
     if (control.kind === "toggle") onChange(control.write(settings, value as boolean));
@@ -190,6 +191,7 @@
 {#snippet control(item: SettingItem)}
   {#if item.control.kind === "toggle"}
     {@const on = item.control.read(settings)}
+    {#if item.id === "developerMode" && settings.developerModeForced}<span class="hint">{$t("developer.forced")}</span>{/if}
     <button
       type="button"
       role="switch"
