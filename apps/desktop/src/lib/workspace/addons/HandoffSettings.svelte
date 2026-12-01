@@ -1,11 +1,12 @@
 <script lang="ts">
   import { t, locale, notice, renderMessage, type UiText } from "../../i18n";
-  import { handoffState, handoffSetFolder, handoffForget, handoffPickFolder, handoffRegistrationStatus, type HandoffState } from "../../ipc/handoff";
+  import { sourceText, handoffSources, type HandoffSource, handoffState, handoffSetFolder, handoffForget, handoffPickFolder, handoffRegistrationStatus, type HandoffState } from "../../ipc/handoff";
   let {addonId,folder,enabled}:{addonId:string;folder:string;enabled:boolean} = $props();
   let preferences = $state<HandoffState>({folder:null,targets:{}});
+  let source = $state<HandoffSource>();
   let problem = $state<UiText>();
   let busy = $state(false);
-  async function refresh() { preferences = await handoffState(addonId); const error = await handoffRegistrationStatus(); problem = error ? notice(error === "handoff.foreign" ? "handoff.foreign" : "handoff.error",{error}) : undefined; }
+  async function refresh() { source = (await handoffSources()).find(s=>s.addonId===addonId); preferences = await handoffState(addonId); const error = await handoffRegistrationStatus(); problem = error ? notice(error === "handoff.foreign" ? "handoff.foreign" : "handoff.error",{error}) : undefined; }
   async function run(action:()=>Promise<unknown>) { busy=true; try {await action();await refresh();} catch(error) {problem=notice("handoff.error",{error:String(error)});} finally {busy=false;} }
   async function pick() { const chosen = await handoffPickFolder($locale); if(chosen) await handoffSetFolder(addonId,chosen); }
   $effect(()=>{addonId;enabled;folder;if("__TAURI_INTERNALS__" in window) void run(async()=>{});});
@@ -15,7 +16,7 @@
   <div class="row"><span class="hint">{$t("handoff.defaultFolder",{folder})}</span><button disabled={busy || !preferences.folder} onclick={()=>void run(()=>handoffSetFolder(addonId,null))}>{$t("handoff.resetFolder")}</button></div>
   <h3>{$t("handoff.targets")}</h3>
   {#each Object.entries(preferences.targets) as [group,target]}
-    <div class="row"><div class="copy"><strong>{target.groupTitle || group}</strong><span class="hint">{target.notebookTitle ?? target.root.split(/[\\/]/).pop()}</span></div><button disabled={busy} onclick={()=>void run(()=>handoffForget(addonId,group))}>{$t("handoff.remove")}</button></div>
+    <div class="row"><div class="copy"><strong>{target.groupTitle || target.group || group}{target.subgroupLabel && source ? ` \u00b7 ${sourceText(source,target.subgroupLabel,$locale)}` : ""}</strong><span class="hint">{target.notebookTitle ?? target.root.split(/[\\/]/).pop()}</span></div><button disabled={busy} onclick={()=>void run(()=>handoffForget(addonId,group))}>{$t("handoff.remove")}</button></div>
   {/each}
   {#if problem}<p class="problem" role="status">{renderMessage(problem,$t)}</p>{/if}
 </section>

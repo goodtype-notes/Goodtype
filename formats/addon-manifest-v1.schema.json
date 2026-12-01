@@ -794,6 +794,7 @@
         "label"
       ],
       "properties": {
+        "subgroup": { "type":"object", "additionalProperties":false, "required":["param"], "properties":{"param":{"type":"string","pattern":"^[A-Za-z0-9_-]+$","minLength":1,"maxLength":48}}, "$comment":"Must name a declared enum detail; enforced by semantic validation." },
         "route": {
           "type": "string",
           "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",

@@ -41,6 +41,12 @@ pub struct IntegerDetail {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Declaration {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_subgroup"
+    )]
+    pub subgroup: Option<Subgroup>,
     pub route: String,
     pub folder: String,
     pub version: Version,
@@ -73,6 +79,16 @@ pub struct Source {
     pub addon_id: String,
     pub declaration: Declaration,
     pub strings: Tables,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subgroup {
+    pub param: String,
+}
+fn optional_subgroup<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Subgroup>, D::Error> {
+    Subgroup::deserialize(input).map(Some)
 }
 fn optional_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Text>, D::Error> {
     Text::deserialize(input).map(Some)
@@ -112,6 +128,11 @@ impl Declaration {
                 .chain(self.group_title.iter())
                 .chain(self.title.iter())
                 .all(|t| param(&t.param) && (1..=200).contains(&t.max_length))
+            && self.subgroup.as_ref().is_none_or(|s| {
+                self.details
+                    .iter()
+                    .any(|d| matches!(d,Detail::Enum(e) if e.param == s.param))
+            })
             && self.details.len() <= 4
             && self.details.iter().all(|d| match d {
                 Detail::Enum(d) => {
@@ -247,6 +268,18 @@ pub(crate) fn remember(
         if !p.addons.get(id).is_some_and(|pref| pref.enabled) {
             return;
         }
+        if target.subgroup.is_none()
+            && p.handoffs
+                .get(id)
+                .and_then(|state| state.targets.get(&target.group))
+                .is_some_and(|old| old.group.is_empty())
+        {
+            p.handoffs
+                .get_mut(id)
+                .unwrap()
+                .targets
+                .remove(&target.group);
+        }
         p.handoffs
             .entry(id.into())
             .or_default()
@@ -367,6 +400,13 @@ mod tests {
             )
             .is_err()
         );
+        for invalid_param in ["item", "absent"] {
+            let mut invalid = declaration.clone();
+            invalid.subgroup = Some(Subgroup {
+                param: invalid_param.into(),
+            });
+            assert!(!invalid.valid(&strings));
+        }
         let mut missing = strings.clone();
         missing.de.remove("source");
         assert!(!declaration.valid(&missing));

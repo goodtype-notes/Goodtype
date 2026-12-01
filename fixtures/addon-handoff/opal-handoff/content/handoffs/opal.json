@@ -41,5 +41,8 @@
       "label": "number"
     }
   ],
-  "label": "source"
+  "label": "source",
+  "subgroup": {
+    "param": "category"
+  }
 }

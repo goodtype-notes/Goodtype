@@ -535,7 +535,7 @@ content pack may request, and only together with a handoff. There is no addon
 process or direct filesystem, registry, network or OS-link capability.
 
 The handoff is a closed JSON object with `route`, `folder`, `version`, `file`,
-`group`, optional `groupTitle` and `title`, optional `details`, and `label`.
+`group`, optional `groupTitle` and `title`, optional `details`, optional `subgroup`, and `label`.
 `route` is a catalog-approved kebab-case identifier, unique among enabled,
 compatible addons. The first owner retains the route; a conflicting addon is
 unavailable with a visible reason. `folder` is one Downloads subfolder, 1?48
@@ -554,6 +554,17 @@ Integer details render as their localized label followed by the formatted number
 All parameter names are unique. Links are at most 2000 characters; duplicate
 known parameters and invalid values are rejected, unknown parameters ignored.
 
+`subgroup` is an optional closed `{param}` object naming one declared enum detail.
+Other names and integer details MUST be rejected. When its link parameter is
+present, remembered targets are keyed by both the group and raw enum value;
+otherwise they use the group alone. Group-only legacy targets remain group-level.
+Exact matches preselect that notebook. Otherwise a remembered target of the same
+group suggests a new notebook in that target's library folder, named
+"<groupTitle> ? <localized subgroup label>". The sheet also offers the current
+notebook and a browser for any other notebook, an editable new name and an
+existing library folder. Every destination is resolved inside the selected
+library by Rust; frontend absolute paths never expand notebook authority.
+
 The host registers `goodtype://` only while a compatible enabled owner exists,
 never overwriting or deleting foreign registration. Pipe forwarding remains
 per-user and rejects remote clients. Reads use one handle whose final path is
@@ -569,6 +580,7 @@ and addon details disclose the named Downloads folder and the one-PDF scope.
 
 | API | Changes | Breaking changes |
 | --- | --- | --- |
+| `goodtype-api 0.1` (2026-12-01) | Optional enum-backed `subgroup`, library-contained destination choices, and successful-import-only remembered targets. | Additive. |
 | `goodtype-api 0.1` (2026-11-30) | `link-handoff-v0`: declarative content-pack handoffs, `handoff-folder` permission, per-addon folder and confirmed-target state. | Additive; older hosts reject the required host feature. |
 | `goodtype-api 0.1` | Initial beta specification for manifest v1, index format 1 and session v0. Documents the retained CLI adapter. | Initial version. |
 

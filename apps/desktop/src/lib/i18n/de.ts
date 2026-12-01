@@ -4,6 +4,15 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const de = {
   handoff: {
+    "other": "Anderes Notebook…",
+    "notebookName": "Notebookname",
+    "libraryFolder": "Bibliotheksordner",
+    "searchNotebooks": "Notebook in diesem Ordner suchen",
+    "useFolder": "Diesen Ordner verwenden",
+    "libraryFailed": "Der Bibliotheksordner konnte nicht geöffnet werden.",
+    "outsideLibrary": "Wähle ein Notebook innerhalb der aktuellen Bibliothek.",
+    "remember": "Für {{group}} merken",
+
     "pdfUnreadable": "Diese PDF ist passwortgeschützt oder beschädigt und kann nicht importiert werden.",
     "openFailed": "Das Notebook konnte nicht geöffnet werden.",
     "importFailed": "Die PDF-Seiten konnten nicht importiert werden.",
@@ -24,7 +33,6 @@ export const de = {
     "current": "Aktuelles Notebook",
     "linked": "Gemerktes Notebook",
     "new": "Neues Notebook",
-    "remember": "Für diese Gruppe merken",
     "waiting": "Warten auf den Download…",
     "ready": "Bereit zum Einfügen",
     "invalid": "Ungültiger Übergabelink.",
