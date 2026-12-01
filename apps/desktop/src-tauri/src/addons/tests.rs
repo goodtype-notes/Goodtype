@@ -1270,6 +1270,7 @@ fn dismiss_leaves_pending_or_reserved_jobs_intact() {
     for activity in [
         Activity::AwaitingApproval {
             approval: Approval {
+                unsigned: false,
                 handoff_folder: None,
                 token: "token".into(),
                 version: VERSION.into(),

@@ -1,3 +1,6 @@
+import { writable } from "svelte/store";
+export const developerMode = writable(false);
+
 import { translate, type Translator } from "./i18n";
 import { loadAppSettings, saveAppSettings } from "./ipc/workspace";
 import type { PenSideButton, PressureCalibration } from "./ink/pipeline";
@@ -109,6 +112,7 @@ export type HelperPermission = "allow" | "ask" | "never";
 export type HelperPermissions = { pages: HelperPermission; presets: HelperPermission; pageNames: HelperPermission };
 
 export type AppSettings = {
+  developerMode: boolean;
   themeId: string;
   aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
   uiLanguage: "en" | "de";
@@ -193,6 +197,7 @@ export type AppSettings = {
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
+  developerMode: false,
   themeId: "",
   aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow" }, pageLimit: 8 },
   uiLanguage: "en",
@@ -355,6 +360,7 @@ export async function loadSettings(tauriAvailable: boolean): Promise<AppSettings
   if (!tauriAvailable) return structuredClone(DEFAULT_SETTINGS);
   try {
     const loaded = await loadAppSettings();
+    developerMode.set(loaded.developerMode);
     const aiHelper = { ...DEFAULT_SETTINGS.aiHelper, ...loaded.aiHelper };
     aiHelper.permissions = { ...DEFAULT_SETTINGS.aiHelper.permissions, ...loaded.aiHelper?.permissions };
     // Null is the Goodtype Luna default; preserve every nonblank explicit choice.
@@ -372,7 +378,10 @@ export async function saveSettings(
   settings: AppSettings,
 ): Promise<AppSettings> {
   if (!tauriAvailable) return settings;
-  return await saveAppSettings(settings);
+  const saved = await saveAppSettings(settings);
+  developerMode.set(saved.developerMode);
+  window.dispatchEvent(new Event("goodtype:addon-availability-changed"));
+  return saved;
 }
 
 export type RecentNotebook = {

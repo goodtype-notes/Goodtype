@@ -28,6 +28,7 @@
 </script>
 
 <p>{$t("addons.manager.approvalDetail", { version: approval.version })}</p>
+{#if approval.unsigned}<p>{$t("developer.unsignedDetail")}</p>{/if}
 <AddonPermissions folder={approval.handoffFolder} permissions={approval.permissions} approval />
 <button type="button" class="primary" disabled={pending} onclick={() => void decide(true)}>{$t("addons.manager.approve")}</button>
 <button type="button" class="control" disabled={pending} onclick={() => void decide(false)}>{$t("library.cancel")}</button>

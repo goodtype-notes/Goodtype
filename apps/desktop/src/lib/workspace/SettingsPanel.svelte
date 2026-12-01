@@ -130,8 +130,11 @@
     addon.settings.filter(field => matchesField(addon, field, query, $addonLocale)).length, 0));
   const searching = $derived(query.trim().length > 0);
 
+  let confirmDeveloper = $state(false);
+
   function apply(item: SettingItem, value: boolean | string | number) {
     if (item.id === "inlineTextFont" && onFontChange) { onFontChange(value as string); return; }
+    if (item.id === "developerMode" && value === true) { confirmDeveloper = true; return; }
     const control = item.control;
     if (control.kind === "toggle") onChange(control.write(settings, value as boolean));
     else if (control.kind === "choice" || control.kind === "select") onChange(control.write(settings, value as string));
@@ -386,6 +389,13 @@
   <ConfirmDialog title={$t("addons.manager.resetTitle")} detail={$t("addons.manager.resetDetail")}
     confirmLabel={$t("addons.manager.resetPolicy")} onCancel={() => confirmReset = false}
     onConfirm={() => void resetPolicy()} />
+{/if}
+
+{#if confirmDeveloper}
+  <ConfirmDialog title={$t("developer.title")} detail={$t("developer.confirm")}
+    confirmLabel={$t("developer.enable")}
+    onCancel={() => { confirmDeveloper = false; }}
+    onConfirm={() => { confirmDeveloper = false; onChange({ ...settings, developerMode: true }); }} />
 {/if}
 
 <style>

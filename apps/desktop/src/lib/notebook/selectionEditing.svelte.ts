@@ -1,3 +1,5 @@
+import { get } from "svelte/store";
+import { developerMode } from "../settings";
 import { materialItems } from "../helper/crop";
 import { invoke } from "@tauri-apps/api/core";
 import { ADDON_AVAILABILITY_CHANGED } from "../ipc/addons";
@@ -325,7 +327,7 @@ export function createSelection(env: SelectionEnvironment) {
     wasmCurrent = current; wasmPending = [];
     const gesture = ++wasmGesture;
     const addonIds = [...new Set(env.activeSnapshot?.page.objects.flatMap(object => Object.keys(object.addonData ?? {})) ?? [])];
-    if ((import.meta.env.DEV || import.meta.env.VITE_WASM_TIER === "1") && addonIds.length) {
+    if (get(developerMode) && addonIds.length) {
       void Promise.all([invoke<{ bytes: number[]; digest: string; addonId: string }>("addon_wasm_bytes", { addonIds }), import("./wasmPreviewWorker")]).then(([module, { createPreviewWorker }]) => {
         if (wasmGesture !== gesture || !wasmCurrent?.()) return;
         wasmAddon = module.addonId;

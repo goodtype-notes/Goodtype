@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { developerMode } from "../../settings";
   import HandoffSettings from "./HandoffSettings.svelte";
   import { onMount, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
@@ -24,10 +25,10 @@
   let manager = $state.raw<AddonManager>();
   let packs = $state.raw<ContentPack[]>([]);
   let sideloadFailed = $state(false);
-  /** Dev builds only: the raw reason, so a local pack can be fixed. Never shown in a release. */
+  /** Raw diagnostics are visible only in Developer mode. */
   let sideloadReason = $state("");
   let sideloadPending = $state(false);
-  const dev = import.meta.env.DEV;
+  const dev = $derived($developerMode);
 
   async function refreshPacks() {
     try { packs = await contentPacks(undefined, true); }
@@ -346,7 +347,7 @@
 
   <div class="scroll" bind:this={scroller} onscroll={placePrompt}>
     {#if sideloadFailed}
-      <p class="page problem" role="alert">{$t(sideloadReason.startsWith("missing-addon-features:") ? "addons.manager.status.missing-features" : "contentPacks.loadFailed", { feature: sideloadReason.slice("missing-addon-features:".length) })}{#if dev && sideloadReason} <code>{sideloadReason}</code>{/if}</p>
+      <p class="page problem" role="alert">{$t(sideloadReason.startsWith("missing-addon-features:") ? "addons.manager.status.missing-features" : sideloadReason === "local-cli-refused" ? "developer.cli" : sideloadReason === "developer-mode-required" ? "developer.required" : "contentPacks.loadFailed", { feature: sideloadReason.slice("missing-addon-features:".length) })}{#if dev && sideloadReason} <code>{sideloadReason}</code>{/if}</p>
     {/if}
     {#if listFailed}
       <div class="page problem"><span role="alert">{$t("addons.store.loadFailed")}</span>
@@ -363,6 +364,7 @@
         ["checking", "awaitingApproval", "importing", "publishing"].includes(active.activity)}
       <div class="page detail">
         <article>
+          {#if active.unsigned}<span class="hint">{$t("developer.unsigned")}</span>{/if}
           {#if activeShapes.length && !activeDetails?.preview}
             <div class="pack-previews">
               {#each activeShapes.slice(0, 3) as shape}
@@ -505,6 +507,7 @@
             <AddonPreview {kind} image={details[addon.id]?.preview} {percent} busy={action === "cancel"} />
             <div class="tile-content">
               <button type="button" class="tile-open" bind:this={tileButtons[addon.id]} onclick={() => void openDetail(addon)}>{name}</button>
+              {#if addon.unsigned}<span class="tile-status">{$t("developer.unsigned")}</span>{/if}
               <p class="tile-summary">{summary(addon, $locale)}</p>
               {#if addon.needsNewerApp}
                 <p role="status">{addon.minGoodtype ? $t("addons.store.minimumApp", { version: addon.minGoodtype }) : $t("addons.store.newerApp")}</p>

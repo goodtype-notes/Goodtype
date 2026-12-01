@@ -1,6 +1,16 @@
 import nativeUpdate from "./nativeUpdate.json";
 
 export const en = {
+  developer: {
+    "title": "Developer mode",
+    "hint": "Load local addons and enable testing features.",
+    "confirm": "Local addons are not checked or signed by Goodtype. They run with the permissions you approve. Load addons only from people you trust.",
+    "enable": "Enable developer mode",
+    "unsigned": "Unsigned",
+    "unsignedDetail": "Unsigned: not checked by Goodtype",
+    "cli": "Local CLI addons cannot be loaded. Use an AppContainer session or WebAssembly.",
+    "required": "Turn on developer mode to load local addons."
+  },
   handoff: {
     "openSourceFailed": "The browser could not be opened. Please try again.",
     "other": "Other notebook…",

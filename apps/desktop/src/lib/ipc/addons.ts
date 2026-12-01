@@ -47,7 +47,8 @@ export type AddonPermission =
 
 type Release = { version: string; sizeBytes: number };
 
-export type AddonApproval = { handoffFolder?: string | null; token: string; version: string; permissions: AddonPermission[] };
+export type AddonApproval = {
+  unsigned?: boolean; handoffFolder?: string | null; token: string; version: string; permissions: AddonPermission[] };
 
 export type ManagedAddon = {
   handoffFolder?: string | null;
@@ -61,6 +62,7 @@ export type ManagedAddon = {
   minGoodtype?: string | null;
   missingFeatures?: string | null;
   problem?: "missingFeatures" | "download" | "verify" | "probe" | "policy" | "unavailable" | null;
+  unsigned?: boolean;
   installed: string | null;
   previous: string | null;
   status: "missing-features" | "unsupported-os" | "unpublished" | "available" | "enabled" | "disabled" | "incompatible-api" | "verification-failed" | "needs-reinstall";

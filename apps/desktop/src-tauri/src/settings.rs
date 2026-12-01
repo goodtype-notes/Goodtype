@@ -14,6 +14,34 @@ use tauri::Manager;
 pub(crate) static SETTINGS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) static PAGE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+static DEVELOPER_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Initialized before addon startup; subsequent publication follows successful settings writes.
+pub(crate) fn initialize_developer_mode(app: &tauri::AppHandle) -> Result<(), String> {
+    let settings = read_config::<AppSettings>(app, "settings.json")?;
+    DEVELOPER_MODE.store(settings.developer_mode, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+pub(crate) fn developer_mode() -> bool {
+    effective_developer_mode(
+        cfg!(debug_assertions),
+        DEVELOPER_MODE.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+fn effective_developer_mode(debug: bool, enabled: bool) -> bool {
+    debug || enabled
+}
+
+#[test]
+fn developer_mode_requires_opt_in_in_release() {
+    assert!(!effective_developer_mode(false, false));
+    assert!(effective_developer_mode(false, true));
+    assert!(effective_developer_mode(true, false));
+    assert!(!AppSettings::default().developer_mode);
+}
+
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 // Page workers share this file with session/pin/move updates. Serialize the
 // entire read/modify/write so an unrelated update cannot restore an older page.
@@ -59,6 +87,7 @@ impl Default for LassoTargets {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
+    pub developer_mode: bool,
     pub theme_id: String,
     pub ai_helper: crate::helper::HelperSettings,
     pub ui_language: String,
@@ -318,6 +347,7 @@ impl Default for AppSettings {
             page_text_baseline_grid: true,
             page_text_line_wrap: true,
             ai_helper: Default::default(),
+            developer_mode: false,
             theme_id: String::new(),
             remote_packages: true,
             include_beta_releases: false,
@@ -620,7 +650,9 @@ fn write_config<T: Serialize>(app: &tauri::AppHandle, name: &str, value: &T) -> 
 
 #[tauri::command]
 pub fn load_app_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
-    read_config::<AppSettings>(&app, "settings.json").map(sanitize)
+    let mut settings = sanitize(read_config::<AppSettings>(&app, "settings.json")?);
+    settings.developer_mode = developer_mode();
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -636,14 +668,17 @@ pub async fn save_app_settings(
         let _permit = permit;
         let packages = app.state::<RemotePackages>();
         let python = app.state::<crate::computation::RuntimeState>();
-        let settings = persist_settings(
+        let mut settings = persist_settings(
             &config_file(&app, "settings.json")?,
             &packages,
             &python.downloads,
             settings,
         )?;
+        DEVELOPER_MODE.store(settings.developer_mode, std::sync::atomic::Ordering::SeqCst);
+        crate::addons::manager::developer_mode_changed(&app);
         app.state::<crate::helper::Helper>()
             .apply(&app, settings.ai_helper.clone())?;
+        settings.developer_mode = developer_mode();
         Ok(settings)
     })
     .await

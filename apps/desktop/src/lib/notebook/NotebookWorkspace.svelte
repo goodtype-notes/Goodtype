@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { developerMode } from "../settings";
   import HandoffSheet from "../workspace/HandoffSheet.svelte";
   import { handoffAccept, type HandoffDestination } from "../ipc/handoff";
   import { createLibraryNotebook as handoffCreate, libraryRoot as handoffLibrary, openLibraryNotebook as handoffOpen } from "../ipc/library";
@@ -388,7 +389,7 @@
     { id: "medium" as const, label: $t("workspace.medium"), diameter: 18 },
     { id: "large" as const, label: $t("workspace.large"), diameter: 26 },
   ]);
-  const collectMetrics = import.meta.env.DEV;
+  const collectMetrics = $derived($developerMode);
   const tauriAvailable =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   let presetBusy = $state(false);

@@ -3,6 +3,16 @@ import type { Catalog } from "./en";
 import nativeUpdate from "./nativeUpdate.json";
 
 export const de = {
+  developer: {
+    "title": "Entwicklermodus",
+    "hint": "Lokale Addons laden und Testfunktionen aktivieren.",
+    "confirm": "Lokale Addons werden von Goodtype weder geprüft noch signiert. Sie laufen mit den Berechtigungen, denen du zustimmst. Lade Addons nur von Personen, denen du vertraust.",
+    "enable": "Entwicklermodus aktivieren",
+    "unsigned": "Nicht signiert",
+    "unsignedDetail": "Nicht signiert: nicht von Goodtype geprüft",
+    "cli": "Lokale CLI-Addons können nicht geladen werden. Verwende eine AppContainer-Sitzung oder WebAssembly.",
+    "required": "Aktiviere den Entwicklermodus, um lokale Addons zu laden."
+  },
   handoff: {
     "openSourceFailed": "Der Browser konnte nicht geöffnet werden. Bitte versuche es erneut.",
     "other": "Anderes Notebook…",
