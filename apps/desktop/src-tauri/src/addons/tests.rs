@@ -89,6 +89,18 @@ fn good_probe(tool: &Addon) -> Result<ToolVersion, String> {
 }
 
 #[test]
+fn every_catalog_addon_carries_its_release_key() {
+    // Without a key the host rejects the whole registry index as soon as it lists the addon.
+    for addon in CATALOG {
+        assert!(
+            addon.public_key.is_some(),
+            "{} has no release key",
+            addon.id
+        );
+    }
+}
+
+#[test]
 fn downloads_only_from_the_tools_own_releases_and_github_asset_hosts() {
     for tool in TOOLS {
         let release = format!("{}/v0.1.0/a.zip", tool.release_url());
