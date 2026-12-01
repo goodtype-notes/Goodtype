@@ -13,6 +13,8 @@ pub(super) struct Policy {
     #[serde(default = "auto_check_default")]
     auto_check: bool,
     pub(super) addons: BTreeMap<String, Preference>,
+    #[serde(default)]
+    pub(super) handoffs: BTreeMap<String, crate::handoff::DeviceState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     fields: BTreeMap<String, super::contributions::Values>,
     // A persisted record of consent for the current attempt. Never reused on retry or restart.
@@ -30,6 +32,7 @@ impl Default for Policy {
             allow_direct_apply: false,
             auto_check: auto_check_default(),
             addons: BTreeMap::new(),
+            handoffs: BTreeMap::new(),
             fields: BTreeMap::new(),
             pending_install_approvals: BTreeMap::new(),
         }
@@ -99,8 +102,13 @@ fn patch_file(path: &Path, update: impl FnOnce(&mut Policy)) -> Result<(), Strin
     write_policy(path, &policy)
 }
 
-fn patch(app: &tauri::AppHandle, update: impl FnOnce(&mut Policy)) -> Result<(), String> {
-    patch_file(&crate::settings::config_file(app, CONFIG)?, update)
+pub(super) fn patch(
+    app: &tauri::AppHandle,
+    update: impl FnOnce(&mut Policy),
+) -> Result<(), String> {
+    patch_file(&crate::settings::config_file(app, CONFIG)?, update)?;
+    crate::handoff::refresh(app);
+    Ok(())
 }
 
 pub(super) fn policy(app: &tauri::AppHandle) -> Result<Policy, String> {
@@ -355,10 +363,17 @@ pub(super) fn install(
         },
         |candidate| {
             phase.set(InstallProblem::Policy);
-            if requires_approval(approved, candidate, previous_declaration.as_ref(), recorded) {
+            if (candidate.handoff_folder.is_some()
+                && candidate.handoff_folder.as_ref()
+                    != previous_declaration
+                        .as_ref()
+                        .and_then(|m| m.handoff_folder.as_ref()))
+                || requires_approval(approved, candidate, previous_declaration.as_ref(), recorded)
+            {
                 await_approval(
                     job,
                     Approval {
+                        handoff_folder: candidate.handoff_folder.clone(),
                         token: unique_suffix(),
                         version: release.version.into(),
                         permissions: candidate.permissions.clone(),
@@ -405,6 +420,7 @@ pub(super) fn activate(
     candidate: &Manifest,
     enable_after_install: bool,
 ) -> Result<(), String> {
+    let route_conflict = handoffs::conflicts(app, dir.1.id);
     let _lock = POLICY.lock().unwrap();
     let path = crate::settings::config_file(app, CONFIG)?;
     let mut policy = read_policy(&path)?;
@@ -412,13 +428,22 @@ pub(super) fn activate(
         content::retain_packages(app, &dir.version_dir(version)?, contents)?;
     }
     let prior = policy.addons.get(dir.1.id).copied();
-    let next = install_preference(
+    let mut next = install_preference(
         prior,
         previous.0,
         previous.1,
         candidate,
         enable_after_install,
     );
+    if candidate.handoff_folder.is_some()
+        && !enable_after_install
+        && candidate.handoff_folder.as_ref() != previous.1.and_then(|m| m.handoff_folder.as_ref())
+    {
+        next.enabled = false;
+    }
+    if route_conflict {
+        next.enabled = false;
+    }
     let pending = policy.pending_install_approvals.remove(dir.1.id);
     let prior_fields = policy.fields.get(dir.1.id).cloned();
     let reset_fields = prior_fields
@@ -428,7 +453,12 @@ pub(super) fn activate(
         policy.fields.remove(dir.1.id);
     }
     if Some(next) == prior && pending.is_none() && !reset_fields {
-        return dir.activate(version);
+        let result = dir.activate(version);
+        drop(_lock);
+        if result.is_ok() {
+            crate::handoff::refresh(app);
+        }
+        return result;
     }
     policy.addons.insert(dir.1.id.into(), next);
     write_policy(&path, &policy)?;
@@ -449,6 +479,8 @@ pub(super) fn activate(
         write_policy(&path, &policy)?;
         return Err(error);
     }
+    drop(_lock);
+    crate::handoff::refresh(app);
     Ok(())
 }
 
@@ -608,6 +640,7 @@ struct ManagedAddon {
     min_goodtype: Option<String>,
     summary: Option<registry::Summary>,
     repository: &'static str,
+    handoff_folder: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -722,6 +755,9 @@ pub async fn addon_list(
         } else {
             "job"
         };
+        if handoffs::conflicts(&app, addon.id) {
+            status = Status::MissingFeatures;
+        }
         addons.push(ManagedAddon {
             id: addon.id,
             name: LocalizedName {
@@ -733,6 +769,7 @@ pub async fn addon_list(
             status,
             expected_api: API,
             found_api,
+            handoff_folder: declaration.handoff_folder.clone(),
             permissions: declaration.permissions,
             catalog_permissions: addon.permissions(),
             formats,
@@ -745,11 +782,15 @@ pub async fn addon_list(
             direct_apply: preference.direct_apply,
             activity,
             progress,
-            missing_features: match &state.activity {
-                Some(Activity::InstallFailed { message, .. }) => message
-                    .strip_prefix("missing-addon-features:")
-                    .map(str::to_owned),
-                _ => None,
+            missing_features: if handoffs::conflicts(&app, addon.id) {
+                Some("handoff-route-conflict".into())
+            } else {
+                match &state.activity {
+                    Some(Activity::InstallFailed { message, .. }) => message
+                        .strip_prefix("missing-addon-features:")
+                        .map(str::to_owned),
+                    _ => None,
+                }
             },
             problem: match &state.activity {
                 Some(Activity::InstallFailed { problem, .. }) => Some(*problem),
@@ -824,6 +865,9 @@ pub async fn addon_set_enabled(
 }
 
 fn set_enabled(app: &tauri::AppHandle, id: String, enabled: bool) -> Result<(), String> {
+    if enabled && handoffs::conflicts(app, &id) {
+        return Err("missing-addon-features:handoff-route-conflict".into());
+    }
     let importers = app.state::<Importers>();
     let (job, addon) = importers.get(&id)?;
     if enabled {
@@ -885,6 +929,7 @@ fn remove(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
         if let Err(error) = patch(app, |policy| {
             policy.addons.remove(addon.id);
             policy.fields.remove(addon.id);
+            policy.handoffs.remove(addon.id);
         }) {
             fs::rename(&removed, &target).map_err(|e| e.to_string())?;
             return Err(error);

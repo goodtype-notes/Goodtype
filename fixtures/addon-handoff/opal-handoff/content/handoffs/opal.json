@@ -1,0 +1,45 @@
+{
+  "route": "import",
+  "folder": "Goodtype",
+  "version": {
+    "param": "v",
+    "value": "1"
+  },
+  "file": {
+    "param": "file",
+    "pattern": "hex16-pdf"
+  },
+  "group": {
+    "param": "course",
+    "maxLength": 200
+  },
+  "groupTitle": {
+    "param": "courseTitle",
+    "maxLength": 200
+  },
+  "title": {
+    "param": "title",
+    "maxLength": 200
+  },
+  "details": [
+    {
+      "param": "category",
+      "enum": {
+        "lecture": "lecture",
+        "exercise": "exercise",
+        "solution": "solution",
+        "exam": "exam",
+        "other": "other"
+      }
+    },
+    {
+      "param": "item",
+      "integer": [
+        0,
+        9999
+      ],
+      "label": "number"
+    }
+  ],
+  "label": "source"
+}

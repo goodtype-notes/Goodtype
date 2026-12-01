@@ -126,10 +126,11 @@ export function importPdfPages(
   replacing?: string,
   /** The one-based PDF page each geometry shows; absent imports the PDF's pages from the first. */
   pdfPages?: number[],
+  handoffProposalId?: string,
 ): Promise<StructureHistoryResult> {
   return invoke<StructureHistoryResult>("import_pdf_pages", {
     root,
-    request: { modifiedAt, position, sourcePath, geometries, activePageId, replacing, pdfPages },
+    request: { modifiedAt, position, sourcePath, geometries, activePageId, replacing, pdfPages, handoffProposalId },
   });
 }
 

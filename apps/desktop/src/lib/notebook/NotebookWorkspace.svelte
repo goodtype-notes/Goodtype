@@ -1,4 +1,7 @@
 <script lang="ts">
+  import HandoffSheet from "../workspace/HandoffSheet.svelte";
+  import { handoffAccept } from "../ipc/handoff";
+  import { createLibraryNotebook as handoffCreate, libraryRoot as handoffLibrary } from "../ipc/library";
   import WasmGhost from "./WasmGhost.svelte";
   import { addonPorts } from "./addonPorts";
   import { cancelAddonCommand, dismissAddonProposal, type AddonReview, type PathEdit } from "../ipc/addons";
@@ -105,6 +108,21 @@
   import LibrarySurface from "../library/LibrarySurface.svelte";
   import { SHELF_ROOT, type ShelfLocation } from "../library/location";
   import { DEFAULT_SETTINGS, loadSettings, saveSettings, ERASER_RADIUS_PT, HIGHLIGHTER_TAPER, MAX_SWATCHES, MAX_WIDTHS, MM_PER_PT, colorName, penType, withRecentColor, type AppSettings, type PenPreset } from "../settings";
+
+  async function insertHandoff(id: string, target: string, group: string, groupTitle: string, remember: boolean) {
+    let destination = target;
+    if (target === "new") {
+      const library = await handoffLibrary();
+      if (!library) throw new Error("handoff.noLibrary");
+      destination = await handoffCreate(library, groupTitle || group);
+      if (!await session.openNotebookAt(destination, { createIfMissing: true })) throw new Error("handoff.invalid");
+    } else {
+
+      if (!await session.openNotebookAt(destination)) throw new Error("handoff.invalid");
+    }
+    const reference = await handoffAccept(destination, id, remember);
+    if (!await session.importPdf({ kind: "last" }, undefined, undefined, reference, id)) throw new Error("handoff.invalid");
+  }
 
   const session = createSession({
     flushCalculations: () => calculations.flush(),
@@ -2666,6 +2684,8 @@
   }
 
 </script>
+
+<HandoffSheet current={session.root} currentTitle={session.notebookManifest?.title ?? ""} onInsert={insertHandoff} />
 
 {#snippet typstSizeControls()}
   {#if sideEditorBlockId}

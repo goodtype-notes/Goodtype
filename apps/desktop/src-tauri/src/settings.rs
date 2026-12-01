@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-static SETTINGS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SETTINGS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) static PAGE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;

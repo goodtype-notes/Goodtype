@@ -15,6 +15,8 @@ fn valid_dimension(value: f64) -> bool {
 #[derive(Default)]
 pub(super) struct Contents {
     shapes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) handoffs: Vec<String>,
     templates: Vec<String>,
     palettes: Vec<String>,
     themes: Vec<String>,
@@ -24,6 +26,7 @@ pub(super) struct Contents {
 impl Contents {
     pub(super) fn valid(&self) -> bool {
         let lists = [
+            ("handoffs", &self.handoffs),
             ("shapes", &self.shapes),
             ("templates", &self.templates),
             ("palettes", &self.palettes),
@@ -32,6 +35,7 @@ impl Contents {
         ];
         let mut seen = HashSet::new();
         lists.iter().any(|(_, paths)| !paths.is_empty())
+            && self.handoffs.len() <= 1
             && self.typst_packages.len() <= 16
             && lists.into_iter().all(|(kind, files)| {
                 files.len() <= 32
@@ -488,6 +492,7 @@ pub(super) fn load(
     strings: &manifest::Strings,
     contents: &Contents,
 ) -> Result<Pack, String> {
+    super::handoffs::load(addon, root, strings, &contents.handoffs)?;
     let mut pack = Pack {
         id: addon.id,
         strings: manifest::Strings {
@@ -1183,7 +1188,7 @@ fn sideload(app: &tauri::AppHandle, folder: &Path) -> Result<(), String> {
             &release,
             &|_| unreachable!("content packs never probe"),
             |_| Ok(()),
-            |manifest| manager::activate(app, &dir, (false, None), &version, manifest, true),
+            |manifest| manager::activate(app, &dir, (false, None), &version, manifest, false),
         )
     } else {
         manager::install(

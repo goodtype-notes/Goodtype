@@ -3,6 +3,7 @@
 mod addons;
 mod computation;
 mod export;
+mod handoff;
 mod helper;
 mod library;
 mod notebook;
@@ -22,8 +23,15 @@ fn main() {
     if updates::install::helper_entry() {
         return;
     }
+    let handoff = std::env::args()
+        .nth(1)
+        .filter(|arg| arg.starts_with("goodtype://"));
+    if handoff::forward(handoff.as_deref()) {
+        return;
+    }
     tauri::Builder::default()
         .manage(updates::install::Pending::default())
+        .manage(handoff::Intake::default())
         .plugin(tauri_plugin_dialog::init())
         .manage(notebook::NotebookHistories::default())
         .manage(workspace::AllowedRoots::default())
@@ -38,7 +46,7 @@ fn main() {
         .manage(addons::objects::Reactions::default())
         .manage(addons::selection::Proposals::default())
         .manage(addons::contributions::PendingForms::default())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             if let Err(error) = addons::content::setup(&handle) {
                 eprintln!("Content package setup failed: {error}");
@@ -65,9 +73,22 @@ fn main() {
                 );
             }
             updates::install::confirm_start();
+            handoff::startup(handle, handoff.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            handoff::handoff_pick_folder,
+            handoff::handoff_dismiss,
+            handoff::handoff_retry,
+            handoff::handoff_error,
+            handoff::handoff_forget,
+            handoff::handoff_registration_status,
+            handoff::handoff_linked_notebook,
+            handoff::handoff_accept,
+            handoff::handoff_state,
+            handoff::handoff_set_folder,
+            handoff::handoff_sources,
+            handoff::handoff_proposals,
             helper::codex::helper_codex_status,
             helper::codex::helper_codex_run,
             helper::codex::helper_codex_stop,

@@ -1464,14 +1464,14 @@ export function createSession(env: SessionEnvironment) {
 
   /** `replacing` names a page the PDF takes the place of: a new notebook's blank first page. */
   /** `pageList` picks PDF pages in print-dialog form ("1-3, 7"); empty or absent takes them all. */
-  async function importPdf(position: PagePosition, replacing?: string, pageList?: string) {
+  async function importPdf(position: PagePosition, replacing?: string, pageList?: string, referencePath?: string, handoffProposalId?: string) {
     env.moreOpen = false;
     if (!env.tauriAvailable) return;
-    await replacingPage(async () => {
+    return await replacingPage(async () => {
       if (!(await persist())) return;
       busy = true;
       try {
-        const sourcePath = await pickPdfReference(root);
+        const sourcePath = referencePath ?? await pickPdfReference(root);
         if (!sourcePath) {
           if (replacing) status = notice("workspace.noPdfChosen");
           return;
@@ -1493,6 +1493,7 @@ export function createSession(env: SessionEnvironment) {
           activePageId,
           replacing,
           chosen,
+          handoffProposalId,
         );
         resetPageEntries();
         applySnapshot(result.snapshot);
@@ -1506,8 +1507,10 @@ export function createSession(env: SessionEnvironment) {
         scrollToPage(result.snapshot.page.id);
         status = notice("counts.importedPdf", { count: geometries.length });
         if (replacing) void writeCover();
+        return true;
       } catch (error) {
         status = notice("workspace.couldNotImportPDF", { "value1": env.message(error) });
+        if (referencePath) throw error;
       } finally {
         busy = false;
       }

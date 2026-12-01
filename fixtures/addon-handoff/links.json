@@ -1,0 +1,19 @@
+{
+  "real": "goodtype://import?v=1&file=512a05ec1a76d1f8.pdf&course=10968662020&courseTitle=Aerodynamik&title=aero1_A06.pdf&category=exercise&item=6",
+  "missingTitles": "goodtype://import?v=1&file=512a05ec1a76d1f8.pdf&course=10968662020",
+  "expected": {
+    "group": "10968662020",
+    "groupTitle": "Aerodynamik",
+    "title": "aero1_A06.pdf",
+    "details": [
+      [
+        "exercise",
+        null
+      ],
+      [
+        "number",
+        6
+      ]
+    ]
+  }
+}
