@@ -332,6 +332,7 @@ pub(crate) fn remember(
             .insert(group, target);
     })
 }
+#[cfg(windows)]
 pub(crate) fn set_last_folder(
     app: &tauri::AppHandle,
     id: &str,
