@@ -298,6 +298,8 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
         // A timed-out blocking read may still be in flight. Keep its slot until the
         // worker actually returns, so repeated slow links cannot accumulate threads.
         let permit = std::sync::Arc::new(_permit);
+        #[cfg(debug_assertions)]
+        eprintln!("handoff link received: {raw}");
         let requested_route = match route(&raw) {
             Ok(route) => route.to_owned(),
             Err(error) => {
@@ -535,6 +537,27 @@ fn validate_handle(file: &std::fs::File, base: &Path) -> Result<(), String> {
         return Err("handoff.invalid".into());
     }
     Ok(())
+}
+
+pub(super) fn open_source(url: &str) -> Result<(), String> {
+    let url = tauri::Url::parse(url).map_err(|_| "handoff.openSourceFailed")?;
+    let url: Vec<u16> = url.as_str().encode_utf16().chain(Some(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err("handoff.openSourceFailed".into())
+    }
 }
 
 #[cfg(test)]

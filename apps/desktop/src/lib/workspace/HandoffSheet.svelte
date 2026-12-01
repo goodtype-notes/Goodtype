@@ -1,36 +1,48 @@
 <script lang="ts">
+  import HandoffLibraryPicker from "./HandoffLibraryPicker.svelte";
+  import { libraryRoot } from "../ipc/library";
+  import { relativeHandoffPath } from "../ipc/handoff";
   import { onMount } from "svelte";
   import { dismissable } from "./dismiss";
   import { t, locale, formatNumber, notice, renderMessage, type UiText } from "../i18n";
-  import { handoffRetry, handoffDisplayTitle, sourceText, handoffDismiss, handoffProposals, handoffError, handoffLinkedNotebook, handoffState, listenHandoffProposal, listenHandoffError, type HandoffProposal } from "../ipc/handoff";
-  let { current, currentTitle, onInsert }: {current:string;currentTitle:string;onInsert:(id:string,target:string,group:string,title:string,remember:boolean)=>Promise<void>} = $props();
+  import { handoffRetry, handoffDisplayTitle, sourceText, handoffDismiss, handoffProposals, handoffError, handoffLinkedNotebook, listenHandoffProposal, listenHandoffError, type HandoffDestination, type HandoffProposal } from "../ipc/handoff";
+  let { current, currentTitle, onInsert }: {current:string;currentTitle:string;onInsert:(id:string,target:HandoffDestination)=>Promise<void>} = $props();
   let proposal = $state<HandoffProposal>();
   let error = $state<UiText>();
+  let library = $state<string|null>(null), hasGroup = $state(false);
+  let newName = $state(""), nameEdited = $state(false), newFolder = $state(""), choosingFolder = $state(false);
+  let otherPath = $state(""), otherName = $state("");
+  const currentPath = $derived(library ? relativeHandoffPath(library,current) : null);
   let target = $state("new"), linked = $state(""), linkedTitle = $state("");
-  let remember = $state(false), busy = $state(false);
+  let busy = $state(false);
   let panel = $state<HTMLElement>();
   const title = $derived(handoffDisplayTitle(proposal?.link.title ?? "") || $t("handoff.file"));
   const groupTitle = $derived(proposal?.link.groupTitle || proposal?.link.group || "");
-  const notebookTitle = $derived(target === "new" ? groupTitle : target === current ? currentTitle : linkedTitle);
-  const detail = $derived(proposal?.link.details.map(([label,n]) => sourceText(proposal!.source,label,$locale) + (n === null ? "" : ` ${formatNumber(n)}`)).join(" ? ") ?? "");
+  const subgroupTitle = $derived(proposal?.link.subgroupLabel ? sourceText(proposal.source,proposal.link.subgroupLabel,$locale) : "");
+  const notebookTitle = $derived(target === "new" ? newName : target === "current" ? currentTitle : target === "other" ? otherName : linkedTitle);
+  $effect(()=>{if(!nameEdited) newName = hasGroup && subgroupTitle ? `${groupTitle} \u2013 ${subgroupTitle}` : groupTitle;});
+  const detail = $derived(proposal?.link.details.map(([label,n]) => sourceText(proposal!.source,label,$locale) + (n === null ? "" : ` ${formatNumber(n)}`)).join(" \u00b7 ") ?? "");
   $effect(() => { proposal?.status; panel?.querySelector<HTMLElement>(".add:not(:disabled), button")?.focus(); });
   function failed(raw:unknown) {
     const [key,folder] = (raw instanceof Error ? raw.message : String(raw)).split("|");
-    const known = ["rememberFailed","noLibrary","invalid","version","noOwner","missing","timeout","pdf","large","expired","foreign","busy"] as const;
+    const known = ["outsideLibrary","pdfUnreadable","openFailed","importFailed","rememberFailed","noLibrary","invalid","version","noOwner","missing","timeout","pdf","large","expired","foreign","busy"] as const;
     const name = known.find(name => key === `handoff.${name}`);
     error = name ? notice(`handoff.${name}`,{folder:folder ?? proposal?.folder ?? ""}) : notice("handoff.error",{error:String(raw)});
   }
   async function receive(next:HandoffProposal) {
     if (proposal?.id === next.id) { proposal = next; if (next.error) failed(next.error); return; }
     if (proposal && proposal.status !== "failed") return;
-    proposal = next; error = undefined; remember = false; linked = "";
+    proposal = next; error = undefined; linked = "";
+    nameEdited=false;hasGroup=false;newFolder="";otherPath="";otherName="";choosingFolder=false;
     try {
-      linked = await handoffLinkedNotebook(next.source.addonId,next.link.group) ?? "";
-      const state = await handoffState(next.source.addonId);
-      linkedTitle = state.targets[next.link.group]?.notebookTitle ?? linked.split(/[\\/]/).pop() ?? "";
-    } catch { linked = ""; }
-    if (proposal?.id !== next.id) return;
-    target = linked || current || "new";
+      library = await libraryRoot();
+      if(!library) throw new Error("handoff.noLibrary");
+      const lookup = await handoffLinkedNotebook(next.source.addonId,next.link.group,next.link.subgroup);
+      if (proposal?.id !== next.id) return;
+      linked = lookup.path ?? ""; linkedTitle = lookup.notebookTitle ?? "";
+      hasGroup=lookup.hasGroup;newFolder=lookup.folder ?? "";
+      target=lookup.path!==null ? "linked" : "new";
+    } catch(error) { linked="";target="new";failed(error); }
     if (next.error) failed(next.error);
   }
   async function nextProposal() {
@@ -49,17 +61,18 @@
     try {await handoffRetry(id);} catch(error) {failed(error);} finally {busy=false;}
   }
   async function insert() {
-    if (!proposal || proposal.status !== "ready" || busy) return;
+    if (!proposal || proposal.status !== "ready" || busy || (target==="new" && !newName.trim()) || (target==="other" && !otherPath)) return;
     busy = true; error = undefined;
     try {
-      await onInsert(proposal.id,target,proposal.link.group,proposal.link.groupTitle,remember);
+      const destination:HandoffDestination = target === "new" ? {kind:"new",parent:newFolder,name:newName} : {kind:"existing",path:target === "linked" ? linked : target === "current" ? currentPath! : otherPath};
+      await onInsert(proposal.id,destination);
       await handoffDismiss(proposal.id); proposal = undefined; await nextProposal();
     } catch(error) { failed(error); } finally { busy = false; }
   }
   function keydown(event:KeyboardEvent) {
     if (event.key === "Enter" && (event.target as HTMLElement).tagName !== "BUTTON") { event.preventDefault(); void insert(); }
     if (event.key !== "Tab" || !panel) return;
-    const stops = [...panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+    const stops = [...panel.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled)")];
     const first = stops[0], last = stops[stops.length-1];
     if (event.shiftKey && document.activeElement === first) {event.preventDefault();last?.focus();}
     else if (!event.shiftKey && document.activeElement === last) {event.preventDefault();first?.focus();}
@@ -81,15 +94,22 @@
       <h2>{title}</h2><p>{groupTitle}</p>{#if detail}<p>{detail}</p>{/if}
       <p role="status">{proposal.status === "waiting" ? $t("handoff.waiting") : proposal.status === "ready" ? $t("handoff.ready") : ""}</p>
       <div class="field"><span class="field-label">{$t("handoff.target")}</span><div class="chips" role="group" aria-label={$t("handoff.target")}>
-        {#if linked}<button class="chip" class:on={target===linked} disabled={busy} onclick={()=>target=linked}>{$t("handoff.linked")}</button>{/if}
-        {#if current}<button class="chip" class:on={target===current} disabled={busy} onclick={()=>target=current}>{$t("handoff.current")}</button>{/if}
+        {#if linked}<button class="chip" class:on={target==="linked"} disabled={busy} onclick={()=>target="linked"}>{$t("handoff.linked")}</button>{/if}
+        {#if currentPath!==null}<button class="chip" class:on={target==="current"} disabled={busy} onclick={()=>target="current"}>{$t("handoff.current")}</button>{/if}
         <button class="chip" class:on={target==="new"} disabled={busy} onclick={()=>target="new"}>{$t("handoff.new")}</button>
+        <button class="chip" class:on={target==="other"} disabled={busy||!library} onclick={()=>target="other"}>{$t("handoff.other")}</button>
       </div></div>
-      <div class="field"><span class="field-label">{$t("handoff.group")}</span><button class="chip" aria-pressed={remember} class:on={remember} disabled={busy} onclick={()=>remember=!remember}>{$t("handoff.remember")}</button></div>
+      {#if target==="new"}
+        <label class="field"><span class="field-label">{$t("handoff.notebookName")}</span><input value={newName} disabled={busy} oninput={event=>{nameEdited=true;newName=event.currentTarget.value;}} /></label>
+        <div class="field"><span class="field-label">{$t("handoff.libraryFolder")}</span><button class="chip" disabled={busy||!library} onclick={()=>choosingFolder=!choosingFolder}>{newFolder || $t("library.library")}</button></div>
+        {#if choosingFolder}<HandoffLibraryPicker disabled={busy} mode="folder" initialPath={newFolder} onPick={path=>{newFolder=path;choosingFolder=false;}} />{/if}
+      {:else if target==="other"}
+        <HandoffLibraryPicker disabled={busy} mode="notebook" initialPath={newFolder} selected={otherPath} onPick={(path,name)=>{otherPath=path;otherName=name;}} />
+      {/if}
     {/if}
     {#if error}<p role="alert" class="problem">{renderMessage(error,$t)}</p>{/if}
   </div>
-  <footer><span>{$t("handoff.keyHints")}</span><div class="actions"><button class="chip" disabled={busy} onclick={()=>void dismiss()}>{$t("handoff.cancel")}</button><button class="add" disabled={busy || !proposal || proposal.status==="waiting"} onclick={()=>void (proposal?.status === "failed" ? retry() : insert())}>{$t(proposal?.status === "failed" ? "handoff.retry" : "handoff.confirm")}</button></div></footer>
+  <footer><span>{$t("handoff.keyHints")}</span><div class="actions"><button class="chip" disabled={busy} onclick={()=>void dismiss()}>{$t("handoff.cancel")}</button><button class="add" disabled={busy || !proposal || proposal.status==="waiting" || (proposal.status==="ready" && ((target==="new" && !newName.trim()) || (target==="other" && !otherPath)))} onclick={()=>void (proposal?.status === "failed" ? retry() : insert())}>{$t(proposal?.status === "failed" ? "handoff.retry" : "handoff.confirm")}</button></div></footer>
 </div>
 {/if}
 <style>
@@ -230,6 +250,9 @@
   .field-label { color:var(--muted); font-size:var(--text-sm); font-weight:600; }
   .chips,.actions { display:flex; gap:8px; flex-wrap:wrap; }
   .add { padding-inline:20px; }
+  input { min-height:var(--control); padding:4px 12px; border:1px solid var(--edge); border-radius:var(--radius); background:var(--inset); color:var(--text); font:inherit; min-width:0; }
+  input:focus-visible {outline:2px solid var(--blueprint-light);outline-offset:2px;}
+  .body {max-height:calc(100vh - 220px);overflow:auto;}
   .problem { color:var(--oxide-text); }
   button:focus-visible { outline:2px solid var(--blueprint-light); outline-offset:2px; }
 </style>

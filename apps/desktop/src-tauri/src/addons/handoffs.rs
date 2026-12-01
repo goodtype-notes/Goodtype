@@ -41,6 +41,18 @@ pub struct IntegerDetail {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Declaration {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_open"
+    )]
+    pub open: Option<Open>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_subgroup"
+    )]
+    pub subgroup: Option<Subgroup>,
     pub route: String,
     pub folder: String,
     pub version: Version,
@@ -74,13 +86,55 @@ pub struct Source {
     pub declaration: Declaration,
     pub strings: Tables,
 }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subgroup {
+    pub param: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Open {
+    pub url: String,
+    pub label: String,
+}
+fn optional_open<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Open>, D::Error> {
+    Open::deserialize(input).map(Some)
+}
+fn open_url(value: &str) -> bool {
+    value.len() <= 512
+        && value.starts_with("https://")
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        && !value[8..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .is_empty()
+        && !value[8..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .contains('@')
+        && tauri::Url::parse(value).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+fn optional_subgroup<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Subgroup>, D::Error> {
+    Subgroup::deserialize(input).map(Some)
+}
 fn optional_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Text>, D::Error> {
     Text::deserialize(input).map(Some)
 }
 impl Declaration {
     pub fn valid(&self, strings: &Tables) -> bool {
         let key = |key: &str| {
-            manifest::identifier(key)
+            manifest::string_key(key)
                 && [&strings.en, &strings.de].into_iter().all(|table| {
                     table
                         .get(key)
@@ -96,7 +150,10 @@ impl Declaration {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 && params.insert(value.to_owned())
         };
-        manifest::identifier(&self.route)
+        self.open
+            .as_ref()
+            .is_none_or(|o| open_url(&o.url) && key(&o.label))
+            && manifest::identifier(&self.route)
             && (1..=48).contains(&self.folder.len())
             && self
                 .folder
@@ -112,6 +169,11 @@ impl Declaration {
                 .chain(self.group_title.iter())
                 .chain(self.title.iter())
                 .all(|t| param(&t.param) && (1..=200).contains(&t.max_length))
+            && self.subgroup.as_ref().is_none_or(|s| {
+                self.details
+                    .iter()
+                    .any(|d| matches!(d,Detail::Enum(e) if e.param == s.param))
+            })
             && self.details.len() <= 4
             && self.details.iter().all(|d| match d {
                 Detail::Enum(d) => {
@@ -241,17 +303,45 @@ pub(crate) fn remember(
     id: &str,
     group: String,
     target: crate::handoff::Target,
+    last_folder: Option<String>,
 ) -> Result<(), String> {
     manager::patch(app, |p| {
         // Removal/disable may race a confirmed page transaction; never revive its state.
         if !p.addons.get(id).is_some_and(|pref| pref.enabled) {
             return;
         }
+        if target.subgroup.is_none()
+            && p.handoffs
+                .get(id)
+                .and_then(|state| state.targets.get(&target.group))
+                .is_some_and(|old| old.group.is_empty())
+        {
+            p.handoffs
+                .get_mut(id)
+                .unwrap()
+                .targets
+                .remove(&target.group);
+        }
+        if let Some(folder) = last_folder {
+            p.handoffs.entry(id.into()).or_default().last_folder = folder;
+        }
         p.handoffs
             .entry(id.into())
             .or_default()
             .targets
             .insert(group, target);
+    })
+}
+#[cfg(windows)]
+pub(crate) fn set_last_folder(
+    app: &tauri::AppHandle,
+    id: &str,
+    folder: String,
+) -> Result<(), String> {
+    manager::patch(app, |p| {
+        if p.addons.get(id).is_some_and(|p| p.enabled) {
+            p.handoffs.entry(id.into()).or_default().last_folder = folder;
+        }
     })
 }
 pub(crate) fn forget(app: &tauri::AppHandle, id: &str, group: &str) -> Result<(), String> {
@@ -367,6 +457,29 @@ mod tests {
             )
             .is_err()
         );
+        for invalid_param in ["item", "absent"] {
+            let mut invalid = declaration.clone();
+            invalid.subgroup = Some(Subgroup {
+                param: invalid_param.into(),
+            });
+            assert!(!invalid.valid(&strings));
+        }
+        for url in [
+            "http://example.org",
+            "https://user@example.org",
+            "https://user:pw@example.org",
+            "https://@example.org",
+            "https://",
+            "https://example.org/\\evil",
+            "https://example.org/ a",
+        ] {
+            assert!(!open_url(url), "{url}");
+        }
+        assert!(!open_url(&format!(
+            "https://example.org/{}",
+            "a".repeat(512)
+        )));
+        assert!(open_url("https://bildungsportal.sachsen.de/opal/"));
         let mut missing = strings.clone();
         missing.de.remove("source");
         assert!(!declaration.valid(&missing));

@@ -77,6 +77,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            handoff::handoff_open_entries,
+            handoff::handoff_open_source,
             handoff::handoff_pick_folder,
             handoff::handoff_dismiss,
             handoff::handoff_retry,

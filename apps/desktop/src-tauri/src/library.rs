@@ -1057,10 +1057,60 @@ pub(crate) fn current_root(
     crate::workspace::ensure_allowed(roots, &root)
 }
 
+/// Handoff destinations are existing notebooks contained by the selected library.
+/// This only returns relative paths; admission still goes through open_library_notebook.
+pub(crate) fn handoff_location(
+    app: &tauri::AppHandle,
+    roots: &AllowedRoots,
+    target: &Path,
+) -> Result<(String, String), String> {
+    let library = current_root(app, roots)?;
+    contained_handoff_location(&library, target)
+}
+fn contained_handoff_location(library: &Path, target: &Path) -> Result<(String, String), String> {
+    let library = library.canonicalize().map_err(|e| e.to_string())?;
+    let target = target.canonicalize().map_err(|e| e.to_string())?;
+    let relative = target
+        .strip_prefix(&library)
+        .map_err(|_| "handoff.outsideLibrary")?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let notebook = resolve(&library, &relative)?;
+    if !is_notebook(&notebook) {
+        return Err("handoff.openFailed".into());
+    }
+    let folder = relative
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("")
+        .to_owned();
+    Ok((relative, folder))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn handoff_locations_are_library_relative_and_reject_outside_roots() {
+        let home = tempfile::tempdir().unwrap();
+        let library = home.path().join("library");
+        let book = library.join("subject/book");
+        std::fs::create_dir_all(&book).unwrap();
+        std::fs::write(book.join("goodtype.json"), "{}").unwrap();
+        assert_eq!(
+            super::contained_handoff_location(&library, &book).unwrap(),
+            ("subject/book".into(), "subject".into())
+        );
+        let outside = home.path().join("library-other/book");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("goodtype.json"), "{}").unwrap();
+        assert!(super::contained_handoff_location(&library, &outside).is_err());
+        assert!(
+            super::contained_handoff_location(&library, &library.join("../library-other/book"))
+                .is_err()
+        );
+    }
     #[test]
     fn open_notebooks_and_their_folders_cannot_be_renamed_or_deleted() {
         let open = vec![

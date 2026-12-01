@@ -565,6 +565,7 @@ pub async fn import_pdf_pages(
                     &confirmation.addon_id,
                     confirmation.group,
                     target,
+                    confirmation.last_folder,
                 )?;
             }
             Ok(())
@@ -1586,6 +1587,7 @@ mod handoff_tests {
                 root: "previous-notebook".into(),
                 group_title: "Group".into(),
                 notebook_title: String::new(),
+                ..Default::default()
             },
         );
         crate::store::write_json(&policy_path, &target, 65536).unwrap();

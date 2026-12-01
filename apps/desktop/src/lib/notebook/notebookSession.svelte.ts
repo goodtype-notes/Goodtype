@@ -1477,7 +1477,10 @@ export function createSession(env: SessionEnvironment) {
           return;
         }
         status = notice("workspace.readingPDFPages");
-        const every = await pdfPageGeometries(root, sourcePath);
+        const every = await pdfPageGeometries(root, sourcePath).catch(error => {
+          if (referencePath) throw new Error("handoff.pdfUnreadable");
+          throw error;
+        });
         const chosen = pageList?.trim() ? parsePageList(pageList, every.length) : undefined;
         if (chosen === null) {
           status = notice("counts.pdfHasPagesChangeList", { count: every.length });

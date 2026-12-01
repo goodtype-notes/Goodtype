@@ -598,10 +598,10 @@
       ],
       "maxProperties": 128,
       "propertyNames": {
-        "$ref": "#/$defs/identifier"
+        "type":"string","maxLength":48,"pattern":"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![\\s\\S])"
       },
       "patternProperties": {
-        "^[a-z0-9]+(?:-[a-z0-9]+)*(?![\\s\\S])": {
+        "^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![\\s\\S])": {
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
@@ -794,6 +794,8 @@
         "label"
       ],
       "properties": {
+        "open": { "type":"object", "additionalProperties":false, "required":["url","label"], "properties":{"url":{"type":"string","maxLength":512,"pattern":"^https://"},"label":{"type":"string","minLength":1}}, "$comment":"HTTPS URL with host and no credentials; label in both tables. Strict semantic validation applies." },
+        "subgroup": { "type":"object", "additionalProperties":false, "required":["param"], "properties":{"param":{"type":"string","pattern":"^[A-Za-z0-9_-]+$","minLength":1,"maxLength":48}}, "$comment":"Must name a declared enum detail; enforced by semantic validation." },
         "route": {
           "type": "string",
           "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",

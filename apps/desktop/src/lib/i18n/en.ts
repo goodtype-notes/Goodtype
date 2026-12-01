@@ -2,6 +2,19 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const en = {
   handoff: {
+    "openSourceFailed": "The browser could not be opened. Please try again.",
+    "other": "Other notebook…",
+    "notebookName": "Notebook name",
+    "libraryFolder": "Library folder",
+    "searchNotebooks": "Find a notebook in this folder",
+    "useFolder": "Use this folder",
+    "libraryFailed": "The library folder could not be opened.",
+    "outsideLibrary": "Choose a notebook inside the current library.",
+
+    "pdfUnreadable": "This PDF is password-protected or damaged and can't be imported.",
+    "openFailed": "The notebook could not be opened.",
+    "importFailed": "The PDF pages could not be imported.",
+
     "rememberFailed": "Pages were imported, but the target could not be remembered.",
     "label": "PDF handoff",
     "defaultFolder": "Downloads\\{{folder}}",
@@ -18,7 +31,6 @@ export const en = {
     "current": "Current notebook",
     "linked": "Remembered notebook",
     "new": "New notebook",
-    "remember": "Remember for this group",
     "waiting": "Waiting for download…",
     "ready": "Ready to insert",
     "invalid": "Invalid handoff link.",

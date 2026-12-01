@@ -18,6 +18,8 @@ pub struct Link {
     pub group_title: String,
     pub title: String,
     pub details: Vec<(String, Option<u32>)>,
+    pub subgroup: Option<String>,
+    pub subgroup_label: Option<String>,
 }
 #[cfg(any(windows, test))]
 fn decode(value: &str) -> Result<String, String> {
@@ -51,6 +53,8 @@ pub fn route(raw: &str) -> Result<&str, String> {
         .strip_prefix("goodtype://")
         .and_then(|s| s.split_once('?'))
         .ok_or("handoff.invalid")?;
+    // Windows URL handling may add one slash after the host (`goodtype://import/?…`).
+    let route = route.strip_suffix('/').unwrap_or(route);
     if !crate::addons::valid_addon_identifier(route) {
         return Err("handoff.invalid".into());
     }
@@ -122,11 +126,22 @@ pub fn parse(raw: &str, declaration: &Declaration) -> Result<Link, String> {
         .transpose()?
         .unwrap_or_default();
     let mut details = Vec::new();
+    let mut subgroup = None;
+    let mut subgroup_label = None;
     for detail in &declaration.details {
         match detail {
             Detail::Enum(d) => {
                 if let Some(value) = params.remove(&d.param) {
-                    details.push((d.r#enum.get(&value).ok_or("handoff.invalid")?.clone(), None));
+                    let label = d.r#enum.get(&value).ok_or("handoff.invalid")?.clone();
+                    if declaration
+                        .subgroup
+                        .as_ref()
+                        .is_some_and(|s| s.param == d.param)
+                    {
+                        subgroup = Some(value);
+                        subgroup_label = Some(label.clone());
+                    }
+                    details.push((label, None));
                 }
             }
             Detail::Integer(d) => {
@@ -150,6 +165,8 @@ pub fn parse(raw: &str, declaration: &Declaration) -> Result<Link, String> {
         group_title,
         title,
         details,
+        subgroup,
+        subgroup_label,
     })
 }
 #[cfg(any(windows, test))]
@@ -179,7 +196,7 @@ fn finished(size: u64, previous: Option<u64>, chromium: bool, firefox: bool) -> 
 struct ImportConfirmation {
     root: std::path::PathBuf,
     source_path: String,
-    remember: bool,
+    new_folder: Option<String>,
 }
 struct Proposal {
     confirmation: Option<ImportConfirmation>,
@@ -214,11 +231,19 @@ pub struct Display {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceState {
     pub folder: Option<String>,
+    #[serde(default)]
+    pub last_folder: String,
     pub targets: BTreeMap<String, Target>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Target {
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub subgroup: Option<String>,
+    #[serde(default)]
+    pub subgroup_label: Option<String>,
     pub root: String,
     pub group_title: String,
     #[serde(default, skip_deserializing, skip_serializing_if = "String::is_empty")]
@@ -267,10 +292,25 @@ pub fn startup(app: tauri::AppHandle, initial_link: Option<String>) {
     });
 }
 
+fn target_key(group: &str, subgroup: Option<&str>) -> String {
+    serde_json::to_string(&(group, subgroup)).expect("string tuple")
+}
+fn same_group(key: &str, target: &Target, group: &str) -> bool {
+    target.group == group || (target.group.is_empty() && key == group)
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetLookup {
+    path: Option<String>,
+    folder: Option<String>,
+    notebook_title: Option<String>,
+    has_group: bool,
+}
 pub(crate) struct ConfirmedImport {
     pub addon_id: String,
     pub group: String,
     pub target: Option<Target>,
+    pub last_folder: Option<String>,
 }
 impl Intake {
     pub(crate) fn consume_import(
@@ -287,16 +327,21 @@ impl Intake {
             .as_ref()
             .filter(|c| c.root == root && c.source_path == source_path)
             .ok_or("handoff.invalid")?;
-        let target = confirmation.remember.then(|| Target {
+        let target = Some(Target {
             root: root.to_string_lossy().into_owned(),
+            group: proposal.link.group.clone(),
+            subgroup: proposal.link.subgroup.clone(),
+            subgroup_label: proposal.link.subgroup_label.clone(),
             group_title: proposal.link.group_title.clone(),
             notebook_title: String::new(),
         });
+        let last_folder = confirmation.new_folder.clone();
         proposal.confirmation = None;
         Ok(ConfirmedImport {
             addon_id: proposal.addon_id.clone(),
-            group: proposal.link.group.clone(),
+            group: target_key(&proposal.link.group, proposal.link.subgroup.as_deref()),
             target,
+            last_folder,
         })
     }
 }
@@ -349,7 +394,7 @@ pub async fn handoff_accept(
     app: tauri::AppHandle,
     root: String,
     proposal_id: String,
-    remember: bool,
+    new_notebook: Option<bool>,
 ) -> Result<String, String> {
     app.state::<Intake>().sweep();
     let (bytes, link, addon_id) = {
@@ -369,6 +414,13 @@ pub async fn handoff_accept(
     if !enabled {
         return Err("handoff.noOwner".into());
     }
+    let check_app = app.clone();
+    let check_root = root.clone();
+    let (_, parent) = tauri::async_runtime::spawn_blocking(move || {
+        crate::library::handoff_location(&check_app, &check_app.state(), Path::new(&check_root))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let reference = crate::notebook::store_imported_pdf(
         &app.state(),
         &app.state(),
@@ -386,35 +438,73 @@ pub async fn handoff_accept(
     proposal.confirmation = Some(ImportConfirmation {
         root: confirmed_root,
         source_path: reference.clone(),
-        remember,
+        new_folder: new_notebook.unwrap_or(false).then_some(parent),
     });
 
     Ok(reference)
 }
+fn lookup_targets(
+    targets: &BTreeMap<String, Target>,
+    group: &str,
+    subgroup: Option<&str>,
+    mut location: impl FnMut(&Target) -> Option<(String, String)>,
+) -> TargetLookup {
+    let mut result = TargetLookup::default();
+    let exact = target_key(group, subgroup);
+    let mut candidates: Vec<_> = targets
+        .iter()
+        .filter(|(k, t)| same_group(k, t, group))
+        .collect();
+    candidates.sort_by_key(|(key, _)| *key != &exact);
+    for (key, target) in candidates {
+        result.has_group = true;
+        let Some((path, folder)) = location(target) else {
+            continue;
+        };
+        if target.subgroup.as_deref() == subgroup && (key == &exact || target.group.is_empty()) {
+            result.path = Some(path);
+            result.folder = Some(folder);
+            result.notebook_title = Some(
+                target
+                    .root
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or_default()
+                    .into(),
+            );
+            return result;
+        }
+        if result.folder.is_none() {
+            result.folder = Some(folder);
+        }
+    }
+    result
+}
+
 #[tauri::command]
 pub async fn handoff_linked_notebook(
     app: tauri::AppHandle,
     roots: tauri::State<'_, crate::workspace::AllowedRoots>,
     addon_id: String,
     group: String,
-) -> Result<Option<String>, String> {
+    subgroup: Option<String>,
+) -> Result<TargetLookup, String> {
     let roots = crate::workspace::AllowedRoots(roots.0.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let state = crate::addons::handoffs::state(&app, &addon_id)?;
-        let Some(target) = state.targets.get(&group) else {
-            return Ok(None);
-        };
-        let root = Path::new(&target.root);
-        if !root.join("goodtype.json").is_file() {
-            return Ok(None);
+        let mut result = lookup_targets(&state.targets, &group, subgroup.as_deref(), |target| {
+            crate::library::handoff_location(&app, &roots, Path::new(&target.root)).ok()
+        });
+        if result.folder.is_none() {
+            let library = crate::library::current_root(&app, &roots)?;
+            result.folder = Some(valid_last_folder(&library, &state.last_folder));
         }
-        crate::workspace::allow_root(&roots, root)
-            .and_then(crate::workspace::path_string)
-            .map(Some)
+        Ok(result)
     })
     .await
     .map_err(|e| e.to_string())?
 }
+
 #[tauri::command]
 pub async fn handoff_forget(
     app: tauri::AppHandle,
@@ -514,6 +604,61 @@ pub fn forward(_: Option<&str>) -> bool {
 #[cfg(not(windows))]
 pub fn receive(_: tauri::AppHandle, _: String) {}
 
+#[tauri::command]
+pub async fn handoff_open_entries(app: tauri::AppHandle) -> Result<Vec<Source>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(crate::addons::handoffs::owners(&app)?
+            .into_iter()
+            .filter(|s| s.declaration.open.is_some())
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn handoff_open_source(
+    app: tauri::AppHandle,
+    addon_id: String,
+    folder: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = crate::addons::handoffs::owners(&app)?
+            .into_iter()
+            .find(|s| s.addon_id == addon_id)
+            .ok_or("handoff.noOwner")?;
+        let open = source.declaration.open.ok_or("handoff.noOwner")?;
+        let library = crate::library::current_root(&app, &app.state())?;
+        let target = crate::library::resolve(&library, &folder)?;
+        if !target.is_dir() || crate::library::is_notebook(&target) {
+            return Err("handoff.outsideLibrary".into());
+        }
+        #[cfg(windows)]
+        windows::open_source(&open.url)?;
+        #[cfg(not(windows))]
+        {
+            let _ = open;
+            return Err("handoff.openSourceFailed".into());
+        }
+        #[cfg(windows)]
+        {
+            crate::addons::handoffs::set_last_folder(&app, &addon_id, folder)?;
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn valid_last_folder(library: &Path, folder: &str) -> String {
+    if crate::library::resolve(library, folder)
+        .is_ok_and(|p| p.is_dir() && !crate::library::is_notebook(&p))
+    {
+        folder.into()
+    } else {
+        String::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +673,63 @@ mod tests {
             ))
             .unwrap(),
         )
+    }
+    #[test]
+    fn handoff_subgroups_have_exact_targets_and_group_folder_fallbacks() {
+        let mut targets = BTreeMap::new();
+        for (subgroup, root) in [
+            ("lecture", "subject/lectures"),
+            ("exercise", "subject/exercises"),
+        ] {
+            targets.insert(
+                target_key("group", Some(subgroup)),
+                Target {
+                    group: "group".into(),
+                    subgroup: Some(subgroup.into()),
+                    root: root.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let locate = |t: &Target| Some((t.root.clone(), "subject".into()));
+        assert_eq!(
+            lookup_targets(&targets, "group", Some("exercise"), locate)
+                .path
+                .as_deref(),
+            Some("subject/exercises")
+        );
+        let other = lookup_targets(&targets, "group", Some("exam"), locate);
+        assert!(other.has_group);
+        assert!(other.path.is_none());
+        assert_eq!(other.folder.as_deref(), Some("subject"));
+        assert!(!lookup_targets(&targets, "unknown", Some("exam"), locate).has_group);
+        targets.insert(
+            "group".into(),
+            serde_json::from_str(r#"{"root":"subject/legacy","groupTitle":"Group"}"#).unwrap(),
+        );
+        assert_eq!(
+            lookup_targets(&targets, "group", None, locate)
+                .path
+                .as_deref(),
+            Some("subject/legacy")
+        );
+        targets.insert(
+            target_key("group", None),
+            Target {
+                group: "group".into(),
+                root: "subject/new-group".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lookup_targets(&targets, "group", None, locate)
+                .path
+                .as_deref(),
+            Some("subject/new-group")
+        );
+        let (decl, fixture) = fixture();
+        let link = parse(fixture["missingTitles"].as_str().unwrap(), &decl).unwrap();
+        assert!(link.subgroup.is_none());
     }
     #[test]
     fn handoff_confirmation_is_one_shot_and_bound_to_root_and_reference() {
@@ -566,7 +768,7 @@ mod tests {
                 confirmation: Some(ImportConfirmation {
                     root: root.clone(),
                     source_path: "references/copied.pdf".into(),
-                    remember: true,
+                    new_folder: None,
                 }),
                 created: now,
                 bytes: vec![],
@@ -643,6 +845,10 @@ mod tests {
         assert_eq!(value, fixture["expected"]);
         let absent = parse(fixture["missingTitles"].as_str().unwrap(), &decl).unwrap();
         assert!(absent.title.is_empty() && absent.group_title.is_empty());
+        let raw = fixture["real"].as_str().unwrap();
+        let slashed = raw.replacen("goodtype://import?", "goodtype://import/?", 1);
+        assert_eq!(parse(&slashed, &decl).unwrap(), parse(raw, &decl).unwrap());
+        assert!(route("goodtype://import//?v=1").is_err());
     }
     #[test]
     fn handoff_generic_params_and_limits() {
@@ -695,4 +901,28 @@ mod tests {
         assert!(!expired(now, now + Duration::from_secs(299)));
         assert!(expired(now, now + Duration::from_secs(300)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn handoff_last_folder_is_persisted_and_validated_at_use() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("subject")).unwrap();
+    assert_eq!(valid_last_folder(home.path(), "subject"), "subject");
+    for folder in ["missing", "../escape", "C:/outside"] {
+        assert_eq!(valid_last_folder(home.path(), folder), "");
+    }
+    std::fs::remove_dir(home.path().join("subject")).unwrap();
+    assert_eq!(valid_last_folder(home.path(), "subject"), "");
+    let state = DeviceState {
+        last_folder: "subject".into(),
+        ..Default::default()
+    };
+    let encoded = serde_json::to_string(&state).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DeviceState>(&encoded)
+            .unwrap()
+            .last_folder,
+        "subject"
+    );
 }
