@@ -4,6 +4,10 @@ import nativeUpdate from "./nativeUpdate.json";
 
 export const de = {
   handoff: {
+    "pdfUnreadable": "Diese PDF ist passwortgeschützt oder beschädigt und kann nicht importiert werden.",
+    "openFailed": "Das Notebook konnte nicht geöffnet werden.",
+    "importFailed": "Die PDF-Seiten konnten nicht importiert werden.",
+
     "rememberFailed": "Die Seiten wurden importiert, aber das Ziel konnte nicht gespeichert werden.",
     "label": "PDF-Übergabe",
     "defaultFolder": "Downloads\\{{folder}}",

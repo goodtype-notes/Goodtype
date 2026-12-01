@@ -51,6 +51,8 @@ pub fn route(raw: &str) -> Result<&str, String> {
         .strip_prefix("goodtype://")
         .and_then(|s| s.split_once('?'))
         .ok_or("handoff.invalid")?;
+    // Windows URL handling may add one slash after the host (`goodtype://import/?…`).
+    let route = route.strip_suffix('/').unwrap_or(route);
     if !crate::addons::valid_addon_identifier(route) {
         return Err("handoff.invalid".into());
     }
@@ -643,6 +645,10 @@ mod tests {
         assert_eq!(value, fixture["expected"]);
         let absent = parse(fixture["missingTitles"].as_str().unwrap(), &decl).unwrap();
         assert!(absent.title.is_empty() && absent.group_title.is_empty());
+        let raw = fixture["real"].as_str().unwrap();
+        let slashed = raw.replacen("goodtype://import?", "goodtype://import/?", 1);
+        assert_eq!(parse(&slashed, &decl).unwrap(), parse(raw, &decl).unwrap());
+        assert!(route("goodtype://import//?v=1").is_err());
     }
     #[test]
     fn handoff_generic_params_and_limits() {

@@ -114,14 +114,16 @@
     if (target === "new") {
       const library = await handoffLibrary();
       if (!library) throw new Error("handoff.noLibrary");
-      destination = await handoffCreate(library, groupTitle || group);
-      if (!await session.openNotebookAt(destination, { createIfMissing: true })) throw new Error("handoff.invalid");
+      destination = await handoffCreate("", groupTitle || group);
+      if (!await session.openNotebookAt(destination, { createIfMissing: true })) throw new Error("handoff.openFailed");
     } else {
 
-      if (!await session.openNotebookAt(destination)) throw new Error("handoff.invalid");
+      if (!await session.openNotebookAt(destination)) throw new Error("handoff.openFailed");
     }
     const reference = await handoffAccept(destination, id, remember);
-    if (!await session.importPdf({ kind: "last" }, undefined, undefined, reference, id)) throw new Error("handoff.invalid");
+    const starter = target === "new" ? session.activePageId : undefined;
+    const position = starter ? { kind: "before" as const, pageId: starter } : { kind: "last" as const };
+    if (!await session.importPdf(position, starter, undefined, reference, id)) throw new Error("handoff.importFailed");
   }
 
   const session = createSession({

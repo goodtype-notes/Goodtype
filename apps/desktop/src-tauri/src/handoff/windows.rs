@@ -298,6 +298,8 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
         // A timed-out blocking read may still be in flight. Keep its slot until the
         // worker actually returns, so repeated slow links cannot accumulate threads.
         let permit = std::sync::Arc::new(_permit);
+        #[cfg(debug_assertions)]
+        eprintln!("handoff link received: {raw}");
         let requested_route = match route(&raw) {
             Ok(route) => route.to_owned(),
             Err(error) => {
