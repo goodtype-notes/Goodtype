@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { developerMode } from "../settings";
   import { t, renderMessage, type UiText } from "../i18n";
   let { status, transactionFailed, pageNumber, pageCount, zoom, saveNeedsAttention, savePending, overviewOpen, overviewId, onZoom, onToggleOverview, onSave }: {
     /** Still accepted so callers compile; the slim bar no longer shows the active tool. */
@@ -52,6 +53,7 @@
       <button type="button" aria-label={$t("workspace.zoomIn")} onclick={() => onZoom(zoom * 1.4)}>+</button>
     </span>
     <span class="footer-divider"></span><button type="button" class:failure={saveNeedsAttention} class="local-state" title={$t("workspace.saveNow")} onclick={onSave}>{saveNeedsAttention ? $t("workspace.needsAttention") : savePending ? $t("workspace.localSaving") : $t("workspace.localSaved")}</button>
+    {#if $developerMode}<span>{$t("developer.title")}</span>{/if}
   </footer>
 
 

@@ -1270,6 +1270,7 @@ pub enum InstallProblem {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Approval {
+    unsigned: bool,
     #[serde(rename = "handoffFolder")]
     handoff_folder: Option<String>,
     token: String,

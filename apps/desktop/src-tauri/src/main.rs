@@ -51,6 +51,7 @@ fn main() {
             if let Err(error) = addons::content::setup(&handle) {
                 eprintln!("Content package setup failed: {error}");
             }
+            let _ = settings::initialize_developer_mode(&handle);
             if let Err(error) = addons::manager::startup(&handle) {
                 eprintln!("Addon startup verification failed: {error}");
             }
@@ -151,7 +152,6 @@ fn main() {
             addons::wasm::addon_wasm_bytes,
             addons::content::addon_content,
             notebook::insert_content_shape,
-            #[cfg(debug_assertions)]
             addons::content::addon_sideload_content,
             addons::addon_install,
             addons::addon_update,

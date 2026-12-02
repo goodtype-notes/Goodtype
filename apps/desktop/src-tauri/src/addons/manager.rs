@@ -141,7 +141,7 @@ pub(super) fn installed(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or(Error::NeedsReinstall)?;
-    if provenance.sideloaded && !cfg!(debug_assertions) {
+    if !local_allowed(provenance.sideloaded, crate::settings::developer_mode()) {
         return Err(Error::NeedsReinstall);
     }
     if !update::is_hash(&provenance.archive_sha256, 64)
@@ -176,6 +176,9 @@ pub(super) fn installed(
     }
     check_contract(addon, &inventory, None, legacy_pin.as_ref()).map_err(|_| Error::Invalid)?;
     let declaration = manifest::load(addon, path, version, &inventory, legacy_pin.as_ref())?;
+    if provenance.sideloaded && declaration.contents.is_none() && !declaration.uses_session() {
+        return Err(Error::Invalid);
+    }
     if verify && declaration.wasm.is_some() {
         super::wasm::module_bytes(path, &declaration).map_err(|_| Error::Invalid)?;
     }
@@ -363,16 +366,21 @@ pub(super) fn install(
         },
         |candidate| {
             phase.set(InstallProblem::Policy);
-            if (candidate.handoff_folder.is_some()
-                && candidate.handoff_folder.as_ref()
-                    != previous_declaration
-                        .as_ref()
-                        .and_then(|m| m.handoff_folder.as_ref()))
+            if release.url.is_empty() && !crate::settings::developer_mode() {
+                return Err("developer-mode-required".into());
+            }
+            if release.url.is_empty()
+                || (candidate.handoff_folder.is_some()
+                    && candidate.handoff_folder.as_ref()
+                        != previous_declaration
+                            .as_ref()
+                            .and_then(|m| m.handoff_folder.as_ref()))
                 || requires_approval(approved, candidate, previous_declaration.as_ref(), recorded)
             {
                 await_approval(
                     job,
                     Approval {
+                        unsigned: release.url.is_empty(),
                         handoff_folder: candidate.handoff_folder.clone(),
                         token: unique_suffix(),
                         version: release.version.into(),
@@ -381,6 +389,9 @@ pub(super) fn install(
                 )?;
             } else if job.cancel.load(Ordering::SeqCst) {
                 return Err(CANCELLED.into());
+            }
+            if release.url.is_empty() && !crate::settings::developer_mode() {
+                return Err("developer-mode-required".into());
             }
             shutdown(app, dir.1);
             Ok(())
@@ -396,7 +407,7 @@ pub(super) fn install(
                 (previous.is_some(), previous_declaration.as_ref()),
                 release.version,
                 candidate,
-                approved.is_some(),
+                approved.is_some() || release.url.is_empty(),
             )
         },
     );
@@ -558,7 +569,53 @@ pub(super) fn direct_apply(app: &tauri::AppHandle, id: &str) -> bool {
     })
 }
 
+fn local_allowed(unsigned: bool, developer_mode: bool) -> bool {
+    !unsigned || developer_mode
+}
+
+#[test]
+fn local_install_policy_disables_and_restores_without_changing_approval() {
+    assert!(!local_allowed(true, false));
+    assert!(local_allowed(true, true));
+    assert!(local_allowed(false, false));
+}
+
+fn unsigned(path: &Path) -> bool {
+    read_bounded(&path.join(PROVENANCE), 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Provenance>(&bytes).ok())
+        .is_some_and(|p| p.sideloaded)
+}
+
+pub(crate) fn developer_mode_changed(app: &tauri::AppHandle) {
+    if !crate::settings::developer_mode() {
+        for addon in CATALOG {
+            if install_dir(app, addon)
+                .ok()
+                .and_then(|dir| dir.active())
+                .is_some_and(|(_, path)| unsigned(&path))
+            {
+                shutdown(app, addon);
+            }
+        }
+    }
+    crate::handoff::refresh(app);
+}
+
 pub(super) fn enabled(app: &tauri::AppHandle, addon: &Addon) -> Result<bool, String> {
+    let addon = CATALOG
+        .iter()
+        .copied()
+        .find(|entry| entry.id == addon.id)
+        .ok_or("unknown-addon")?;
+    if !local_allowed(
+        install_dir(app, addon)?
+            .active()
+            .is_some_and(|(_, path)| unsigned(&path)),
+        crate::settings::developer_mode(),
+    ) {
+        return Ok(false);
+    }
     Ok(policy(app)
         .unwrap_or_default()
         .addons
@@ -615,6 +672,7 @@ pub struct ManagerView {
 struct ManagedAddon {
     id: &'static str,
     name: LocalizedName,
+    unsigned: bool,
     installed: Option<String>,
     previous: Option<String>,
     status: Status,
@@ -707,6 +765,11 @@ pub async fn addon_list(
                 Err(Error::NeedsReinstall) => Status::NeedsReinstall,
             };
         }
+        if !crate::settings::developer_mode()
+            && active.as_ref().is_some_and(|(_, path)| unsigned(path))
+        {
+            status = Status::Disabled;
+        }
         let state = job.state.lock().unwrap();
         if active
             .as_ref()
@@ -765,7 +828,7 @@ pub async fn addon_list(
                 de: declaration.strings.de["name"].clone(),
             },
             previous: dir.previous().map(|(version, _)| version),
-            installed: active.map(|(version, _)| version),
+            installed: active.as_ref().map(|(version, _)| version.clone()),
             status,
             expected_api: API,
             found_api,
@@ -803,6 +866,7 @@ pub async fn addon_list(
                 .and_then(|registry| registry.docs(addon))
                 .map(|docs| docs.summary.clone()),
             repository: addon.repository.trim_start_matches('/'),
+            unsigned: active.as_ref().is_some_and(|(_, path)| unsigned(path)),
             approval: match &state.activity {
                 Some(Activity::AwaitingApproval { approval }) => Some(approval.clone()),
                 _ => None,

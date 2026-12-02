@@ -14,6 +14,43 @@ use tauri::Manager;
 pub(crate) static SETTINGS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) static PAGE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+static DEVELOPER_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Initialized before addon startup; subsequent publication follows successful settings writes.
+pub(crate) fn initialize_developer_mode(app: &tauri::AppHandle) -> Result<(), String> {
+    let settings = read_config::<AppSettings>(app, "settings.json")?;
+    DEVELOPER_MODE.store(settings.developer_mode, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+pub(crate) fn developer_mode() -> bool {
+    effective_developer_mode(
+        cfg!(debug_assertions),
+        DEVELOPER_MODE.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn settings_response(mut settings: AppSettings) -> AppSettings {
+    settings.developer_mode_forced = cfg!(debug_assertions);
+    settings
+}
+
+fn effective_developer_mode(debug: bool, enabled: bool) -> bool {
+    debug || enabled
+}
+
+#[test]
+fn developer_mode_requires_opt_in_in_release() {
+    assert!(!effective_developer_mode(false, false));
+    assert!(effective_developer_mode(false, true));
+    assert!(effective_developer_mode(true, false));
+    assert!(!AppSettings::default().developer_mode);
+}
+
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 // Page workers share this file with session/pin/move updates. Serialize the
 // entire read/modify/write so an unrelated update cannot restore an older page.
@@ -59,6 +96,9 @@ impl Default for LassoTargets {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
+    pub developer_mode: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "is_false")]
+    pub developer_mode_forced: bool,
     pub theme_id: String,
     pub ai_helper: crate::helper::HelperSettings,
     pub ui_language: String,
@@ -318,6 +358,8 @@ impl Default for AppSettings {
             page_text_baseline_grid: true,
             page_text_line_wrap: true,
             ai_helper: Default::default(),
+            developer_mode: false,
+            developer_mode_forced: false,
             theme_id: String::new(),
             remote_packages: true,
             include_beta_releases: false,
@@ -620,7 +662,10 @@ fn write_config<T: Serialize>(app: &tauri::AppHandle, name: &str, value: &T) -> 
 
 #[tauri::command]
 pub fn load_app_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
-    read_config::<AppSettings>(&app, "settings.json").map(sanitize)
+    Ok(settings_response(sanitize(read_config::<AppSettings>(
+        &app,
+        "settings.json",
+    )?)))
 }
 
 #[tauri::command]
@@ -642,9 +687,14 @@ pub async fn save_app_settings(
             &python.downloads,
             settings,
         )?;
+        let previous =
+            DEVELOPER_MODE.swap(settings.developer_mode, std::sync::atomic::Ordering::SeqCst);
+        if previous != settings.developer_mode {
+            crate::addons::manager::developer_mode_changed(&app);
+        }
         app.state::<crate::helper::Helper>()
             .apply(&app, settings.ai_helper.clone())?;
-        Ok(settings)
+        Ok(settings_response(settings))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -658,7 +708,8 @@ fn persist_settings(
     downloads: &std::sync::atomic::AtomicBool,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let settings = sanitize(settings);
+    let mut settings = sanitize(settings);
+    settings.developer_mode_forced = false;
     crate::store::write_json(path, &settings, MAX_SETTINGS_BYTES)
         .map_err(|error| format!("settings.json: {error}"))?;
     packages.set(settings.remote_packages);
@@ -921,6 +972,31 @@ impl RemotePackages {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_forced_response_never_persists_the_developer_opt_in() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let response = super::settings_response(super::AppSettings::default());
+        assert_eq!(response.developer_mode_forced, cfg!(debug_assertions));
+        assert!(!response.developer_mode);
+        let mut wire = serde_json::to_value(response).unwrap();
+        wire["developerModeForced"] = serde_json::json!(true);
+        let incoming: super::AppSettings = serde_json::from_value(wire).unwrap();
+        assert!(!incoming.developer_mode_forced);
+        let saved = super::persist_settings(
+            &path,
+            &super::RemotePackages::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            incoming,
+        )
+        .unwrap();
+        assert!(!super::settings_response(saved).developer_mode);
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk["developerMode"], false);
+        assert!(disk.get("developerModeForced").is_none());
+    }
+
     #[test]
     fn failed_settings_write_keeps_both_policies() {
         let temporary = tempfile::tempdir().unwrap();

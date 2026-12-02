@@ -1033,12 +1033,14 @@ fn commit_shape(
     })
 }
 
-#[cfg(debug_assertions)]
 #[tauri::command]
 pub async fn addon_sideload_content(
     app: tauri::AppHandle,
     ui_language: Option<String>,
 ) -> Result<bool, String> {
+    if !crate::settings::developer_mode() {
+        return Err("developer-mode-required".into());
+    }
     use tauri_plugin_dialog::DialogExt;
     let Some(folder) = app
         .dialog()
@@ -1060,7 +1062,6 @@ pub async fn addon_sideload_content(
     Ok(true)
 }
 
-#[cfg(any(debug_assertions, test))]
 fn sideload_archive(folder: &Path) -> Result<(&'static Addon, String, tempfile::TempPath), String> {
     if !folder.is_absolute() {
         return Err("invalid content folder".into());
@@ -1091,7 +1092,7 @@ fn sideload_archive(folder: &Path) -> Result<(&'static Addon, String, tempfile::
         .ok_or("invalid-manifest")?;
     let declaration = manifest::parse(&bytes, addon, version).map_err(manager::manifest_problem)?;
     if !addon.is_content() && !declaration.uses_session() {
-        return Err("invalid-manifest".into());
+        return Err("local-cli-refused".into());
     }
     let mut files = vec![manifest::FILE.to_string()];
     let mut sources = std::collections::HashMap::new();
@@ -1164,8 +1165,10 @@ fn sideload_archive(folder: &Path) -> Result<(&'static Addon, String, tempfile::
     Ok((addon, version.into(), temp.into_temp_path()))
 }
 
-#[cfg(debug_assertions)]
 fn sideload(app: &tauri::AppHandle, folder: &Path) -> Result<(), String> {
+    if !crate::settings::developer_mode() {
+        return Err("developer-mode-required".into());
+    }
     let (addon, version, temp) = sideload_archive(folder)?;
     let importers = app.state::<Importers>();
     let (job, _) = importers.get(addon.id)?;
@@ -1181,25 +1184,14 @@ fn sideload(app: &tauri::AppHandle, folder: &Path) -> Result<(), String> {
     };
     let dir = install_dir(app, addon)?;
     job.begin(Activity::Installing).map_err(|_| "busy")?;
-    let result = if addon.is_content() {
-        install_with_policy(
-            &dir,
-            &temp,
-            &release,
-            &|_| unreachable!("content packs never probe"),
-            |_| Ok(()),
-            |manifest| manager::activate(app, &dir, (false, None), &version, manifest, false),
-        )
-    } else {
-        manager::install(
-            app,
-            &dir,
-            &temp,
-            &release,
-            None,
-            &mut InstallProblem::Policy,
-        )
-    };
+    let result = manager::install(
+        app,
+        &dir,
+        &temp,
+        &release,
+        None,
+        &mut InstallProblem::Policy,
+    );
     let mut state = job.state.lock().unwrap();
     state.activity = Some(Activity::Idle);
     if result.is_ok() {
