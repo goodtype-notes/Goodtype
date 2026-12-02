@@ -475,8 +475,8 @@ can retain valid completed results after cancellation.
 Content packs use the same signed ZIP, staged install, activation and rollback as
 other addons. They omit `entrypoint` and supply empty `commands` and `settings`.
 Their permissions are empty except for `handoff-folder`, which is permitted
-only with a `link-handoff-v0` handoff contribution. No executable probe or addon process runs. Debug builds can
-load a local folder for a catalog-known content addon. Registry releases use
+only with a `link-handoff-v0` handoff contribution. No executable probe or addon process runs. Developer mode can
+load a local folder for a catalog-known content addon when Developer mode is enabled. Registry releases use
 `content-update.json` and `content-update.json.sig` beside the ZIP. The
 descriptor uses the release archive and source fields without importer version
 fields and with an empty `decoderCommit`.
@@ -665,7 +665,7 @@ once and has at most two rounds. Disabled or unavailable addons leave page
 content in place. Detach removes one addon's data from selected objects in
 one undo step.
 
-For local development, the debug Addons page accepts a catalog-known session
+For local development, the Addons page in Developer mode accepts a catalog-known session
 addon folder containing its manifest and Windows executable. The same
 permission approval and AppContainer session apply to local installs.
 
@@ -888,9 +888,10 @@ Until packaged WebView2 parity and real pen/mixed-gesture measurements in the W1
 normal builds must not enable `wasm-tier` and must keep the normal Tauri CSP unchanged.
 Developer testing explicitly opts into **both** `--features wasm-tier` and
 `--config src-tauri/tauri.wasm-spike.conf.json` (dev URL port 1435); the old `wasm-spike`
-feature remains an alias. Production frontend bundles omit the Worker unless explicitly built
-with `VITE_WASM_TIER=1`; use that flag only with the opt-in Rust build and experimental CSP.
-The flag never enables Rust execution. There is no environment-variable sideload loader.
+feature remains an alias. Frontend Worker previews now require the Rust-provided
+Developer mode flag (ADR 0053); execution still requires the opt-in Rust runtime
+and experimental CSP. The setting does not enable a runtime omitted at build time.
+There is no environment-variable sideload loader.
 After the outstanding W1 evidence is accepted, enable `wasm-tier` in the shipping build and apply
 only the experimental config's `wasm-unsafe-eval`/`worker-src 'self'` CSP additions to the normal
 config in one reviewed change. Do not claim production acceptance from Rust or Node tests.
@@ -912,3 +913,18 @@ the target automatically through a one-shot Rust confirmation. There is no Remem
 Removing the addon removes its last folder and learned targets.
 
 String table keys accept camelCase as well as existing kebab-case keys; `openSource` is a valid key.
+
+### Local addon development (ADR 0053, step 1)
+
+Enable Developer mode in Settings and accept its trust disclosure to load a local
+folder in release builds. Debug builds always expose this mode. This first step
+accepts catalog IDs only; arbitrary IDs require a separate host catalog change.
+Content packs, AppContainer `stdio-jsonrpc` sessions and WebAssembly modules use
+the normal permission approval, including an unsigned disclosure. Legacy CLI
+packages are refused locally. A local package replaces the catalog installation;
+reinstall from the registry to restore a signed release. Turning Developer mode
+off disables local packages without deleting their files, policy or approvals;
+turning it on restores their previous enabled preference. Workspace metrics,
+WASM previews and raw addon error codes also follow Developer mode. The existing
+`wasm-tier` build opt-in and W1 production acceptance gate still apply; Developer
+mode does not bypass a missing runtime feature or relax the production CSP.

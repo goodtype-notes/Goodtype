@@ -432,6 +432,10 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
     icon: "M4 4h7v5h2V4h7v7h-5v2h5v7h-7v-5h-2v5H4v-7h5v-2H4z",
     items: [
       {
+        id: "developerMode",
+        label: t("developer.title"), hint: t("developer.hint"),
+        control: { kind: "toggle", read: settings => settings.developerMode || Boolean(settings.developerModeForced), locked: settings => Boolean(settings.developerModeForced), write: (settings, developerMode) => ({ ...settings, developerMode }) },
+      }, {
         id: "addons:direct-apply",
         label: t("addons.manager.global"),
         hint: t("addons.manager.globalHint"),

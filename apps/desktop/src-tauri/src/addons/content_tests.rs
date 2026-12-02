@@ -605,7 +605,7 @@ fn real_packs_install_from_checkout_and_insert_each_shape_library() {
 }
 
 #[test]
-fn debug_archives_allow_only_catalogued_session_executables() {
+fn local_archives_refuse_cli_and_allow_catalogued_session_executables() {
     let folder = tempfile::tempdir().unwrap();
     for addon in [&catalog::CONNECTORS, &catalog::MATH, &catalog::GOODNOTES] {
         write(
@@ -615,7 +615,10 @@ fn debug_archives_allow_only_catalogued_session_executables() {
         );
         write(folder.path(), &addon.executable(), b"fixture executable");
         if addon.imports_notebooks() {
-            assert!(sideload_archive(folder.path()).is_err());
+            assert_eq!(
+                sideload_archive(folder.path()).unwrap_err(),
+                "local-cli-refused"
+            );
         } else {
             let (found, version, _) = sideload_archive(folder.path()).unwrap();
             assert_eq!(found.id, addon.id);
