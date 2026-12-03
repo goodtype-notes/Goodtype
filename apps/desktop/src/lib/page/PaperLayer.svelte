@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { PageBackground } from "../model";
   import PdfBackground from "../pdf/PdfBackground.svelte";
+  import { searchHighlights } from "../pdf/highlights.svelte";
+  import { pdfPageKey } from "../pdf/search";
   import { templateSvg } from "./template";
 
   /**
@@ -35,6 +37,12 @@
   const flat = $derived(
     background.kind === "plain" ? background.color : background.kind === "pdf" ? "#ffffff" : null,
   );
+
+  const matches = $derived.by(() => {
+    if (background.kind !== "pdf" || !root) return [];
+    const key = pdfPageKey(root, background.sourcePath, background.page);
+    return searchHighlights.matches.filter((match) => match.key === key);
+  });
 </script>
 
 <div class="paper-layer" style:background={flat ?? undefined}>
@@ -49,6 +57,19 @@
       {widthPt}
       {zoom}
     />
+    {#each matches as match (match.id)}
+      {#each match.boxes as box}
+        <div
+          class="search-mark"
+          class:active={match.id === searchHighlights.activeId}
+          data-search-active={match.id === searchHighlights.activeId || undefined}
+          style:left="{box.x * 100}%"
+          style:top="{box.y * 100}%"
+          style:width="{box.width * 100}%"
+          style:height="{box.height * 100}%"
+        ></div>
+      {/each}
+    {/each}
   {/if}
 </div>
 
@@ -59,6 +80,15 @@
     inset: 0;
     pointer-events: none;
   }
+
+  /* Multiplied over the PDF raster so the text stays readable; ink and objects stay above. */
+  .search-mark {
+    position: absolute;
+    border-radius: 2px;
+    background: #ffe36e;
+    mix-blend-mode: multiply;
+  }
+  .search-mark.active { background: #ffab40; outline: 2px solid #d9480f; }
 
   .paper-layer :global(svg) {
     display: block;

@@ -16,7 +16,7 @@ import { knownAssets, pageDelta } from "./pageDelta";
 
 import type { PageBackground, PageGeometry, PagePosition, ShapePoint } from "../model";
 import type { PresetChoice } from "../page/presets";
-import type { SearchHit } from "../settings";
+import type { PdfBackgroundPage, SearchHit } from "../settings";
 import type {
   HistoryCommand,
   HistoryResult,
@@ -81,6 +81,10 @@ export function commitGroupStretch(root: string, stretch: StretchRequest): Promi
 
 export function searchNotebook(root: string, query: string): Promise<SearchHit[]> {
   return invoke<SearchHit[]>("search_notebook", { root, query });
+}
+
+export function listPdfBackgroundPages(root: string): Promise<PdfBackgroundPage[]> {
+  return invoke<PdfBackgroundPage[]>("list_pdf_background_pages", { root });
 }
 
 export function runHistory(

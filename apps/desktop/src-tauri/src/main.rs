@@ -221,6 +221,7 @@ fn main() {
             notebook::undo_page_structure,
             notebook::redo_page_structure,
             notebook::search_notebook,
+            notebook::list_pdf_background_pages,
             notebook::list_recovery_candidates,
             notebook::restore_recovery_candidate,
             notebook::discard_recovery_candidate,

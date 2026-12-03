@@ -84,7 +84,6 @@ export type SessionEnvironment = {
   readonly forgetCalculations?: (root: string) => void;
   readonly calculationHistory?: (undo: boolean, pageScope: boolean) => Promise<boolean>;
   readonly calculationHistoryFlags?: () => { canUndo: boolean; canRedo: boolean };
-  searchOpen: boolean;
   readonly selection: Pick<ReturnType<typeof createSelection>, "editingShapeId" | "endMixedTransform" | "enteredGroup" | "exitGroup" | "groupEdits" | "groupedStrokeIds" | "lassoObjectIds" | "mixedGroup" | "selectedImageId" | "selectedShapeId" | "selectedStrokeIds" | "selectedTypstId" | "updateInkSelection">;
   readonly settings: AppSettings;
   readonly shapeView: (draft: ShapeDraft, overrides?: Partial<ShapeView>) => ShapeView;
@@ -1238,7 +1237,6 @@ export function createSession(env: SessionEnvironment) {
   }
 
   async function navigateToSearchHit(hit: SearchHit) {
-    env.searchOpen = false;
     const entry = pageEntries.find((page) => page.id === hit.pageId);
     if (!entry) return;
     await ensurePageLoaded(hit.pageId);
@@ -1253,6 +1251,17 @@ export function createSession(env: SessionEnvironment) {
       env.selection.editingShapeId = null;
       status = notice("workspace.foundOnPage", { "pageNumber": hit.pageNumber });
     }
+    if (!hit.pdf) return;
+    // The match itself, which on a zoomed-in page can be far from the page's centre.
+    await tick();
+    const mark = document.querySelector(`[data-page-id="${hit.pageId}"] [data-search-active]`);
+    if (!mark) return;
+    env.navigation.lockPageFocus();
+    mark.scrollIntoView({
+      behavior: env.settings.reducedMotion ? "auto" : "smooth",
+      block: "center",
+      inline: "center",
+    });
   }
 
   async function restoreRecovery(fileName: string) {
