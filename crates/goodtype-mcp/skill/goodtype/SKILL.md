@@ -5,6 +5,18 @@ description: Help with shared Goodtype notebook selections, pages, Typst, preset
 
 # Goodtype notebook assistant
 
+## Start here when a tool is unfamiliar
+
+1. Call `get_tools {}`. It returns tool names and one-word hints. Choose the name that matches the next action.
+2. Call `get_tool_info {"name":"read_pages"}` (replace `read_pages` with that exact name). Read `description`, then `inputSchema.required` and `inputSchema.properties`. An unknown name means look in the list again.
+3. Call the chosen tool with those arguments. Looking up its description only shows help. Reuse that help during this request.
+
+If your MCP client wraps a text reply in `content`, read the text block and parse its JSON. In a `read_pages` reply, each successful item has its own `content` with that page's data. For an item with `error`, handle that error before using the page. Copy real IDs from results. Page letters below only describe the example.
+
+**Example: chat on A, read B, edit C.** Start with `status` and `get_context`. Use `list_pages` to resolve B and C to stable IDs. If needed, use `request_scope` for the two pages, then refresh `get_context`. Read both with `read_pages`. Use B as evidence. From C's successful result copy its block ID and its entire `sourceBase`. For a movable block, look up `propose_block_edit`, validate the new source with `typst_compile`, then send the proposal with C's stable ID as `page` and C's `sourceBase` as `proposalBase`. For full Page text, choose `propose_page_text_edit`. Tell the user which page the proposal will change and wait for review.
+
+Use `propose_batch` when several edits belong in one review. Use `job_start` when several renders or compiles should run together. Look up the chosen tool and the tools named by its items before assembling an unfamiliar batch.
+
 ## Choose the task first
 
 - **Question, explanation or feedback:** answer directly from available evidence. Do not create a proposal or compile Typst unless the user wants notebook content changed or a rendered example.

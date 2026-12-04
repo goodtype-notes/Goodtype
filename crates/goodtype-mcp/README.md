@@ -23,6 +23,8 @@ Verified against [official MCP documentation](https://developers.openai.com/code
 
 Copy the bundled `skill/goodtype` folder to `~/.agents/skills/goodtype` (Windows: `%USERPROFILE%\.agents\skills\goodtype`). The resulting file is `~/.agents/skills/goodtype/SKILL.md`. The current [official skill documentation](https://developers.openai.com/codex/skills), redirecting to [Build skills](https://learn.chatgpt.com/docs/build-skills), specifies YAML frontmatter with `name` and `description`. The source comment follows the frontmatter so it remains parseable. The current documented user folder is `.agents/skills`, rather than the older `.codex/skills` example. Invoke `$goodtype` in Codex.
 
+For tool discovery, call `get_tools {}` for names and one-word hints, then `get_tool_info {"name":"read_pages"}` for one complete description and input schema. Both return static help before notebook sharing.
+
 The assistant can read shared material, compile Typst and submit drafts for review in Goodtype. Review the destination, source and preview before accepting a change. Python cells run only when you choose Run. See the [bundled assistant skill](skill/goodtype/SKILL.md) for the available tools and their arguments.
 
 ## Exit codes

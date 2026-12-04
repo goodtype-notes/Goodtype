@@ -13,6 +13,8 @@ pub const HARDENING: &[(&str, bool)] = &[
     ("skip_host_skill_discovery", true),
 ];
 const GOODTYPE_TOOLS: &[&str] = &[
+    "get_tools",
+    "get_tool_info",
     "status",
     "get_context",
     "list_pages",

@@ -46,6 +46,30 @@ async fn rmcp_client_enforces_approval_grants_context_diagnostics_limits_and_dis
             .unwrap();
         serde_json::to_value(result).unwrap()
     }
+    // Before sharing any notebook content, a client can discover every tool and inspect just one schema.
+    let index = call(&client, "get_tools", json!({})).await;
+    let index: Value = serde_json::from_str(index["content"][0]["text"].as_str().unwrap()).unwrap();
+    let entries = index["tools"].as_array().unwrap();
+    let advertised = client.list_all_tools().await.unwrap();
+    assert_eq!(entries.len(), advertised.len());
+    for tool in &advertised {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["name"] == tool.name.as_ref())
+            .unwrap();
+        assert_eq!(entry.as_object().unwrap().len(), 2);
+        assert_eq!(
+            entry["hint"].as_str().unwrap().split_whitespace().count(),
+            1
+        );
+        let info = call(&client, "get_tool_info", json!({"name":tool.name})).await;
+        let info: Value =
+            serde_json::from_str(info["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info, json!(tool));
+    }
+    for args in [json!({}), json!({"name":"missing_tool"})] {
+        assert_eq!(call(&client, "get_tool_info", args).await["isError"], true);
+    }
     assert_ne!(call(&client, "status", json!({})).await["isError"], true);
     let waiting = call(&client, "get_context", json!({})).await;
     assert_eq!(waiting["isError"], true);
