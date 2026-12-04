@@ -1204,6 +1204,76 @@ mod request_grants {
         }
 
         #[tokio::test]
+        async fn review_keeps_active_page_and_applies_only_selected_targets() {
+            let f = Fixture::new(3);
+            f.install(&[1, 2]);
+            let mut items = Vec::new();
+            for i in [1, 2] {
+                let read = f
+                    .call("read_page", json!({"page":f.pages[i]}))
+                    .await
+                    .unwrap();
+                let content: Value =
+                    serde_json::from_str(read[0]["text"].as_str().unwrap()).unwrap();
+                items.push(json!({"tool":"propose_page_text_edit","arguments":
+                    f.page_text_args(i, &content["sourceBase"], "Selected review")}));
+            }
+            let before = f.page_text_bytes(1);
+            let result = f
+                .call(
+                    "propose_batch",
+                    json!({"summary":"Selected edits","items":items}),
+                )
+                .await
+                .unwrap();
+            let review: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
+            let id = review["id"].as_str().unwrap();
+            let parent = f.stored(id);
+            let batch = parent.batch.as_ref().unwrap();
+            let mut store = crate::notebook::HistoryStore::default();
+            let receipt = proposals::apply_batch(
+                &f.bridge.helper,
+                None,
+                &f.root,
+                &mut store,
+                &f.pages[0],
+                proposals::ProposalInsert {
+                    proposal_id: id.into(),
+                    proposal_version: parent.version,
+                },
+                vec![batch.items[1].id.clone()],
+            )
+            .unwrap();
+            assert_eq!(receipt.snapshot.page.id, f.pages[0]);
+            let current_text = |i: usize| {
+                let snapshot = storage::open_page(&f.root, &f.pages[i]).unwrap();
+                let path = snapshot
+                    .page
+                    .objects
+                    .iter()
+                    .find(|o| o.fields().id == format!("page-text-{i}"))
+                    .unwrap()
+                    .searchable_source()
+                    .unwrap();
+                snapshot
+                    .blocks
+                    .iter()
+                    .find(|b| b.path == path)
+                    .unwrap()
+                    .bytes
+                    .clone()
+            };
+            assert_eq!(current_text(1), before);
+            assert!(
+                String::from_utf8(current_text(2))
+                    .unwrap()
+                    .contains("Selected review")
+            );
+            crate::notebook::restore_structure_result(&mut store, &f.root, TIME, true).unwrap();
+            assert_eq!(current_text(2), f.page_text_bytes(2));
+        }
+
+        #[tokio::test]
         async fn authority_is_explicit_destination_page_text_only() {
             let f = Fixture::new(3);
             // No request at all.
@@ -1215,17 +1285,41 @@ mod request_grants {
                 .await
                 .unwrap_err();
             assert!(error.contains("not shared"), "{error}");
-            // Attached as context, but the destination is another page.
-            let base = {
-                let id = f.install(&[1]);
-                let s = f.bridge.helper.inner.lock().unwrap();
-                proposals::base_to_wire(&s.requests[&id].pages[&f.pages[1]].base)
-            };
-            let error = f
-                .call("propose_page_text_edit", f.page_text_args(1, &base, "B"))
+            // The chat starts on A. Read B, then review and apply an edit on C.
+            f.install(&[1, 2]);
+            f.call("read_page", json!({"page":f.pages[1]}))
                 .await
-                .unwrap_err();
-            assert!(error.contains("destination"), "{error}");
+                .unwrap();
+            let response = f
+                .call("read_page", json!({"page":f.pages[2]}))
+                .await
+                .unwrap();
+            let read: Value = serde_json::from_str(response[0]["text"].as_str().unwrap()).unwrap();
+            let original = f.page_text_bytes(2);
+            let origin = storage::open_page(&f.root, &f.pages[0]).unwrap().blocks;
+            let review = f
+                .call(
+                    "propose_page_text_edit",
+                    f.page_text_args(2, &read["sourceBase"], "Reviewed C"),
+                )
+                .await
+                .unwrap();
+            let review: Value = serde_json::from_str(review[0]["text"].as_str().unwrap()).unwrap();
+            let proposal = f.stored(review["id"].as_str().unwrap());
+            assert_eq!(proposal.page_id, f.pages[2]);
+            assert_eq!(f.page_text_bytes(2), original);
+            f.apply_page_text(2, &proposal, &mut history(&f, 2))
+                .unwrap();
+            assert!(
+                String::from_utf8(f.page_text_bytes(2))
+                    .unwrap()
+                    .contains("Reviewed C")
+            );
+            assert_eq!(
+                storage::open_page(&f.root, &f.pages[0]).unwrap().blocks[0].bytes,
+                origin[0].bytes
+            );
+            let f = Fixture::new(3);
             // Destination without being attached: a selection alone is not page authority.
             let mut intent = f.intent(&[2]);
             intent.destination.page_id = f.pages[1].clone();
@@ -3163,4 +3257,136 @@ mod request_grants {
                 .is_empty()
         );
     }
+}
+#[test]
+fn job_controls_remain_available_after_work_budget_is_exhausted() {
+    let mut session = bridge::new_session("job-test".into());
+    session.info.approved = true;
+    session.calls = usize::MAX;
+    session.compiles = usize::MAX;
+    for tool in ["job_status", "job_result", "job_cancel"] {
+        assert!(session.admit(Usage::Low, tool).is_ok());
+    }
+    assert!(session.admit(Usage::Low, "job_start").is_err());
+    session.info.approved = false;
+    assert!(session.admit(Usage::Low, "job_result").is_err());
+}
+
+#[tokio::test]
+async fn bounded_batch_rejects_bad_input_and_returns_individual_denials() {
+    let helper = Helper::default();
+    let mut session = bridge::new_session("batch-test".into());
+    session.info.approved = true;
+    helper.inner.lock().unwrap().settings.enabled = true;
+    helper
+        .inner
+        .lock()
+        .unwrap()
+        .sessions
+        .insert("batch-test".into(), session);
+    let bridge = bridge::Bridge {
+        helper,
+        app: None,
+        id: "batch-test".into(),
+        roots: Default::default(),
+        histories: Default::default(),
+    };
+    for pages in [
+        json!([]),
+        json!([0]),
+        json!([true]),
+        json!([1, 2, 3, 4, 5, 6, 7, 8, 9]),
+    ] {
+        assert!(
+            bridge
+                .run(
+                    "read_pages",
+                    json!({"pages":pages}),
+                    &mut HandedOver::default(),
+                    &mut String::new()
+                )
+                .await
+                .is_err()
+        );
+    }
+    let result = bridge
+        .run(
+            "read_pages",
+            json!({"pages":[1,2]}),
+            &mut HandedOver::default(),
+            &mut String::new(),
+        )
+        .await
+        .unwrap();
+    let wire = serde_json::to_value(result).unwrap();
+    let body: Value = serde_json::from_str(wire[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    assert!(body["items"][0]["error"].is_string());
+    assert!(body["items"][1]["error"].is_string());
+}
+#[tokio::test]
+async fn jobs_keep_finished_item_errors_and_reject_revoked_results() {
+    let helper = Helper::default();
+    let mut session = bridge::new_session("jobs-test".into());
+    session.info.approved = true;
+    {
+        let mut inner = helper.inner.lock().unwrap();
+        inner.settings.enabled = true;
+        inner.sessions.insert("jobs-test".into(), session);
+    }
+    let bridge = bridge::Bridge {
+        helper: helper.clone(),
+        app: None,
+        id: "jobs-test".into(),
+        roots: Default::default(),
+        histories: Default::default(),
+    };
+    async fn call(bridge: &bridge::Bridge, tool: &str, args: Value) -> Value {
+        let content = bridge
+            .run(tool, args, &mut HandedOver::default(), &mut String::new())
+            .await
+            .unwrap();
+        let wire = serde_json::to_value(content).unwrap();
+        serde_json::from_str(wire[0]["text"].as_str().unwrap()).unwrap()
+    }
+    let start = call(&bridge,"job_start",json!({"items":[{"tool":"render","arguments":{"page":1}},{"tool":"render","arguments":{"page":2}}]})).await;
+    let id = start["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = call(&bridge, "job_status", json!({"id":id})).await;
+            if status["completed"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&bridge, "job_cancel", json!({"id":id})).await["completed"],
+        2
+    );
+    let result = call(&bridge, "job_result", json!({"id":id})).await;
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    assert!(result["items"][0]["error"].is_string());
+    let start = call(
+        &bridge,
+        "job_start",
+        json!({"items":[{"tool":"render","arguments":{"page":1}}]}),
+    )
+    .await;
+    helper.inner.lock().unwrap().generation += 1;
+    assert!(
+        bridge
+            .run(
+                "job_result",
+                json!({"id":start["id"]}),
+                &mut HandedOver::default(),
+                &mut String::new()
+            )
+            .await
+            .unwrap_err()
+            .contains("revoked")
+    );
 }

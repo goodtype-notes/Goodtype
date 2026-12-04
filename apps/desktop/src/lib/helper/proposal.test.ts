@@ -53,10 +53,10 @@ it("acceptance flushes then submits exactly one candidate",async()=>{
  expect(persist).toHaveBeenCalledTimes(1);expect(submit).toHaveBeenCalledExactlyOnceWith(proposal);
  expect(persist.mock.invocationCallOrder[0]).toBeLessThan(submit.mock.invocationCallOrder[0]);
 });
-it("page switched during flush refuses before submission",async()=>{
+it("page switched during flush keeps the reviewed destination",async()=>{
  let pageId="page";const submit=vi.fn();
- await expect(acceptProposal(proposal,{current:()=>({root:"book",pageId}),persist:async()=>{pageId="other";return true;},submit})).rejects.toThrow("wrong_page");
- expect(submit).not.toHaveBeenCalled();
+ await acceptProposal(proposal,{current:()=>({root:"book",pageId}),persist:async()=>{pageId="other";return true;},submit});
+ expect(submit).toHaveBeenCalledExactlyOnceWith(proposal);
 });
 it("insert names only the reviewed proposal version; Rust builds the candidate",async()=>{
  await helperInsertProposal("book","page","p",2);
@@ -205,4 +205,16 @@ it("maps preset String failures to owned recovery messages",()=>{
  expect(presetError("limit: 20 pending proposals")).toBe("proposal.presetLimit");
  expect(presetError("busy")).toBe("helper.detail_busy");
  expect(presetError("unexpected filesystem detail")).toBe("proposal.presetFailed");
+});
+
+it("batch acceptance sends selected IDs once",async()=>{
+ const {helperApplyBatch}=await import("../ipc/helper");vi.mocked(invoke).mockClear();
+ await helperApplyBatch("book","viewed","batch",3,["i1"]);
+ expect(invoke).toHaveBeenCalledExactlyOnceWith("helper_apply_batch",{root:"book",activePageId:"viewed",proposalId:"batch",proposalVersion:3,itemIds:["i1"]});
+});
+
+it("batch review displays embedded child diffs and stable target IDs",()=>{
+ const batch:Proposal={...proposal,id:"batch",kind:"batch",items:[],batch:{items:[{id:"i1",proposalId:proposal.id,proposalVersion:proposal.version,pageId:"stable-page"}]}};
+ const html=render(ProposalCard,{props:{proposal:batch,proposals:[{...proposal,status:"batch_item"}],pages:[{id:"stable-page",title:"Lecture"}],onInsert:async()=>{},onClose(){},onUpdate(){}}}).body;
+ expect(html).toContain('type="checkbox"');expect(html).toContain("Lecture (stable-page)");expect(html).toContain("Fix the equation");expect(html).toContain("broken");expect(html).toContain("$ F = m a $");
 });

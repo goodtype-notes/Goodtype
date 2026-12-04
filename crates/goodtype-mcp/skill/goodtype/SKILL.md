@@ -23,6 +23,16 @@ description: Help with shared Goodtype notebook selections, pages, Typst, preset
 
 A `limit_reached` result means stop and ask the user before continuing. Do not wait out an epoch, evade limits, or loop on `busy` or failures. These model/tool rules are separate from Goodtype's visible connection retries before any model turn.
 
+## Work across pages
+
+Treat the page where the chat started, the source material and each requested destination as separate. Resolve display numbers through the granted page list. Keep the stable ID once resolved, even when the user changes the visible page. Request access to the specific source or edit target when needed. For an edit, copy the base returned for that target.
+
+Use `read_pages` for several granted sources. Check each result before quoting it. Cite a returned reference next to the relevant claim, e.g. `[page 4](goodtype-source:page-004)`. Use object references only when the tool supplied them. Render pages with handwriting or diagrams when their visual content matters.
+
+For a series of renders or Typst checks, `job_start {items:[{tool,arguments}]}` accepts up to eight operations. Use `job_status {id}` for progress, `job_cancel {id}` to stop remaining work and `job_result {id}` to collect finished items. Inspect item-level errors and previews. Cancellation can take effect between items while the current operation finishes.
+
+For coordinated Typst changes, submit one `propose_batch {summary,items:[{tool,arguments}]}` with the ordinary arguments and target base for each item. Name each target in its summary. The user selects which items to apply.
+
 ## Package documentation before compilation
 
 - Reuse granted source, existing preset imports and the tested recipes below when they already solve the task. Preserve the user's requested package (for example CeTZPlot); do not silently replace it with a different plotting library.
@@ -54,7 +64,7 @@ For terminal once scopes, the next matching tool call consumes approval even if 
 
 ## Choose the proposal target
 
-- **Movable Typst block:** `typst_compile {source,target:{kind:"block",widthPt:...}}`, then `propose_block_edit {blockId,proposalBase,source,summary,assumptions?}` for a shared block, or `propose_blocks {page,proposalBase,items:[{source,placement:"beside_selection"|"below_selection"|{x,y},widthPt?}],summary,assumptions?}` for new blocks. Copy `proposalBase` exactly from `get_context`.
+- **Movable Typst block:** `typst_compile {source,target:{kind:"block",widthPt:...}}`, then `propose_block_edit {blockId,proposalBase,source,summary,assumptions?}` for a shared block, or `propose_blocks {page,proposalBase,items:[{source,placement:"beside_selection"|"below_selection"|{x,y},widthPt?}],summary,assumptions?}` for new blocks. For an attached target, pass its stable `page` ID and its exact `sourceBase` from `read_page`. For an edit of just the initial selection, omit `page` and use the exact `proposalBase` from `get_context`.
 - **Existing Page text:** attach the destination page and call `read_page`. Use its stable `page` ID, `pageTextId` and `sourceBase` as `proposalBase`. Compile the full source with `target:{kind:"pageText"}`. Then `propose_page_text_edit {page,pageTextId,proposalBase,source,summary,assumptions?}`. For a managed source, send only the body after its existing preset header; Goodtype preserves the header byte-for-byte. For unmanaged Page text, send the whole source. This tool never creates Page text or edits a movable block. `overflow:true` blocks application; shorten the source.
 - **New page:** call `list_pages` when needed and respect the user's location. `propose_page {pageType:"page_text",title,position:{kind:"after",pageId},source,summary,assumptions?}` creates a reviewed one-page Typst draft. `{pageType:"blank",...}` proposes a blank page. Positions also support `before` or `{kind:"last"}`. Overflow blocks creation. The user may change placement and chooses **Create page**.
 - **Python:** see the section below; never substitute a Typst block when the user requested Python.

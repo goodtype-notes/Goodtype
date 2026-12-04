@@ -17,3 +17,13 @@ it("translates Rust relay codes through both catalogs", () => {
   setLanguage("de"); expect(render(HelperSetup).body).toContain("Relay-Installation");
   setLanguage("en");
 });
+
+import CodexRunPanel from "./CodexRunPanel.svelte";
+import SourceReferences from "./SourceReferences.svelte";
+it("job progress exposes cancellation and source links are enabled only by resolution",()=>{
+ const html=render(CodexRunPanel,{props:{state:"reading",text:"",tools:[],jobs:[{id:"job",runId:"run",completed:2,total:4,status:"running"}],onStop(){},onCancelJob:async()=>{}}}).body;
+ expect(html).toContain("Task: 2 / 4");expect(html).toContain("Cancel task");
+ const text="[Lecture](goodtype-source:page-004)";
+ expect(render(SourceReferences,{props:{text}}).body).not.toContain("<button");
+ expect(render(SourceReferences,{props:{text,canOpen:id=>id==="page-004"}}).body).toContain("<button");
+});

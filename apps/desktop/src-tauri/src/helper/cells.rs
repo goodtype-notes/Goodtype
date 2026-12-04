@@ -389,6 +389,7 @@ impl bridge::Bridge {
         };
         let id = random_hex(16)?;
         let p = proposals::Proposal {
+            batch: None,
             new_page: None,
             cell: Some(CellProposal {
                 calculation_id: c.calculation_id.clone(),

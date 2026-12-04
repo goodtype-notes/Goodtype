@@ -1,7 +1,7 @@
 import { createCalculationPage, importCalculationNotebook } from "../ipc/calculation";
 import { exportTarget, INCLUDE_EVERYTHING, parsePageList, type ExportChoice } from "../workspace/exportTarget";
 import { acceptProposal, validateProposalPlacement } from "../helper/proposal";
-import { helperInsertProposal, helperCreatePage } from "../ipc/helper";
+import { helperInsertProposal, helperCreatePage, helperApplyBatch } from "../ipc/helper";
 import type { Proposal } from "../ipc/helper";
 import { insertContentShape as saveContentShape, type ShapePlacement } from "../workspace/addons/content";
 import { ADDON_AVAILABILITY_CHANGED, addonObjectAction, applyAddonReaction, prepareAddonReactions, type AddonObjectAction, addGeneratedPages, exportWithAddon, insertAddonForm, type ContributionEntry, addonText, insertAddonProposal as addonInsertProposal, type AddonReview } from "../ipc/addons";
@@ -1236,6 +1236,25 @@ export function createSession(env: SessionEnvironment) {
     });
   }
 
+  async function navigateToHelperSource(pageId: string, objectId?: string) {
+    if (!pageEntries.some(page => page.id === pageId)) return;
+    const sourceRoot = root;
+    await ensurePageLoaded(pageId);
+    if (sourceRoot !== root) return;
+    await activatePage(pageId);
+    if (sourceRoot !== root || activePageId !== pageId) return;
+    scrollToPage(pageId);
+    if (!objectId) return;
+    await tick();
+    const element = document.querySelector(
+      `[data-page-id="${CSS.escape(pageId)}"] [data-object-id="${CSS.escape(objectId)}"]`,
+    );
+    if (!element) return;
+    env.navigation.lockPageFocus();
+    element.scrollIntoView({ block: "center", inline: "center", behavior: env.settings.reducedMotion ? "auto" : "smooth" });
+    element.animate([{ outline: "3px solid Highlight" }, { outline: "3px solid Highlight" }], 1600);
+  }
+
   async function navigateToSearchHit(hit: SearchHit) {
     const entry = pageEntries.find((page) => page.id === hit.pageId);
     if (!entry) return;
@@ -1605,13 +1624,19 @@ export function createSession(env: SessionEnvironment) {
     await acceptProposal(proposal, {
       current: () => ({root: root ?? "", pageId: activePageId}), persist,
       submit: async (captured) => {
-        const requestRoot = root, pageId = activePageId, generation = notebookGeneration;
+        const requestRoot = root, pageId = captured.pageId, generation = notebookGeneration;
         if (!requestRoot) throw new Error("no_notebook");
         replacingPageCount += 1; pendingTransactions += 1;
         let failure: unknown;
         transactionQueue = transactionQueue.then(async () => {
-          if (!requestRoot || root !== requestRoot || activePageId !== pageId || notebookGeneration !== generation || transactionFailed) { failure = new Error("wrong_page"); return; }
+          if (!requestRoot || root !== requestRoot || notebookGeneration !== generation || transactionFailed) { failure = new Error("wrong_page"); return; }
           try {
+            if (captured.batch) {
+              const result = await helperApplyBatch(requestRoot, activePageId, captured.id, captured.version, captured.batch.items.map(item => item.id));
+              if (root !== requestRoot || notebookGeneration !== generation) return;
+              resetPageEntries(); applySnapshot(result.snapshot); recordStructureAction();
+              return;
+            }
             if (captured.newPage) {
               const result = await helperCreatePage(requestRoot, captured.id, captured.version, captured.newPage.position);
               if (root !== requestRoot || notebookGeneration !== generation) return;
@@ -1619,12 +1644,15 @@ export function createSession(env: SessionEnvironment) {
               resetPageEntries(); applySnapshot(result.snapshot); if (!result.calculation) recordStructureAction();
               await tick(); scrollToPage(result.snapshot.page.id); return;
             }
-            validateProposalPlacement(captured, activeGeometry);
+            const target = await ensurePageLoaded(pageId);
+            if (!target) throw new Error("wrong_page");
+            validateProposalPlacement(captured, target.page.geometry);
             // Rust builds and checks the candidate from the committed page (ADR 0041).
             const result = await helperInsertProposal(requestRoot, pageId, captured.id, captured.version);
-            if (root !== requestRoot || activePageId !== pageId || notebookGeneration !== generation) return;
-            applySnapshot(result.snapshot);
-            revision = result.snapshot.page.revision;
+            if (root !== requestRoot || notebookGeneration !== generation) return;
+            if (activePageId === pageId) applySnapshot(result.snapshot);
+            else replacePageSnapshot(pageId, result.snapshot);
+            if (activePageId === pageId) revision = result.snapshot.page.revision;
             canUndo = result.canUndo; canRedo = result.canRedo;
             recordNotebookAction(pageId); editGeneration += 1;
           } catch(error) { failure = error; }
@@ -2674,6 +2702,7 @@ export function createSession(env: SessionEnvironment) {
     confirmDeleteActivePage,
     clearActivePage,
     goToPageNumber,
+    navigateToHelperSource,
     moveActivePage,
     navigateToSearchHit,
     restoreRecovery,

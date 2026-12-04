@@ -21,17 +21,20 @@ export const helperAnswerConnection = (sessionId: string, allow: boolean) => inv
 export const helperAnswerScope = (requestId: string, answer: "once" | "session" | "deny" | "request") => invoke<void>("helper_answer_scope", { requestId, answer });
 export const helperRevoke = (sessionId: string) => invoke<void>("helper_revoke", { sessionId });
 export const helperActivity = () => invoke<ActivityEntry[]>("helper_activity");
-export type HelperEvents = { "codex-run": CodexRunEvent; "codex-delta": { runId: string; text: string; itemId?: string }; "codex-tool": CodexToolEvent; proposal: Proposal; "context-request": { requestId: string }; "connection-request": SessionInfo; "scope-request": ScopeRequest; "scope-granted": ScopeRequest; "scope-expired": { requestId: string }; status: HelperStatus; activity: ActivityEntry };
+export type HelperJob = {id:string;runId:string;completed:number;total:number;status:"running"|"completed"|"failed"|"cancelled"};
+export const helperCancelJob = (runId:string,id:string) => invoke<void>("helper_cancel_job", {runId,id});
+export type HelperEvents = { job: HelperJob; "codex-run": CodexRunEvent; "codex-delta": { runId: string; text: string; itemId?: string }; "codex-tool": CodexToolEvent; proposal: Proposal; "context-request": { requestId: string }; "connection-request": SessionInfo; "scope-request": ScopeRequest; "scope-granted": ScopeRequest; "scope-expired": { requestId: string }; status: HelperStatus; activity: ActivityEntry };
 export function listenHelper<K extends keyof HelperEvents>(event: K, handler: (payload: HelperEvents[K]) => void) {
   return listen<HelperEvents[K]>(`helper://${event}`, event => handler(event.payload));
 }
 
 export type ProposalItem = { object: import("../model").PageObject; source: string; hash: string; svg: string; beforeSource: string | null; beforeSvg: string | null; widthPt: number; heightPt: number; placement: "beside_selection" | "below_selection" | {x:number;y:number} };
 /** `page_text_edit` reviews existing Page text: one full-page item, a read-only managed header and overflow. */
-export type ProposalKind = "page_create" | "cells_append" | "cell_edit" | "cell_insert" | "blocks" | "block_edit" | "page_text_edit" | "preset_install";
+export type ProposalKind = "batch" | "page_create" | "cells_append" | "cell_edit" | "cell_insert" | "blocks" | "block_edit" | "page_text_edit" | "preset_install";
 export type PresetReview = { source: string; name: string; description: string | null; sourceUrl: string | null; candidateHash: string; dependencyHashes: Record<string,string>; check: { form: "function" | "preamble" | null; sampleRevision: string; rendered: boolean; widthPt: number | null; heightPt: number | null; diagnostics: { severity: string; message: string }[] }; svg: string; png: string; filename: string; epoch: number; requestId: string };
 export type PageReview = { targetPageId?: string | null; pageType: "blank" | "page_text" | "python"; title: string; position: PagePosition; source: string; cells: {cellType:"code"|"markdown";source:string}[]; svg: string | null };
-export type Proposal = { newPage?: PageReview; cell?: CellProposal; preset?: PresetReview; overflow?: boolean; kind?: ProposalKind; managedHeader?: string | null; pageNumber?: number; anchor: CropPt; id: string; sessionId: string; root: string; pageId: string; version: number; status: "pending" | "inserted" | "dismissed" | "change_requested" | "stale" | "installed" | "already_installed"; text: string | null; changed: {dependency:"object"|"page"|"pageText"|"preset"|"sharedStyle"|"file";id?:string;change:string}[]; summary: string; assumptions: string[]; edit: boolean; items: ProposalItem[] };
+export type ProposalBatchItem = { id: string; proposalId: string; proposalVersion: number; pageId: string };
+export type Proposal = { batch?: { items: ProposalBatchItem[] }; newPage?: PageReview; cell?: CellProposal; preset?: PresetReview; overflow?: boolean; kind?: ProposalKind; managedHeader?: string | null; pageNumber?: number; anchor: CropPt; id: string; sessionId: string; root: string; pageId: string; version: number; status: "batch_item" | "pending" | "inserted" | "dismissed" | "change_requested" | "stale" | "installed" | "already_installed"; text: string | null; changed: {dependency:"object"|"page"|"pageText"|"preset"|"sharedStyle"|"file";id?:string;change:string}[]; summary: string; assumptions: string[]; edit: boolean; items: ProposalItem[] };
 export const helperProposals = () => invoke<Proposal[]>("helper_proposals");
 /** Rust builds the candidate from the committed page; the caller flushes its own edits first. */
 export const helperInsertProposal = (root: string, pageId: string, proposalId: string, proposalVersion: number) =>
@@ -110,3 +113,5 @@ export function helperCellProblem(problem: CodexProblem) {
 }
 
 export const helperCreatePage = (root:string, proposalId:string, proposalVersion:number, position:PagePosition) => invoke<StructureHistoryResult & {calculation?: import("./calculation").CalculationResult}>("apply_helper_page_proposal", {root,input:{proposalId,proposalVersion,position,modifiedAt:new Date().toISOString()}});
+
+export const helperApplyBatch = (root: string, activePageId: string, proposalId: string, proposalVersion: number, itemIds: string[]) => invoke<StructureHistoryResult>("helper_apply_batch", {root, activePageId, proposalId, proposalVersion, itemIds});

@@ -23,7 +23,7 @@ Verified against [official MCP documentation](https://developers.openai.com/code
 
 Copy the bundled `skill/goodtype` folder to `~/.agents/skills/goodtype` (Windows: `%USERPROFILE%\.agents\skills\goodtype`). The resulting file is `~/.agents/skills/goodtype/SKILL.md`. The current [official skill documentation](https://developers.openai.com/codex/skills), redirecting to [Build skills](https://learn.chatgpt.com/docs/build-skills), specifies YAML frontmatter with `name` and `description`. The source comment follows the frontmatter so it remains parseable. The current documented user folder is `.agents/skills`, rather than the older `.codex/skills` example. Invoke `$goodtype` in Codex.
 
-Step 1 reads granted context and compiles Typst; it cannot insert proposals. The assistant returns Typst for you to paste. Compiling validates syntax, not mathematics. Typst 0.15.1 was found locally; Lilaq 0.6.0 was not in the default package cache, so its recipe was not compile-verified and no download was forced.
+The assistant can read shared material, compile Typst and submit drafts for review in Goodtype. Review the destination, source and preview before accepting a change. Python cells run only when you choose Run. See the [bundled assistant skill](skill/goodtype/SKILL.md) for the available tools and their arguments.
 
 ## Exit codes
 

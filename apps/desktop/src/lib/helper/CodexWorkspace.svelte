@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { t, formatNumber, notice, renderMessage, type UiText } from "../i18n";
-  import { helperSelectionNeedsPixels, helperRevokePresets, helperRevokeAttachment, helperRevokeNotebook, helperCodexRun, helperCodexStop, helperCodexClose, listenHelper,
-    type SharePayload, type CodexStatus, type CodexRunEvent, type CodexToolEvent, type Proposal } from "../ipc/helper";
+  import { helperCancelJob, helperSelectionNeedsPixels, helperRevokePresets, helperRevokeAttachment, helperRevokeNotebook, helperCodexRun, helperCodexStop, helperCodexClose, listenHelper,
+    type HelperJob, type SharePayload, type CodexStatus, type CodexRunEvent, type CodexToolEvent, type Proposal } from "../ipc/helper";
   import type { AppSettings } from "../settings";
   import { contextReply, type ContextSession } from "./context";
   import { canSend, codexProblem } from "./codex";
@@ -12,15 +12,18 @@
   import PageAttachments, { type AttachmentPage } from "./PageAttachments.svelte";
   import type { RequestContextIntent } from "../ipc/helper";
   import CodexComposer from "./CodexComposer.svelte";
+  import SourceReferences from "./SourceReferences.svelte";
   import CodexRunPanel from "./CodexRunPanel.svelte";
   import { validateCellContext, cellsAbove, type CellEntry } from "../calculation/cellIntent";
   let { cellEntry, entry, share, pages = [], summary, status, defaults, session, thumbnail, review, selectionLabel, active = true, cropVersion = 0, needsPixels = false, onHide, onClose }:
     { cellEntry?: CellEntry; entry?: { focus: import("./editorEntry").EditorFocus | null; pageId?: string; version: number }; share: SharePayload; pages?: AttachmentPage[]; summary?: { pageId: string; prompt: string; version: number }; status: CodexStatus; review?: Snippet<[((proposal: Proposal, text: string) => Promise<void>) | undefined, boolean]>; onHide: () => void;
-      active?: boolean; cropVersion?: number; needsPixels?: boolean; thumbnail?: Snippet; selectionLabel?: string; defaults: AppSettings["aiHelper"]; session: ContextSession & { readonly pageInputLocked?: boolean }; onClose: () => void } = $props();
+      active?: boolean; cropVersion?: number; needsPixels?: boolean; thumbnail?: Snippet; selectionLabel?: string; defaults: AppSettings["aiHelper"]; session: ContextSession & { readonly pageInputLocked?: boolean; navigateToHelperSource?:(pageId:string,objectId?:string)=>Promise<void> }; onClose: () => void } = $props();
   let allowImages = $state(false);
   $effect(() => { if (!active) allowImages = false; });
   let model = $state<string | null>(untrack(() => defaults.codexModel)), webSearch = $state(untrack(() => defaults.webSearch));
   let run = $state<CodexRunEvent | null>(null), text = $state(""), tools = $state<CodexToolEvent[]>([]);
+  let jobs = $state<HelperJob[]>([]);
+  async function cancelJob(id:string) { if (!run) return; try { await helperCancelJob(run.runId,id); } catch (problem) { error=codexProblem(problem); } }
   let lastPrompt = $state("");
   let history = $state<{ prompt: string; answer: string }[]>([]);
   let body = $state<HTMLDivElement>();
@@ -44,7 +47,15 @@
   const scopeVersions = new Map<string, number>();
   let conversationId: string | null = null;
   let requestId: string | null = null;
-  let grantedPages: string[] = [];
+  let grantedPages = $state<string[]>([]);
+  function canOpenSource(pageId:string,objectId?:string) {
+    const page=pages.find(page=>page.id===pageId);
+    return session.root===draftRoot && Boolean(page && grantedPages.includes(pageId) && (!objectId || !page.snapshot || page.snapshot.page.objects.some(object=>object.id===objectId)));
+  }
+  function openSource(pageId:string,objectId?:string) {
+    if (!canOpenSource(pageId,objectId)) return;
+    void session.navigateToHelperSource?.(pageId,objectId);
+  }
   let pageIds = $state<string[]>([]);
   // Shared only after the assistant asks for them (request_scope page_names); then shown as a chip.
   let sharePageNames = $state(false);
@@ -60,6 +71,7 @@
     if (root !== draftRoot) {
       const previous = draftRoot;
       scopeVersions.clear();
+      grantedPages=[]; history=[]; jobs=[];
       draftRoot = root; destinationPageId = share.pageId; pageIds = []; presets = false; grantedPresets = false; intentVersion = untrack(() => intentVersion) + 1;
       if (previous) void helperRevokeNotebook(previous).catch(problem => error = codexProblem(problem));
     }
@@ -68,7 +80,7 @@
   $effect(() => { if (summary) { const id = summary.pageId; untrack(() => { if (!pageIds.includes(id) && pageIds.length < pageLimit) pageIds = [...pageIds, id]; if (!pages.find(p => p.id === id)?.calculation) destinationPageId = id; intentVersion++; }); } });
   let suggestionVersion = $state(0);
   function suggest(key: "codex.suggestSummaryPrompt" | "codex.suggestExplainPrompt" | "codex.suggestCheckPrompt") { initialPrompt = $t(key); suggestionVersion++; }
-  $effect(() => { if (entry) { destinationPageId = share.pageId; pageIds = entry.pageId ? [entry.pageId] : []; initialPrompt = ""; } });
+  $effect(() => { const next = entry; if (next) untrack(() => { destinationPageId = next.pageId ?? share.pageId; pageIds = next.pageId ? [next.pageId] : []; initialPrompt = ""; intentVersion++; }); });
   let cells = $state<import("../ipc/helper").CellGrantIntent>();
   $effect(() => { cells = cellEntry?.grant; if (cellEntry) destinationPageId = cellEntry.pageId; intentVersion = untrack(() => intentVersion) + 1; });
   const pageLimit = $derived(defaults.pageLimit ?? 8);
@@ -111,13 +123,14 @@
   let disposed = false;
   const pointers = new Set<number>();
   const busy = $derived(sending || closing || !listening || Boolean(run && !["done", "failed", "stopped"].includes(run.state)));
-  type Pending = { kind: "run"; value: CodexRunEvent } | { kind: "delta"; value: { runId: string; text: string; itemId?: string } } | { kind: "tool"; value: CodexToolEvent };
+  type Pending = {kind:"job";value:HelperJob} | { kind: "run"; value: CodexRunEvent } | { kind: "delta"; value: { runId: string; text: string; itemId?: string } } | { kind: "tool"; value: CodexToolEvent };
   let pending: Pending[] = [];
   let lastItem = "";
   function receive(event: Pending) {
     if (sending) { pending = [...pending, event].slice(-2000); return; }
     if (event.value.runId !== run?.runId) return;
-    if (event.kind === "run") run = event.value;
+    if (event.kind === "job") jobs=[...jobs.filter(job=>job.id!==event.value.id),event.value].slice(-50);
+    else if (event.kind === "run") run = event.value;
     else if (event.kind === "delta") {
       // Each Codex message is its own item; keep them as separate paragraphs instead of gluing them together.
       const gap = event.value.itemId && lastItem && event.value.itemId !== lastItem && text && !text.endsWith("\n") ? "\n\n" : "";
@@ -147,7 +160,7 @@
         error = notice("codex.contextChanged"); return false;
       }
       const result = await helperCodexRun({ prompt, intent: captured, model, webSearch, conversationId, ...(usageOverride ? { usageOverride } : {}) });
-      conversationId = result.conversationId; requestId = result.requestId; grantedPages = [...captured.pageIds]; grantedPresets = captured.presets;
+      conversationId = result.conversationId; requestId = result.requestId; grantedPages = [...new Set([...captured.pageIds,...(captured.selection ? [captured.selection.pageId] : [])])]; grantedPresets = captured.presets;
       if (captured.cells && JSON.stringify(captured.cells) !== JSON.stringify(cells)) {
         await helperRevokeAttachment(conversationId, requestId, "@cells"); info = notice("codex.removedContext");
       }
@@ -164,7 +177,7 @@
       if (run && !retry) history = [...history, { prompt: lastPrompt, answer: text }];
       run = { ...result, state: "starting" };
       lastPrompt = prompt; text = ""; lastItem = "";
-      tools = []; stopping = false;
+      tools = []; jobs = []; stopping = false;
       return true;
     } catch (problem) { if (!disposed) error = codexProblem(problem); return false; }
     finally {
@@ -252,11 +265,11 @@
   <div class="body" class:empty={!run} bind:this={body} onscroll={trackScroll} role="region" aria-label={$t("codex.conversation")}>
   {#each history as message}
     <p class="request">{message.prompt}</p>
-    <div class="answer">{message.answer}</div>
+    <div class="answer"><SourceReferences text={message.answer} canOpen={canOpenSource} onOpen={openSource}/></div>
   {/each}
   {#if run}
     <p class="request">{lastPrompt}</p>
-    <CodexRunPanel state={run.state} {text} {tools} problem={run.problem} {stopping} onStop={stop} onRetry={retryConnection} retryDisabled={busy} onClose={close} />
+    <CodexRunPanel {jobs} onCancelJob={cancelJob} {canOpenSource} onOpenSource={openSource} state={run.state} {text} {tools} problem={run.problem} {stopping} onStop={stop} onRetry={retryConnection} retryDisabled={busy} onClose={close} />
     <div bind:this={responseEnd} aria-hidden="true"></div>
   {:else}
     <div class="intro-heading"><h3>{$t("codex.askHeading")}</h3></div>
@@ -283,6 +296,11 @@
         <label class="presets-consent"><input type="checkbox" checked={cells?.includeOutputs ?? true} onchange={e => cells && updateCells({ ...cells, includeOutputs: e.currentTarget.checked })} />{$t("cellAI.outputs")}</label>
 
       {/if}
+      <label class="presets-consent">{$t("codex.destination")}
+        <select value={destinationPageId} disabled={busy} onchange={event => { destinationPageId = event.currentTarget.value; intentVersion++; }}>
+          {#each pages as page}<option value={page.id}>{$t("codex.pageAttachment", {page: page.number, title: page.title ?? ""})}</option>{/each}
+        </select>
+      </label>
       <fieldset>
       <PageAttachments {pages} selected={pageIds} currentPageId={share.pageId} onToggle={id => void togglePage(id)} />
       {#if presets}<button class="shared-chip" type="button" aria-label={$t("codex.removeShared", { item: $t("codex.presetsChip") })} title={$t("codex.removeShared", { item: $t("codex.presetsChip") })} onclick={() => void togglePresets(false)}>{$t("codex.presetsChip")}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>{/if}

@@ -427,6 +427,13 @@ export const de = {
     "cancel": "Abbrechen",
   },
   "codex": {
+    "jobProgress": "Aufgabe: {{completed}} / {{total}}",
+    "job_running": "Läuft",
+    "job_completed": "Abgeschlossen",
+    "job_failed": "Fehlgeschlagen",
+    "job_cancelled": "Abgebrochen",
+    "cancelJob": "Aufgabe abbrechen",
+
     "destination": "Ziel für das Ergebnis",
     "pageSearch": "Seiten nach Titel oder Nummer suchen",
     "pageRange": "Seitenbereich, z. B. 12–15",
@@ -578,6 +585,7 @@ export const de = {
     "search": "Codex App Modell Konto MCP Server experimentell"
   },
   "proposal": {
+    "batchHint": "Wähle die Änderungen aus, die du gemeinsam übernehmen und in einem Schritt rückgängig machen möchtest.",
     "destination": "Ziel: Seite {{page}}",
     "goToDestination": "Zum Ziel wechseln",
     "revisionFailed": "Die Überarbeitung konnte nicht gesendet werden. Der ursprüngliche Vorschlag und dein Überarbeitungstext bleiben verfügbar. Versuche es erneut.",
