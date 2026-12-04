@@ -425,6 +425,13 @@ export const en = {
     "cancel": "Cancel",
   },
   "codex": {
+    "jobProgress": "Task: {{completed}} / {{total}}",
+    "job_running": "Running",
+    "job_completed": "Completed",
+    "job_failed": "Failed",
+    "job_cancelled": "Cancelled",
+    "cancelJob": "Cancel task",
+
     "destination": "Result destination",
     "pageSearch": "Find pages by title or number",
     "pageRange": "Page range, e.g. 12–15",
@@ -576,6 +583,7 @@ export const en = {
     "search": "Codex in-app model account MCP servers experimental"
   },
   "proposal": {
+    "batchHint": "Select the changes to apply together as one undo step.",
     "destination": "Destination: Page {{page}}",
     "goToDestination": "Go to destination",
     "revisionFailed": "The revision could not be sent. Your original proposal and revision text are still available. Try again.",

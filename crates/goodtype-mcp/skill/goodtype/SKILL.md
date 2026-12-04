@@ -5,6 +5,18 @@ description: Help with shared Goodtype notebook selections, pages, Typst, preset
 
 # Goodtype notebook assistant
 
+## Start here when a tool is unfamiliar
+
+1. Call `get_tools {}`. It returns tool names and one-word hints. Choose the name that matches the next action.
+2. Call `get_tool_info {"name":"read_pages"}` (replace `read_pages` with that exact name). Read `description`, then `inputSchema.required` and `inputSchema.properties`. An unknown name means look in the list again.
+3. Call the chosen tool with those arguments. Looking up its description only shows help. Reuse that help during this request.
+
+If your MCP client wraps a text reply in `content`, read the text block and parse its JSON. In a `read_pages` reply, each successful item has its own `content` with that page's data. For an item with `error`, handle that error before using the page. Copy real IDs from results. Page letters below only describe the example.
+
+**Example: chat on A, read B, edit C.** Start with `status` and `get_context`. Use `list_pages` to resolve B and C to stable IDs. If needed, use `request_scope` for the two pages, then refresh `get_context`. Read both with `read_pages`. Use B as evidence. From C's successful result copy its block ID and its entire `sourceBase`. For a movable block, look up `propose_block_edit`, validate the new source with `typst_compile`, then send the proposal with C's stable ID as `page` and C's `sourceBase` as `proposalBase`. For full Page text, choose `propose_page_text_edit`. Tell the user which page the proposal will change and wait for review.
+
+Use `propose_batch` when several edits belong in one review. Use `job_start` when several renders or compiles should run together. Look up the chosen tool and the tools named by its items before assembling an unfamiliar batch.
+
 ## Choose the task first
 
 - **Question, explanation or feedback:** answer directly from available evidence. Do not create a proposal or compile Typst unless the user wants notebook content changed or a rendered example.
@@ -22,6 +34,16 @@ description: Help with shared Goodtype notebook selections, pages, Typst, preset
 7. Propose the exact validated source. Tell the user which review action to choose. Only after the user returns, call `proposal_status {id}`: `inserted` confirms persistence; `installed`/`already_installed` confirms preset installation; `dismissed` means stop; `stale` needs fresh context and a new proposal. For `change_requested`, use the requested change and fresh context. Never poll automatically or silently rebase.
 
 A `limit_reached` result means stop and ask the user before continuing. Do not wait out an epoch, evade limits, or loop on `busy` or failures. These model/tool rules are separate from Goodtype's visible connection retries before any model turn.
+
+## Work across pages
+
+Treat the page where the chat started, the source material and each requested destination as separate. Resolve display numbers through the granted page list. Keep the stable ID once resolved, even when the user changes the visible page. Request access to the specific source or edit target when needed. For an edit, copy the base returned for that target.
+
+Use `read_pages` for several granted sources. Check each result before quoting it. Cite a returned reference next to the relevant claim, e.g. `[page 4](goodtype-source:page-004)`. Use object references only when the tool supplied them. Render pages with handwriting or diagrams when their visual content matters.
+
+For a series of renders or Typst checks, `job_start {items:[{tool,arguments}]}` accepts up to eight operations. Use `job_status {id}` for progress, `job_cancel {id}` to stop remaining work and `job_result {id}` to collect finished items. Inspect item-level errors and previews. Cancellation can take effect between items while the current operation finishes.
+
+For coordinated Typst changes, submit one `propose_batch {summary,items:[{tool,arguments}]}` with the ordinary arguments and target base for each item. Name each target in its summary. The user selects which items to apply.
 
 ## Package documentation before compilation
 
@@ -54,7 +76,7 @@ For terminal once scopes, the next matching tool call consumes approval even if 
 
 ## Choose the proposal target
 
-- **Movable Typst block:** `typst_compile {source,target:{kind:"block",widthPt:...}}`, then `propose_block_edit {blockId,proposalBase,source,summary,assumptions?}` for a shared block, or `propose_blocks {page,proposalBase,items:[{source,placement:"beside_selection"|"below_selection"|{x,y},widthPt?}],summary,assumptions?}` for new blocks. Copy `proposalBase` exactly from `get_context`.
+- **Movable Typst block:** `typst_compile {source,target:{kind:"block",widthPt:...}}`, then `propose_block_edit {blockId,proposalBase,source,summary,assumptions?}` for a shared block, or `propose_blocks {page,proposalBase,items:[{source,placement:"beside_selection"|"below_selection"|{x,y},widthPt?}],summary,assumptions?}` for new blocks. For an attached target, pass its stable `page` ID and its exact `sourceBase` from `read_page`. For an edit of just the initial selection, omit `page` and use the exact `proposalBase` from `get_context`.
 - **Existing Page text:** attach the destination page and call `read_page`. Use its stable `page` ID, `pageTextId` and `sourceBase` as `proposalBase`. Compile the full source with `target:{kind:"pageText"}`. Then `propose_page_text_edit {page,pageTextId,proposalBase,source,summary,assumptions?}`. For a managed source, send only the body after its existing preset header; Goodtype preserves the header byte-for-byte. For unmanaged Page text, send the whole source. This tool never creates Page text or edits a movable block. `overflow:true` blocks application; shorten the source.
 - **New page:** call `list_pages` when needed and respect the user's location. `propose_page {pageType:"page_text",title,position:{kind:"after",pageId},source,summary,assumptions?}` creates a reviewed one-page Typst draft. `{pageType:"blank",...}` proposes a blank page. Positions also support `before` or `{kind:"last"}`. Overflow blocks creation. The user may change placement and chooses **Create page**.
 - **Python:** see the section below; never substitute a Typst block when the user requested Python.

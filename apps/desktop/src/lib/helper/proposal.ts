@@ -8,10 +8,10 @@ export async function sendProposalRevision(proposal: Proposal, text: string, sen
 }
 export async function acceptProposal(proposal:Proposal, env:{current:()=>{root:string;pageId:string};persist:()=>Promise<boolean>;submit:(p:Proposal)=>Promise<void>}) {
   const captured={...env.current()}, version=proposal.version;
-  if(captured.root!==proposal.root || (!proposal.newPage && captured.pageId!==proposal.pageId)) throw new Error("wrong_page");
+  if(captured.root!==proposal.root) throw new Error("wrong_page");
   if(!await env.persist()) throw new Error("flush_failed");
   const now=env.current();
-  if(now.root!==captured.root || now.pageId!==captured.pageId || version!==proposal.version) throw new Error("wrong_page");
+  if(now.root!==captured.root || version!==proposal.version) throw new Error("wrong_page");
   await env.submit({...proposal,version});
 }
 

@@ -1,6 +1,16 @@
 mod bridge;
 pub(crate) mod cells;
 pub mod codex;
+mod jobs;
+#[tauri::command]
+pub fn helper_cancel_job(
+    app: tauri::AppHandle,
+    helper: tauri::State<'_, Helper>,
+    run_id: String,
+    id: String,
+) -> Result<(), String> {
+    jobs::cancel_job(app, helper, run_id, id)
+}
 pub(crate) mod new_page;
 #[cfg(windows)]
 mod pipe;
@@ -38,6 +48,7 @@ pub fn random_hex(bytes: usize) -> Result<String, String> {
     Ok(value.iter().map(|b| format!("{b:02x}")).collect())
 }
 pub struct Session {
+    jobs: HashMap<String, jobs::Job>,
     pub launch_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub conversation: Option<String>,
     pub run_share: Option<(SharePayload, ShareInfo)>,
@@ -81,6 +92,10 @@ impl Session {
         }
         if tool != "status" && !self.info.approved {
             return Err("Waiting for approval in Goodtype".into());
+        }
+        // Collection and cancellation must remain available after the work budget is spent.
+        if matches!(tool, "job_status" | "job_result" | "job_cancel") {
+            return Ok(());
         }
         if self.conversation.is_none() && self.last_call.elapsed() >= Duration::from_secs(120) {
             self.reset();

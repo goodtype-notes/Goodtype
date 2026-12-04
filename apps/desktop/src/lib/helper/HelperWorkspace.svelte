@@ -18,7 +18,17 @@
   const reviewed=$derived(proposals.find(p=>p.id===selected));
   $effect(()=>{proposalPreview.set(reviewed && ["pending", "change_requested"].includes(reviewed.status) && reviewed.kind !== "preset_install" && !reviewed.edit && !reviewed.newPage?reviewed:null);return()=>proposalPreview.set(null);});
   let applied = $state(false);
-  function updateProposal(p:Proposal){proposals=[...proposals.filter(v=>v.id!==p.id),p]; if(p.status === "pending") { selected=p.id; applied=false; panelOpen=true; }}
+  function updateProposal(p:Proposal){
+    proposals=[...proposals.filter(v=>v.id!==p.id),p];
+    if(p.status === "pending") { selected=p.id; applied=false; panelOpen=true; }
+    if(p.batch) void helperProposals().then(values => {
+      // A newer event wins over the list fetched for this batch's child reviews.
+      const current=proposals.find(value=>value.id===p.id);
+      if(current?.version!==p.version || current.status!==p.status) return;
+      const children=new Set(p.batch!.items.map(item=>item.proposalId));
+      proposals=[...proposals.filter(value=>!children.has(value.id)),...values.filter(value=>children.has(value.id))];
+    }).catch(onError);
+  }
   function hidePanel() { denyInApp(); panelOpen=false; restore(document.querySelector<HTMLElement>(".workspace-app")); }
   let connections = $state<SessionInfo[]>([]), scopes = $state<ScopeRequest[]>([]), entries = $state<ActivityEntry[]>([]);
   function denyInApp() {
@@ -33,12 +43,12 @@
   const activePointers = new Set<number>();
   async function insertProposal(p:Proposal){
     if(p.kind === "preset_install") throw new Error("wrong_page");
-    const root=session.root,pageId=session.activePageId,version=p.version;
+    const root=session.root,version=p.version;
     for(let elapsed=0;activePointers.size||session.pageInputLocked;elapsed+=25){
       if(elapsed>=2000)throw new Error("busy");
       await new Promise(resolve=>setTimeout(resolve,25));
     }
-    if(session.root!==root||session.activePageId!==pageId||p.version!==version)throw new Error("wrong_page");
+    if(session.root!==root||p.version!==version)throw new Error("wrong_page");
     await session.insertHelperProposal(p);
     applied = true;
   }
@@ -126,7 +136,7 @@
 {#snippet review(requestChange: ((proposal: Proposal, text: string) => Promise<void>) | undefined, requestBusy: boolean)}
   <ProposalTray {proposals} {discarded} selected={selected} onOpen={id => selected = id} onClearNotice={() => discarded = false} />
   {#if reviewed && ["pending","stale","change_requested"].includes(reviewed.status)}
-    {#key reviewed.id+reviewed.version}<ProposalCard {pages} proposal={reviewed} onGoTo={p => { if (session.root === p.root && p.pageNumber) void session.goToPageNumber?.(p.pageNumber); }} onInsert={insertProposal} onClose={()=>selected=null} onUpdate={updateProposal} onRequestChange={requestChange} {requestBusy} away={session.root!==reviewed.root||(!reviewed.newPage && reviewed.kind !== "preset_install" && session.activePageId!==reviewed.pageId)}/>{/key}
+    {#key reviewed.id+reviewed.version}<ProposalCard {proposals} {pages} proposal={reviewed} onGoTo={p => { const index = pages.findIndex(page => page.id === p.pageId); if (session.root === p.root && index >= 0) void session.goToPageNumber?.(index + 1); }} onInsert={insertProposal} onClose={()=>selected=null} onUpdate={updateProposal} onRequestChange={requestChange} {requestBusy} away={session.root!==reviewed.root}/>{/key}
   {/if}
   {#if applied}<p class="applied" role="status">{$t("proposal.applied")}</p>{/if}
 {/snippet}

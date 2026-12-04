@@ -81,6 +81,13 @@ enum Control {
     Close,
 }
 impl Manager {
+    pub(super) fn active_run(&self, conversation: &str) -> Option<String> {
+        let conversations = self.conversations.lock().unwrap_or_else(|e| e.into_inner());
+        let current = conversations.get(conversation)?;
+        (current.busy && !current.cancelled.load(std::sync::atomic::Ordering::SeqCst))
+            .then(|| current.run.clone())
+    }
+
     pub fn close_all(&self) {
         for (_, c) in self
             .conversations
@@ -787,9 +794,10 @@ fn event(app: &tauri::AppHandle, h: &Helper, id: &str, run: &str, v: &Value) {
         let _=app.emit_to("main","helper://codex-tool",json!({"runId":run,"server":server,"tool":tool,"phase":phase,"external":server!="goodtype"}));
         if server == "goodtype" {
             let next = match tool {
-                "get_context" | "read_page" | "render" => Some("reading"),
+                "get_context" | "read_page" | "read_pages" | "render" => Some("reading"),
                 "typst_compile" => Some("checking"),
                 "propose_blocks"
+                | "propose_batch"
                 | "propose_block_edit"
                 | "propose_cell_edit"
                 | "propose_cell_insert" => Some(

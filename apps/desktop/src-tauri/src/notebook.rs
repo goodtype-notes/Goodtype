@@ -45,7 +45,7 @@ impl NotebookHistories {
 pub(crate) struct HistoryStore {
     calculations: HashMap<(PathBuf, String), storage::CalculationHistory>,
     pages: HashMap<(PathBuf, String), NotebookHistory>,
-    structure: HashMap<PathBuf, NotebookStructureHistory>,
+    pub(crate) structure: HashMap<PathBuf, NotebookStructureHistory>,
 }
 
 impl HistoryStore {
@@ -265,7 +265,7 @@ async fn on_root<T: Send + 'static>(
 /// landed on.
 ///
 /// Both the advance and the undo/redo path need exactly this, and each carried its own copy.
-fn reobserve_after_structure(
+pub(crate) fn reobserve_after_structure(
     histories: &mut HistoryStore,
     root: &Path,
     result: StructureHistoryResult,
@@ -1553,6 +1553,40 @@ pub async fn apply_helper_cell_proposal(
         code: "cell_proposal_persist_failed".into(),
         params: Default::default(),
     })?
+}
+
+/// Apply the selected items of a reviewed batch under one notebook lock.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn helper_apply_batch(
+    roots: tauri::State<'_, AllowedRoots>,
+    histories: tauri::State<'_, NotebookHistories>,
+    app: tauri::AppHandle,
+    root: String,
+    active_page_id: String,
+    proposal_id: String,
+    proposal_version: u64,
+    item_ids: Vec<String>,
+) -> Result<StructureHistoryResult, NotebookError> {
+    let helper = tauri::Manager::state::<crate::helper::Helper>(&app)
+        .inner()
+        .clone();
+    let proposal = crate::helper::proposals::ProposalInsert {
+        proposal_id,
+        proposal_version,
+    };
+    on_notebook(&roots, &histories, root, move |root, store| {
+        crate::helper::proposals::apply_batch(
+            &helper,
+            Some(&app),
+            root,
+            store,
+            &active_page_id,
+            proposal,
+            item_ids,
+        )
+    })
+    .await
 }
 
 /// User confirmation is the only path that publishes a page-creation proposal.

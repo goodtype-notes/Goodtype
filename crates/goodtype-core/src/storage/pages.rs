@@ -1071,6 +1071,7 @@ pub fn reorder_pages(
 struct StructureSnapshot {
     manifest: NotebookManifest,
     active_page_id: String,
+    guarded_pages: std::collections::BTreeMap<String, u64>,
 }
 
 /// Session-only history for changes to the manifest page list.
@@ -1114,6 +1115,11 @@ pub fn observe_structure(
     }
     history.current = Some(StructureSnapshot {
         manifest: guard.manifest,
+        guarded_pages: history
+            .current
+            .as_ref()
+            .map(|s| s.guarded_pages.clone())
+            .unwrap_or_default(),
         active_page_id: active_page_id.to_owned(),
     });
     history.current_manifest_bytes = Some(fingerprint);
@@ -1136,6 +1142,7 @@ pub fn advance_structure(
     history.redo.clear();
     history.current = Some(StructureSnapshot {
         manifest: guard.manifest,
+        guarded_pages: std::collections::BTreeMap::new(),
         active_page_id: snapshot.page.id.clone(),
     });
     history.current_manifest_bytes = Some(fingerprint);
@@ -1183,6 +1190,8 @@ fn restore_structure(
         .as_ref()
         .cloned()
         .ok_or_else(|| invalid_error("page structure must be observed before undo or redo"))?;
+    check_structure_guards(guard.root(), &guard.manifest, &current.guarded_pages)?;
+    check_structure_guards(guard.root(), &target.manifest, &target.guarded_pages)?;
     // Restore only page references; newer schema and other notebook settings stay current.
     guard.manifest.pages = target.manifest.pages.clone();
     guard.manifest.modified_at = modified_at.to_owned();
@@ -1191,6 +1200,7 @@ fn restore_structure(
     let snapshot = load_page(&root, guard.manifest.clone(), &target.active_page_id)?;
     let fingerprint = manifest_fingerprint_bytes(&guard.manifest)?;
     let active_page_id = target.active_page_id.clone();
+    let guarded_pages = target.guarded_pages.clone();
     guard.commit(if undo {
         "undoing a page-list change"
     } else {
@@ -1205,6 +1215,7 @@ fn restore_structure(
     }
     history.current = Some(StructureSnapshot {
         manifest: snapshot.manifest.clone(),
+        guarded_pages,
         active_page_id,
     });
     history.current_manifest_bytes = Some(fingerprint);
@@ -2346,3 +2357,5 @@ fixture",
         assert_eq!(plan.steps[0].page_id, second.page.id);
     }
 }
+
+include!("proposal_batch.rs");

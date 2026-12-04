@@ -235,6 +235,7 @@ impl bridge::Bridge {
                 return Err("limit: 20 pending proposals".into());
             }
             let p = proposals::Proposal {
+                batch: None,
                 new_page: None,
                 cell: None,
                 preset: Some(reviewed),

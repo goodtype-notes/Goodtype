@@ -1024,6 +1024,7 @@ impl bridge::Bridge {
         };
         let id = random_hex(16)?;
         let p = proposals::Proposal {
+            batch: None,
             new_page: Some(PageProposal {
                 draft: draft.clone(),
                 svg: None,

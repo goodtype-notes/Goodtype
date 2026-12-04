@@ -103,6 +103,8 @@ fn main() {
             helper::proposals::helper_request_change,
             helper::proposals::helper_edit_proposal,
             notebook::insert_helper_proposal,
+            helper::helper_cancel_job,
+            notebook::helper_apply_batch,
             notebook::invoke_addon_selection,
             notebook::insert_addon_proposal,
             addons::selection::addon_selection_commands,
