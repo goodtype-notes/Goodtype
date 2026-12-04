@@ -144,8 +144,6 @@
     get previews() { return previews; },
     get resetWorkspaceEditors() { return resetWorkspaceEditors; },
     get saveTemplate() { return saveTemplate; },
-    get searchOpen() { return searchOpen; },
-    set searchOpen(value) { searchOpen = value; },
     get selection() { return selection; },
     get settings() { return settings; },
     get shapeView() { return shapeView; },

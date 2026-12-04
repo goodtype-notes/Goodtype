@@ -6,7 +6,7 @@ use std::{
 
 use goodtype_core::storage::{
     self, HistoryResult, NotebookHistory, NotebookSnapshot, NotebookStructureHistory, PagePosition,
-    RecoveryCandidate, SearchHit, StructureHistoryResult,
+    PdfBackgroundPage, RecoveryCandidate, SearchHit, StructureHistoryResult,
 };
 
 use goodtype_core::{PageBackground, PageGeometry};
@@ -957,6 +957,17 @@ pub async fn redo_page_structure(
 ) -> Result<StructureHistoryResult, NotebookError> {
     on_notebook(&roots, &histories, root, move |root, store| {
         restore_structure_result(store, root, &modified_at, false)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_pdf_background_pages(
+    roots: tauri::State<'_, AllowedRoots>,
+    root: String,
+) -> Result<Vec<PdfBackgroundPage>, NotebookError> {
+    on_root(&roots, root, |root| {
+        storage::pdf_background_pages(root).map_err(NotebookError::from)
     })
     .await
 }

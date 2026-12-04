@@ -64,7 +64,7 @@ function workspace() {
     addPageOpen: false, collectMetrics: false, followPageText: vi.fn(), message: String, moreOpen: false,
     navigation: { stopTouchInertia: vi.fn(), pagePointers: new Map(), announceTouchHistory: vi.fn() },
     pageViewport: undefined, paletteDragging: false, previews: { reset: vi.fn() }, resetWorkspaceEditors: vi.fn(),
-    saveTemplate: vi.fn(async () => true), searchOpen: false,
+    saveTemplate: vi.fn(async () => true),
     selection: { endMixedTransform: vi.fn(), exitGroup: vi.fn(), groupEdits: new Map(), groupedStrokeIds: [], updateInkSelection: vi.fn() },
     settings: { ...DEFAULT_SETTINGS, undoScope: "notebook" }, shapeView: vi.fn(), sideEditor: undefined,
     sideEditorOpen: false, tauriAvailable: true, tool: "pen", windowCloseInProgress: false,

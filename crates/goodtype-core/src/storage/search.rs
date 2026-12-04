@@ -1,4 +1,5 @@
-//! Case-insensitive search across a notebook's Typst sources.
+//! Case-insensitive search across a notebook's Typst sources, and the list of PDF backgrounds
+//! whose text the frontend searches with the PDF library it already renders them with.
 //!
 //! Read-only, and deliberately without an index: the canonical files are the index. Nothing here
 //! writes, so a search can run against a notebook another window is editing.
@@ -7,7 +8,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::{NotebookManifest, Page, SourceRole, layout};
+use crate::{NotebookManifest, Page, PageBackground, SourceRole, layout};
 
 use super::{StorageError, files::*, invalid, paths::*, validate::*};
 
@@ -70,6 +71,43 @@ pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHi
         }
     }
     Ok(hits)
+}
+
+/// A page whose background is one page of an imported PDF.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfBackgroundPage {
+    pub page_id: String,
+    pub page_number: usize,
+    pub source_path: String,
+    /// One-based page of the PDF at `source_path`.
+    pub page: u32,
+}
+
+/// Every PDF-backed page, in manifest page order. Unreadable pages are skipped, as in search.
+pub fn pdf_background_pages(selected_root: &Path) -> Result<Vec<PdfBackgroundPage>, StorageError> {
+    let root = canonical_root(selected_root)?;
+    let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
+    validate_manifest(&manifest)?;
+    let pages = manifest.pages.iter().enumerate();
+    Ok(pages
+        .filter_map(|(page_index, reference)| {
+            let page = read_json::<Page>(&root, &reference.path).ok()?;
+            let PageBackground::Pdf {
+                source_path,
+                page: pdf_page,
+            } = page.background
+            else {
+                return None;
+            };
+            Some(PdfBackgroundPage {
+                page_id: page.id,
+                page_number: page_index + 1,
+                source_path,
+                page: pdf_page,
+            })
+        })
+        .collect())
 }
 
 fn original_match(source: &str, start: usize, length: usize) -> (usize, usize) {
@@ -139,6 +177,35 @@ mod tests {
                     .contains(&source[start..start + length])
             );
         }
+    }
+
+    #[test]
+    fn lists_pdf_backed_pages_in_page_order() {
+        let temporary = tempfile::tempdir().unwrap();
+        let notebook_root = temporary.path().join("notebook");
+        create_notebook(&notebook_root, &snapshot()).unwrap();
+        assert!(
+            super::pdf_background_pages(&notebook_root)
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::create_dir_all(notebook_root.join("references")).unwrap();
+        std::fs::write(notebook_root.join("references/script.pdf"), b"%PDF-1.7").unwrap();
+        import_pdf_pages(
+            &notebook_root,
+            "2026-07-23T19:00:00Z",
+            &PagePosition::Last,
+            "references/script.pdf",
+            &[snapshot().page.geometry],
+            Some(&[3]),
+            None,
+        )
+        .unwrap();
+
+        let pages = super::pdf_background_pages(&notebook_root).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!((pages[0].page_number, pages[0].page), (2, 3));
+        assert_eq!(pages[0].source_path, "references/script.pdf");
     }
 
     #[test]

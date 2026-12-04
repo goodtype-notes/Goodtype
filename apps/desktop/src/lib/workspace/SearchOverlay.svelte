@@ -1,7 +1,9 @@
 <script lang="ts">
   import { t } from "../i18n";
   import { errorDetails } from "../ipc/errors";
-  import { searchNotebook } from "../ipc/notebook";
+  import { listPdfBackgroundPages, searchNotebook } from "../ipc/notebook";
+  import { searchHighlights } from "../pdf/highlights.svelte";
+  import { MAX_PDF_MATCHES, searchPdfBackgrounds } from "../pdf/search";
   import type { SearchHit } from "../settings";
 
   let {
@@ -19,6 +21,11 @@
   let query = $state("");
   let hits = $state<SearchHit[]>([]);
   let searched = $state(false);
+  let readingPdf = $state(false);
+  let unreadablePdfPages = $state(0);
+  let truncated = $state(false);
+  let activeKey = $state("");
+  let list = $state<HTMLOListElement>();
   let failure = $state("");
   let inputElement = $state<HTMLInputElement>();
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -32,9 +39,50 @@
     };
   });
 
+  const keyOf = (hit: SearchHit) => hit.pdf?.id ?? `${hit.pageId}:${hit.objectId}`;
+  const activeIndex = $derived(hits.findIndex((hit) => keyOf(hit) === activeKey));
+
+  // Every match is marked while the search is open; closing it clears them.
+  $effect(() => {
+    searchHighlights.matches = hits.flatMap((hit) => (hit.pdf ? [hit.pdf] : []));
+    return () => {
+      searchHighlights.matches = [];
+      searchHighlights.activeId = "";
+    };
+  });
+
+  $effect(() => {
+    if (activeIndex >= 0) list?.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
+  });
+
+  function go(hit: SearchHit) {
+    activeKey = keyOf(hit);
+    searchHighlights.activeId = hit.pdf?.id ?? "";
+    onNavigate(hit);
+    inputElement?.focus({ preventScroll: true });
+  }
+
+  function step(direction: 1 | -1) {
+    if (hits.length === 0) return;
+    const from = activeIndex < 0 && direction < 0 ? 0 : activeIndex;
+    go(hits[(from + direction + hits.length) % hits.length]);
+  }
+
+  function windowKeydown(event: KeyboardEvent) {
+    if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "f") return;
+    inputElement?.focus();
+    inputElement?.select();
+  }
+
   function scheduleSearch() {
     searchGeneration += 1;
     hits = [];
+    searched = false;
+    readingPdf = false;
+    unreadablePdfPages = 0;
+    truncated = false;
+    activeKey = "";
+    searchHighlights.activeId = "";
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(run, 200);
   }
@@ -54,10 +102,22 @@
       const result = await searchNotebook(requestedRoot, trimmed);
       if (!current()) return;
       hits = result;
-      searched = true;
       failure = "";
+      const pdfPages = await listPdfBackgroundPages(requestedRoot);
+      if (!current()) return;
+      readingPdf = pdfPages.length > 0;
+      const outcome = await searchPdfBackgrounds(requestedRoot, pdfPages, trimmed, current, (found) => {
+        // Typed hits are already listed; PDF hits slot in by page as they are found.
+        hits = [...hits, ...found].sort((a, b) => a.pageNumber - b.pageNumber);
+      });
+      if (!current()) return;
+      unreadablePdfPages = outcome.unreadable;
+      truncated = outcome.truncated;
+      readingPdf = false;
+      searched = true;
     } catch (error) {
       if (!current()) return;
+      readingPdf = false;
       failure = errorDetails(error);
     }
   }
@@ -68,12 +128,14 @@
       onClose();
     } else if (event.key === "Enter" && hits.length > 0) {
       event.preventDefault();
-      onNavigate(hits[0]);
+      step(event.shiftKey ? -1 : 1);
     }
   }
 </script>
 
-<!-- Notebook-scoped Typst source search (Phase 2 §3.7): typed content only, no OCR. -->
+<svelte:window onkeydown={windowKeydown} />
+
+<!-- Notebook-scoped search of Typst sources and PDF background text. No handwriting, no OCR. -->
 <section class="search" role="search" aria-label={$t("workspace.searchTypedNotebookContent")}>
   <div class="field">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg>
@@ -86,23 +148,44 @@
       oninput={scheduleSearch}
       onkeydown={keydown}
     />
+    {#if hits.length > 0}
+      <span class="count" aria-live="polite">{activeIndex < 0 ? hits.length : `${activeIndex + 1} / ${hits.length}`}</span>
+      <button type="button" aria-label={$t("workspace.searchPrevious")} title={$t("workspace.searchPrevious")} onclick={() => step(-1)}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"></path></svg>
+      </button>
+      <button type="button" aria-label={$t("workspace.searchNext")} title={$t("workspace.searchNext")} onclick={() => step(1)}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+      </button>
+    {/if}
     <button type="button" aria-label={$t("workspace.closeSearch")} onclick={onClose}>×</button>
   </div>
   {#if failure}
     <p class="state">{$t("errors.operation", { details: failure })}</p>
   {:else if searched && hits.length === 0}
     <p class="state">{$t("workspace.noTypedContentMatches")}</p>
-  {:else if hits.length > 0}
-    <ol aria-label={$t("workspace.searchResults")}>
-      {#each hits as hit (hit.pageId + hit.objectId)}
+  {/if}
+  {#if hits.length > 0}
+    <ol bind:this={list} aria-label={$t("workspace.searchResults")}>
+      {#each hits as hit (keyOf(hit))}
         <li>
-          <button type="button" onclick={() => onNavigate(hit)}>
+          <button type="button" aria-current={keyOf(hit) === activeKey || undefined} onclick={() => go(hit)}>
             <span class="page">{$t("workspace.p", { "pageNumber": hit.pageNumber })}</span>
+            {#if hit.pdf}<span class="page">{$t("workspace.searchPdfHit")}</span>{/if}
             <span class="excerpt">{hit.excerpt}</span>
           </button>
         </li>
       {/each}
     </ol>
+  {/if}
+  {#if readingPdf}
+    <p class="state" role="status">{$t("workspace.searchingPdfText")}</p>
+  {:else}
+    {#if truncated}
+      <p class="state">{$t("workspace.searchPdfTruncated", { count: MAX_PDF_MATCHES })}</p>
+    {/if}
+    {#if unreadablePdfPages > 0}
+      <p class="state">{$t("workspace.unreadablePdfPages", { count: unreadablePdfPages })}</p>
+    {/if}
   {/if}
 </section>
 
@@ -121,7 +204,8 @@
 
   .field { display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 12px; }
 
-  .field svg {
+  .field > svg,
+  .field button svg {
     width: var(--icon-dense);
     height: var(--icon-dense);
     flex: none;
@@ -144,7 +228,12 @@
   }
   input::placeholder { color: var(--quiet); }
 
+  .count { flex: none; color: var(--muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+
   .field > button {
+    display: grid;
+    place-items: center;
+    padding: 0;
     flex: none;
     width: var(--control-dense);
     height: var(--control-dense);
@@ -194,6 +283,7 @@
     cursor: pointer;
   }
   li button:hover { background: var(--wash); }
+  li button[aria-current] { background: var(--wash-strong); }
   li button:active { background: var(--wash-strong); }
   li button:focus-visible { outline: 2px solid var(--blueprint-light); outline-offset: -2px; }
 

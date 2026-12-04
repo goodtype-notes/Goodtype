@@ -401,6 +401,25 @@ export type SearchHit = {
   pageNumber: number;
   objectId: string;
   excerpt: string;
+  /** Set for a match in the text of a PDF background, which has no object to select. */
+  pdf?: PdfMatch;
+};
+
+/** Fractions of the page, measured from its top left. */
+export type PdfMatchBox = { x: number; y: number; width: number; height: number };
+
+export type PdfMatch = {
+  id: string;
+  /** Which PDF page the boxes belong to; see `pdfPageKey`. */
+  key: string;
+  boxes: PdfMatchBox[];
+};
+
+export type PdfBackgroundPage = {
+  pageId: string;
+  pageNumber: number;
+  sourcePath: string;
+  page: number;
 };
 
 export type RecoveryCandidate = {
