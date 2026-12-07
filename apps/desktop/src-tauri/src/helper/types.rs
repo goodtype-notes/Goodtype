@@ -35,6 +35,11 @@ pub struct HelperPermissions {
     pub pages: Permission,
     pub presets: Permission,
     pub page_names: Permission,
+    /// Change categories: `Ask` means a reviewed proposal, `Never` refuses the tool.
+    pub blocks: Permission,
+    pub page_text: Permission,
+    pub new_pages: Permission,
+    pub cells: Permission,
 }
 impl Default for HelperPermissions {
     fn default() -> Self {
@@ -42,6 +47,10 @@ impl Default for HelperPermissions {
             pages: Permission::Ask,
             presets: Permission::Ask,
             page_names: Permission::Allow,
+            blocks: Permission::Ask,
+            page_text: Permission::Ask,
+            new_pages: Permission::Ask,
+            cells: Permission::Ask,
         }
     }
 }
@@ -201,10 +210,21 @@ pub struct UiProblem {
     pub params: std::collections::HashMap<String, String>,
 }
 
+/// What the user allows for one request: answers only, or reviewed proposals too.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestMode {
+    Ask,
+    #[default]
+    Propose,
+}
+
 /// Ephemeral draft intent. No field is canonical notebook data.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestContextIntent {
+    #[serde(default)]
+    pub mode: RequestMode,
     #[serde(default)]
     pub share_page_names: bool,
     #[serde(default)]
@@ -231,6 +251,7 @@ pub struct CapturedPage {
 /// Installed only in the admitted session; snapshots and dependency bytes never persist.
 #[derive(Clone)]
 pub struct CapturedRequestGrant {
+    pub mode: RequestMode,
     pub share_page_names: bool,
     /// Python cells by page id: attached Python pages and an explicit cell selection alike.
     pub cells: std::collections::BTreeMap<String, super::cells::CapturedCells>,

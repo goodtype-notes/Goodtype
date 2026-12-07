@@ -222,3 +222,13 @@ describe("Claude Code as the in-app assistant", () => {
     expect(invoke).toHaveBeenLastCalledWith("helper_codex_status", { refresh: true, assistant: "claude" });
   });
 });
+
+describe("@page mentions", () => {
+  it("attaches pages named with @ in the prompt", async () => {
+    const { mentionedPages } = await import("./codex");
+    const pages = [{ id: "a", number: 1 }, { id: "b", number: 12 }, { id: "c", number: 24 }];
+    expect(mentionedPages("compare @12 with @Seite 24 and @page 12", pages)).toEqual(["b", "c"]);
+    expect(mentionedPages("(@p1) and @s.24", pages)).toEqual(["a", "c"]);
+    expect(mentionedPages("mail me@12 or @99 or 12", pages)).toEqual([]);
+  });
+});

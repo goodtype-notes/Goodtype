@@ -64,7 +64,9 @@ export const helperCodexStop = (runId: string) => invoke<void>("helper_codex_sto
 export const helperCodexClose = (conversationId: string) => invoke<void>("helper_codex_close", { conversationId });
 
 /** Draft context only. Authority is granted by Rust at Send, never by this value. */
+export type RequestMode = "ask" | "propose";
 export type RequestContextIntent = {
+  mode?: RequestMode;
   sharePageNames?: boolean;
   cells?: CellGrantIntent | null;
   destination: { root: string; pageId: string };

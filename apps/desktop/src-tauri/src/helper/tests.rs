@@ -568,6 +568,7 @@ mod request_grants {
         }
         fn intent(&self, pages: &[usize]) -> RequestContextIntent {
             RequestContextIntent {
+                mode: Default::default(),
                 share_page_names: false,
                 cells: None,
                 destination: RequestDestination {

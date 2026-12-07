@@ -817,6 +817,7 @@ pub(super) fn capture_under_lock(
             GrantedFiles::new()
         };
         let grant = CapturedRequestGrant {
+            mode: intent.mode,
             share_page_names: intent.share_page_names,
             cells,
             usage_override: false,

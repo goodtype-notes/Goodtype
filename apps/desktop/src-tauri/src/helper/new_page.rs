@@ -65,6 +65,7 @@ mod tests {
                 &self.bridge.roots,
                 &self.bridge.histories,
                 RequestContextIntent {
+                    mode: Default::default(),
                     share_page_names: names,
                     cells: None,
                     destination: RequestDestination {
@@ -576,6 +577,7 @@ mod tests {
             &f.bridge.roots,
             &f.bridge.histories,
             RequestContextIntent {
+                mode: Default::default(),
                 share_page_names: true,
                 cells: Some(CellGrantIntent {
                     calculation_id: reference.id.clone(),
@@ -671,6 +673,7 @@ mod tests {
             &f.bridge.roots,
             &f.bridge.histories,
             RequestContextIntent {
+                mode: Default::default(),
                 share_page_names: false,
                 cells: None,
                 destination: RequestDestination {
@@ -944,6 +947,7 @@ impl bridge::Bridge {
                     self.roots.clone(),
                     self.histories.clone(),
                     RequestContextIntent {
+                        mode: Default::default(),
                         share_page_names: false,
                         destination: RequestDestination {
                             root: share.root.clone(),

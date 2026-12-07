@@ -295,6 +295,7 @@ pub async fn helper_codex_run(
     let intent = match (request.intent, request.share) {
         (Some(intent), None) => intent,
         (None, Some(share)) => RequestContextIntent {
+            mode: Default::default(),
             share_page_names: false,
             cells: None,
             destination: RequestDestination {

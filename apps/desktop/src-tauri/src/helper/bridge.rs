@@ -460,6 +460,11 @@ impl Bridge {
                 | "propose_blocks"
                 | "propose_page_text_edit"
         ) {
+            {
+                let s = self.helper.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mode = request.as_ref().map(|r| r.mode).unwrap_or_default();
+                change_allowed(tool, &args, mode, &s.settings.permissions)?;
+            }
             *grant = if tool == "propose_page_text_edit" {
                 "page"
             } else {
@@ -1050,6 +1055,16 @@ impl Bridge {
                 );
             }
             value["proposalBase"] = super::proposals::base_to_wire(&base);
+            if let Some(request) = &request {
+                let permissions = self
+                    .helper
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settings
+                    .permissions;
+                value["changes"] = allowed_changes_value(request.mode, &permissions);
+            }
             result = text_result(value, max_text, hand)?;
             hand.strokes = b.ink_layers.iter().map(|l| l.strokes.len()).sum();
             // Attached Python pages ride along with the selection in the same answer.
@@ -1543,6 +1558,55 @@ pub(super) fn catalog() -> Vec<Tool> {
         .collect()
 }
 
+/// What the model may propose in this request, from the request mode and Settings.
+fn allowed_changes_value(
+    mode: super::types::RequestMode,
+    p: &super::types::HelperPermissions,
+) -> Value {
+    use super::types::{Permission, RequestMode};
+    if mode == RequestMode::Ask {
+        return json!({"mode":"ask","note":"Ask mode: answer only; propose no changes."});
+    }
+    let on = |p: Permission| p != Permission::Never;
+    json!({"mode":"propose","blocks":on(p.blocks),"pageText":on(p.page_text),"newPages":on(p.new_pages),"cells":on(p.cells)})
+}
+
+/// Refuses a proposal the user ruled out: an Ask-mode request, or a change category set to Never.
+fn change_allowed(
+    tool: &str,
+    args: &Value,
+    mode: super::types::RequestMode,
+    permissions: &super::types::HelperPermissions,
+) -> Result<(), String> {
+    use super::types::{Permission, RequestMode};
+    if mode == RequestMode::Ask {
+        return Err("not allowed: the user chose Ask mode for this request; answer without proposing changes".into());
+    }
+    let tools: Vec<&str> = if tool == "propose_batch" {
+        args["items"]
+            .as_array()
+            .map(|items| items.iter().filter_map(|i| i["tool"].as_str()).collect())
+            .unwrap_or_default()
+    } else {
+        vec![tool]
+    };
+    for tool in tools {
+        let (permission, name) = match tool {
+            "propose_blocks" | "propose_block_edit" => (permissions.blocks, "block"),
+            "propose_page_text_edit" => (permissions.page_text, "Page text"),
+            "propose_page" => (permissions.new_pages, "new page"),
+            "propose_cell_edit" | "propose_cell_insert" => (permissions.cells, "Python cell"),
+            _ => continue,
+        };
+        if permission == Permission::Never {
+            return Err(format!(
+                "not allowed: the user turned off {name} changes in Settings; describe the change in your answer instead"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn labeled_catalog() -> Vec<(&'static str, Tool)> {
     let schemas = [
         (
@@ -1748,4 +1812,36 @@ fn labeled_catalog() -> Vec<(&'static str, Tool)> {
                 ))
             })
         .collect()
+}
+
+#[cfg(test)]
+mod change_permission_tests {
+    use super::*;
+    use crate::helper::types::{HelperPermissions, Permission, RequestMode};
+
+    #[test]
+    fn ask_mode_and_disabled_categories_refuse_proposals() {
+        let mut p = HelperPermissions::default();
+        let none = json!({});
+        assert!(change_allowed("propose_blocks", &none, RequestMode::Propose, &p).is_ok());
+        assert!(change_allowed("propose_blocks", &none, RequestMode::Ask, &p).is_err());
+        p.page_text = Permission::Never;
+        assert!(change_allowed("propose_page_text_edit", &none, RequestMode::Propose, &p).is_err());
+        assert!(change_allowed("propose_page", &none, RequestMode::Propose, &p).is_ok());
+        let batch = json!({"items":[{"tool":"propose_blocks"},{"tool":"propose_page_text_edit"}]});
+        assert!(change_allowed("propose_batch", &batch, RequestMode::Propose, &p).is_err());
+        assert_eq!(
+            allowed_changes_value(RequestMode::Propose, &p)["pageText"],
+            false
+        );
+        assert_eq!(allowed_changes_value(RequestMode::Ask, &p)["mode"], "ask");
+    }
+
+    #[test]
+    fn older_settings_without_change_categories_still_load() {
+        let p: HelperPermissions =
+            serde_json::from_value(json!({"pages":"ask","presets":"ask","pageNames":"allow"}))
+                .unwrap();
+        assert_eq!(p.cells, Permission::Ask);
+    }
 }

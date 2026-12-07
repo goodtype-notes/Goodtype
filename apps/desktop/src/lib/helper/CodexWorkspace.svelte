@@ -5,12 +5,12 @@
     type HelperJob, type SharePayload, type CodexStatus, type CodexRunEvent, type CodexToolEvent, type Proposal } from "../ipc/helper";
   import type { AppSettings } from "../settings";
   import { contextReply, type ContextSession } from "./context";
-  import { assistantNames, canSend, codexProblem } from "./codex";
+  import { assistantNames, canSend, codexProblem, mentionedPages } from "./codex";
   import { matchesScope } from "./scope";
   import { sendProposalRevision } from "./proposal";
   import { captureHelperIntent, sameHelperIntent } from "./selection";
   import PageAttachments, { type AttachmentPage } from "./PageAttachments.svelte";
-  import type { RequestContextIntent } from "../ipc/helper";
+  import type { RequestContextIntent, RequestMode } from "../ipc/helper";
   import CodexComposer from "./CodexComposer.svelte";
   import SourceReferences from "./SourceReferences.svelte";
   import CodexRunPanel from "./CodexRunPanel.svelte";
@@ -88,8 +88,9 @@
   const pageLimit = $derived(defaults.pageLimit ?? 8);
   const pixelsOff = $derived(defaults.usage === "low" && (needsPixels || pageIds.some(id => { const page = pages.find(p => p.id === id)?.snapshot; return page && helperSelectionNeedsPixels([...page.page.objects.map(o => o.type), ...(page.inkLayers.some(l => l.strokes.length) ? ["ink_group"] : [])], page.page.background.kind === "pdf", false); })));
   function updateCells(next: typeof cells) { if (next?.cellIds.length) { try { validateCellContext(next); } catch { error = notice("helper.cell_grant_denied"); return; } } cells = next; intentVersion++; if (conversationId && requestId) void helperRevokeAttachment(conversationId, requestId, "@cells").catch(problem => error = codexProblem(problem)); }
+  let mode = $state<RequestMode>("propose");
   function intent(): RequestContextIntent {
-    return { sharePageNames, destination: { root: session.root, pageId: destinationPageId },
+    return { mode, sharePageNames, destination: { root: session.root, pageId: destinationPageId },
       // Removing every cell chip simply sends without cells; attached Python pages share theirs.
       cells: cells?.cellIds.length ? cells : undefined, selection: cellEntry || pages.some(page => page.id === share.pageId && page.calculation) ? null : share.root === session.root ? share : null,
       pageIds, presets, intentVersion: `${intentVersion}:${cropVersion}` };
@@ -143,6 +144,9 @@
   }
   async function send(prompt: string, retry = false) {
     if (!canSend(prompt, busy)) return false;
+    // `@12` in the prompt attaches page 12, within the page limit.
+    const mentioned = mentionedPages(prompt, pages).filter(id => !pageIds.includes(id));
+    if (mentioned.length) { pageIds = [...pageIds, ...mentioned].slice(0, pageLimit); intentVersion++; }
     const usageOverride = allowImages ? "balanced" as const : undefined;
     const captured = captureHelperIntent(intent());
     if (captured.cells) captured.cells = { ...captured.cells, cellIds: [...captured.cells.cellIds] };
@@ -288,7 +292,7 @@
   <div class="composer">
   {#if error}<div class="error" role="alert"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3h.01"/></svg><p>{renderMessage(error, $t)}</p><button class="dismiss" type="button" aria-label={$t("codex.dismissError")} onclick={() => error = ""}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>{/if}
   <CodexComposer regionContext={Boolean(intent().selection && !share.objectIds.length && !share.strokeIds.length)} blockContext={Boolean(entry)} cellContext={Boolean(cellEntry)} disclosure={$t("codex.handoffShort", assistantNames(assistant))} details={$t("codex.contextHandoff", { page: formatNumber(pages.find(page => page.id === destinationPageId)?.number ?? 0), assistant: assistantNames(assistant).assistant, material: $t(cells ? "newPage.mixedMaterial" : presets ? "codex.materialWithPresets" : "codex.material") })} focus={cellEntry?.focus ?? entry?.focus ?? null} focusVersion={cellEntry?.version ?? entry?.version ?? summary?.version ?? 0} promptVersion={suggestionVersion} {initialPrompt} thumbnail={intent().selection ? thumbnail : undefined} {status} selectionLabel={intent().selection ? selectionLabel : undefined} count={intent().selection ? share.objectIds.length + share.strokeIds.length : 0}
-    bind:model bind:webSearch {busy} followUp={Boolean(run)} running={Boolean(run && !["done", "failed", "stopped"].includes(run.state))} {stopping} onStop={stop} onEnd={run ? close : undefined} ending={sending || closing} onSend={send} onClose={onHide}>
+    bind:model bind:webSearch bind:mode {busy} followUp={Boolean(run)} running={Boolean(run && !["done", "failed", "stopped"].includes(run.state))} {stopping} onStop={stop} onEnd={run ? close : undefined} ending={sending || closing} onSend={send} onClose={onHide}>
     {#snippet context()}
       {#if pixelsOff}<div class="image-notice"><p class="context-note" role="status">{$t(allowImages ? "codex.imagesAllowed" : "codex.imagesOff", assistantNames(assistant))}</p>{#if !allowImages}<button type="button" disabled={busy} onclick={() => allowImages = true}>{$t("codex.allowImages")}</button>{/if}</div>{/if}
       {#if cellEntry}

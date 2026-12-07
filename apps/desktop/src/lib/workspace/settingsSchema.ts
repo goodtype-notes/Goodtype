@@ -418,6 +418,13 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
           return { value, label: t(`helper.permission${word}`), hint: t(`helper.permission${word}Hint`) };
         }), read: (s: AppSettings) => s.aiHelper.permissions[key], write: (s: AppSettings, value: string) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, [key]: value as HelperPermission } } }) } };
       }),
+      ...(["blocks", "pageText", "newPages", "cells"] as const).map(key => {
+        const name = ({ blocks: "Blocks", pageText: "PageText", newPages: "NewPages", cells: "Cells" } as const)[key];
+        return { id: `helperChange${name}`, label: t(`helper.change${name}`), hint: t(`helper.change${name}Hint`), control: { kind: "choice" as const, options: [
+          { value: "ask", label: t("helper.changeReview"), hint: t("helper.changeReviewHint") },
+          { value: "never", label: t("helper.changeOff"), hint: t("helper.changeOffHint") },
+        ], read: (s: AppSettings) => s.aiHelper.permissions[key], write: (s: AppSettings, value: string) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, [key]: value as HelperPermission } } }) } };
+      }),
     ],
   },
 ];

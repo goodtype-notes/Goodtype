@@ -646,6 +646,7 @@ mod tests {
             crate::workspace::allow_root(&roots, &root).unwrap();
             let helper = Helper::default();
             let intent = RequestContextIntent {
+                mode: Default::default(),
                 share_page_names: false,
                 cells: Some(CellGrantIntent {
                     calculation_id: r.id.clone(),
@@ -775,6 +776,7 @@ mod tests {
             );
         }
         let intent = RequestContextIntent {
+            mode: Default::default(),
             share_page_names: false,
             cells: None,
             destination: RequestDestination {

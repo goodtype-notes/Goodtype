@@ -42,3 +42,13 @@ export function codexProblem(problem: CodexProblem | unknown) {
 export function withMcpServer(servers: string[], name: string, allowed: boolean) {
   return allowed ? [...new Set([...servers, name])] : servers.filter(server => server !== name);
 }
+
+/** Page IDs the prompt names as `@12`, `@p12`, `@page 12` or `@Seite 12`, in order and without duplicates. */
+export function mentionedPages(prompt: string, pages: readonly { id: string; number: number }[]): string[] {
+  const ids: string[] = [];
+  for (const match of prompt.matchAll(/(?:^|[\s(])@(?:(?:page|seite|p|s)\.?\s?)?(\d{1,4})\b/gi)) {
+    const id = pages.find(page => page.number === Number(match[1]))?.id;
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}

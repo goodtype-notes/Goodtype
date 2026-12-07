@@ -84,6 +84,7 @@ impl bridge::Bridge {
                     session.once_notebook = false;
                 }
                 let intent = RequestContextIntent {
+                    mode: Default::default(),
                     share_page_names: false,
                     cells: None,
                     destination: RequestDestination {
@@ -220,6 +221,7 @@ impl bridge::Bridge {
                 let mut grant = snapshot::capture_under_lock(
                     &bridge.roots,
                     RequestContextIntent {
+                        mode: Default::default(),
                         share_page_names: false,
                         cells: None,
                         destination: RequestDestination {
