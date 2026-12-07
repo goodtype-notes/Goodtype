@@ -729,9 +729,8 @@ impl Bridge {
         if tool == "search" {
             let query = args["query"]
                 .as_str()
-                .filter(|q| !q.is_empty() && q.len() <= 1024)
-                .ok_or("invalid search query")?
-                .to_lowercase();
+                .and_then(storage::search_needle)
+                .ok_or("invalid search query: 1 to 200 characters")?;
             let pages = initial
                 .manifest
                 .pages
@@ -773,13 +772,12 @@ impl Bridge {
                 for object in &b.page.objects {
                     if let Some(p) = object.searchable_source()
                         && let Some(f) = b.blocks.iter().find(|f| f.path == p)
+                        && let Some(excerpt) =
+                            storage::match_excerpt(&String::from_utf8_lossy(&f.bytes), &query)
                     {
-                        let text = String::from_utf8_lossy(&f.bytes);
-                        if text.to_lowercase().contains(&query) {
-                            hits.push(json!({"pageId":page,"objectId":object.fields().id,"quotedExcerpt":text.chars().take(300).collect::<String>()}));
-                            if hits.len() >= max_search {
-                                break;
-                            }
+                        hits.push(json!({"pageId":page,"objectId":object.fields().id,"quotedExcerpt":excerpt}));
+                        if hits.len() >= max_search {
+                            break;
                         }
                     }
                 }
@@ -793,7 +791,7 @@ impl Bridge {
                 let s = self.helper.inner.lock().unwrap_or_else(|e| e.into_inner());
                 s.settings.permissions.search == super::types::Permission::Allow
             };
-            if allowed && query.chars().count() <= 200 {
+            if allowed {
                 value["elsewhere"] = self.search_elsewhere(&share.root, &query, &pages).await?;
             }
             return text_result(value, max_text, hand);

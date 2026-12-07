@@ -54,7 +54,10 @@ pub use recovery::{
     RecoveryCandidate, discard_recovery_candidate, list_recovery_candidates,
     restore_recovery_candidate,
 };
-pub use search::{PdfBackgroundPage, SearchHit, pdf_background_pages, search_notebook};
+pub use search::{
+    PdfBackgroundPage, SearchHit, match_excerpt, pdf_background_pages, search_needle,
+    search_notebook,
+};
 pub use validate::raise_schema_version;
 pub(crate) use validate::validate_ink_layer;
 pub use write::{

@@ -28,14 +28,12 @@ pub struct SearchHit {
 /// Case-insensitive search across the notebook's Typst block sources, in manifest page order.
 /// The index is the canonical files themselves; nothing is cached or persisted.
 pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHit>, StorageError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() || trimmed.len() > 200 {
+    let Some(needle) = search_needle(query) else {
         return invalid("search text must be between 1 and 200 characters");
-    }
+    };
     let root = canonical_root(selected_root)?;
     let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
     validate_manifest(&manifest)?;
-    let needle = trimmed.to_lowercase();
 
     let mut hits = Vec::new();
     for (page_index, reference) in manifest.pages.iter().enumerate() {
@@ -55,12 +53,9 @@ pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHi
             ) else {
                 continue;
             };
-            let source = String::from_utf8_lossy(&bytes);
-            let lowered = source.to_lowercase();
-            let Some(position) = lowered.find(&needle) else {
+            let Some(excerpt) = match_excerpt(&String::from_utf8_lossy(&bytes), &needle) else {
                 continue;
             };
-            let (position, length) = original_match(&source, position, needle.len());
             hits.push(SearchHit {
                 page_id: page.id.clone(),
                 page_number: page_index + 1,
@@ -70,7 +65,7 @@ pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHi
                 } else {
                     "block"
                 },
-                excerpt: excerpt_around(&source, position, length),
+                excerpt,
             });
             if hits.len() >= MAX_SEARCH_RESULTS {
                 return Ok(hits);
@@ -115,6 +110,20 @@ pub fn pdf_background_pages(selected_root: &Path) -> Result<Vec<PdfBackgroundPag
             })
         })
         .collect())
+}
+
+/// The one normalisation every notebook search uses: trimmed, 1 to 200 characters, lower case.
+pub fn search_needle(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    (!trimmed.is_empty() && trimmed.len() <= 200).then(|| trimmed.to_lowercase())
+}
+
+/// The one matching rule every notebook search uses: case-insensitive, and an excerpt around
+/// the first match. Callers walk their own sources (files, or a granted snapshot).
+pub fn match_excerpt(source: &str, needle: &str) -> Option<String> {
+    let position = source.to_lowercase().find(needle)?;
+    let (position, length) = original_match(source, position, needle.len());
+    Some(excerpt_around(source, position, length))
 }
 
 fn original_match(source: &str, start: usize, length: usize) -> (usize, usize) {
