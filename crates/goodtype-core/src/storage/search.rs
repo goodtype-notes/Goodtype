@@ -96,9 +96,29 @@ pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHi
     Ok(hits)
 }
 
+/// Recognized-handwriting matches on one page, for a caller that searches only the pages it was
+/// granted. Empty when the page has no current recognition.
+pub fn search_page_handwriting(
+    selected_root: &Path,
+    page_id: &str,
+    query: &str,
+) -> Result<Vec<SearchHit>, StorageError> {
+    let Some(needle) = search_needle(query) else {
+        return invalid("search text must be between 1 and 200 characters");
+    };
+    let root = canonical_root(selected_root)?;
+    let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
+    validate_manifest(&manifest)?;
+    let Some(index) = manifest.pages.iter().position(|page| page.id == page_id) else {
+        return invalid("page is not referenced by the notebook manifest");
+    };
+    let page: Page = read_json(&root, &manifest.pages[index].path)?;
+    Ok(handwriting_hits(&root, &page, index + 1, &needle))
+}
+
 /// Matches in a page's recognized handwriting, one per line. Stale recognition is skipped: the
 /// boxes would point at ink that has since moved or been erased.
-pub(crate) fn handwriting_hits(
+fn handwriting_hits(
     root: &Path,
     page: &Page,
     page_number: usize,

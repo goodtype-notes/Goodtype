@@ -62,7 +62,7 @@ pub use recovery::{
 };
 pub use search::{
     MatchBox, PdfBackgroundPage, SearchHit, match_excerpt, pdf_background_pages, search_needle,
-    search_notebook,
+    search_notebook, search_page_handwriting,
 };
 pub use validate::raise_schema_version;
 pub(crate) use validate::validate_ink_layer;

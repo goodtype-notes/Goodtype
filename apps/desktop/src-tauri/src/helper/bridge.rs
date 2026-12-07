@@ -786,6 +786,26 @@ impl Bridge {
                         }
                     }
                 }
+                // Recognized handwriting (ADR 0056) is page-wide, so only a whole-page grant sees it.
+                if page_wide && hits.len() < max_search {
+                    let (roots, root, id, needle) = (
+                        self.roots.clone(),
+                        share.root.clone(),
+                        page.clone(),
+                        query.clone(),
+                    );
+                    let found = tauri::async_runtime::spawn_blocking(move || {
+                        let root = crate::workspace::ensure_allowed(&roots, &root)?;
+                        storage::search_page_handwriting(&root, &id, &needle)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                    for hit in found.into_iter().take(max_search - hits.len()) {
+                        hits.push(json!({"pageId":page,"in":"handwriting","quotedExcerpt":hit.excerpt}));
+                    }
+                }
                 if hits.len() >= max_search {
                     break;
                 }
@@ -1842,7 +1862,7 @@ fn labeled_catalog() -> Vec<(&'static str, Tool)> {
         (
             "search",
             "Find",
-            "Find text in the notebook: Typst blocks, Page text and PDF text layers. `results` quote matches on shared pages. `elsewhere` lists other pages that match (number, ID, in pageText/block/pdf, count) without their text: ask for the ones you need with request_scope. Handwriting and scanned PDFs without a text layer are not searched yet.",
+            "Find text in the notebook: Typst blocks, Page text, PDF text layers and recognized handwriting. `results` quote matches on shared pages (handwriting only on whole shared pages). `elsewhere` lists other pages that match (number, ID, in pageText/block/pdf/handwriting, count) without their text: ask for the ones you need with request_scope. Handwriting is found once the app has recognized it; scanned PDFs without a text layer are not searched yet.",
             json!({"query":{"type":"string"}}),
         ),
         (
