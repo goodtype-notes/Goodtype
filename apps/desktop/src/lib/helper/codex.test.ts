@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
-import { canSend, composerKey, codexProblem, withMcpServer } from "./codex";
+import { assistantNames, canSend, composerKey, codexProblem, withMcpServer } from "./codex";
 import { helperCodexStatus, helperCodexRun, helperCodexStop, helperCodexClose, listenHelper, type CodexStatus, type CodexRunState } from "../ipc/helper";
 import { DEFAULT_SETTINGS } from "../settings";
 import { codexStatus } from "./state";
@@ -14,7 +14,7 @@ import CodexRunPanel from "./CodexRunPanel.svelte";
 import CodexSettings from "./CodexSettings.svelte";
 import SelectionActions from "../notebook/SelectionActions.svelte";
 
-const status: CodexStatus = { available: true, path: "codex.exe", version: "0.166", account: "chatgpt", problem: null,
+const status: CodexStatus = { assistant: "codex", available: true, path: "codex.exe", version: "0.166", account: "chatgpt", problem: null,
   models: [{ id: "m", label: "Model M", image: true }], mcpServers: [{ name: "CAD", allowed: false }] };
 beforeEach(() => { vi.clearAllMocks(); setLanguage("en"); codexStatus.set(status); });
 
@@ -109,7 +109,7 @@ describe("Codex settings", () => {
   it("localizes every contract problem code and falls back for unknown errors", () => {
     for (const lang of ["en", "de"] as const) {
       setLanguage(lang);
-      for (const code of ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "confinement_failed", "codex_crashed", "run_busy", "share_required"]) {
+      for (const code of ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "claude_not_found", "claude_version_unsupported", "claude_signed_out", "confinement_failed", "provider_unreachable", "codex_crashed", "run_busy", "share_required", "helper_unavailable"]) {
         const text = renderMessage(codexProblem({ code, params: {} }), translate);
         expect(text).not.toContain(`codex.${code}`); expect(text.length).toBeGreaterThan(15);
       }
@@ -165,7 +165,7 @@ it("omits the selection row for page-only requests", () => {
   expect(html).not.toContain('class="context-row');
   for (const language of ["en", "de"] as const) {
     setLanguage(language);
-    expect(translate("codex.pageOnlyHint")).not.toContain("codex.");
+    expect(translate("codex.emptyHint")).not.toContain("codex.");
   }
   setLanguage("en");
 });
@@ -186,4 +186,49 @@ it.each(["en", "de"] as const)("distinguishes actionable capture errors in %s", 
  const messages = codes.map(code => renderMessage(codexProblem({ code }), translate));
  expect(new Set(messages).size).toBe(codes.length);
  for (const message of messages) expect(message).not.toBe(translate("codex.contextChanged"));
+});
+
+describe("Claude Code as the in-app assistant", () => {
+  const claudeStatus: CodexStatus = { assistant: "claude", available: true, path: "claude.exe", version: "2.1.336 (Claude Code)", account: "subscription", problem: null,
+    models: [{ id: "sonnet", label: "Sonnet 5.5", image: true }], mcpServers: [] };
+  const claudeSettings = { ...DEFAULT_SETTINGS, aiHelper: { ...DEFAULT_SETTINGS.aiHelper, assistant: "claude" as const, claudeModel: "sonnet" } };
+  beforeEach(() => { setLanguage("en"); codexStatus.set(claudeStatus); });
+
+  it("names the assistant and vendor in problems and disclosures", () => {
+    expect(assistantNames("claude")).toEqual({ assistant: "Claude Code", vendor: "Anthropic" });
+    expect(assistantNames("codex")).toEqual({ assistant: "Codex", vendor: "OpenAI" });
+    const text = renderMessage(codexProblem({ code: "provider_unreachable", params: {} }), translate);
+    expect(text).toContain("Claude Code could not reach Anthropic");
+    const html = render(CodexComposer, { props: { status: claudeStatus, count: 1, onSend: async () => true, onClose() {} } }).body;
+    expect(html).toContain("Ask Claude Code about this selection");
+    expect(html).toContain("Claude Code sends this to Anthropic");
+    expect(html).toContain(translate("codex.defaultModelClaude"));
+    expect(html).not.toContain("Codex");
+  });
+
+  it("shows Claude's account, model and path and hides external MCP servers", () => {
+    const html = render(CodexSettings, { props: { settings: claudeSettings, onChange() {} } }).body;
+    expect(html).toContain("Account type: Claude subscription");
+    expect(html).toContain("Claude Code executable path");
+    expect(html).toContain("Find claude automatically");
+    expect(html).toContain(translate("codex.claudeServers"));
+    expect(html).not.toContain(translate("codex.servers"));
+    expect(html).toMatch(/<option value="sonnet"[^>]*selected/);
+  });
+
+  it("sends the conversation's assistant with each run", async () => {
+    invoke.mockResolvedValue({ runId: "r", requestId: "q", conversationId: "c" });
+    await helperCodexStatus(true, "claude");
+    expect(invoke).toHaveBeenLastCalledWith("helper_codex_status", { refresh: true, assistant: "claude" });
+  });
+});
+
+describe("@page mentions", () => {
+  it("attaches pages named with @ in the prompt", async () => {
+    const { mentionedPages } = await import("./codex");
+    const pages = [{ id: "a", number: 1 }, { id: "b", number: 12 }, { id: "c", number: 24 }];
+    expect(mentionedPages("compare @12 with @Seite 24 and @page 12", pages)).toEqual(["b", "c"]);
+    expect(mentionedPages("(@p1) and @s.24", pages)).toEqual(["a", "c"]);
+    expect(mentionedPages("mail me@12 or @99 or 12", pages)).toEqual([]);
+  });
 });

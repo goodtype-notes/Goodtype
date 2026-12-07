@@ -63,12 +63,15 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Registry",
   "Win32_Storage_FileSystem",
   "Win32_System_JobObjects",
+  "Win32_System_Power",
+  "Win32_Globalization",
 ] }
 # Handwriting transcription through the recognizers Windows ships (ADR 0040). The same `windows`
 # release Tauri and WebView2 already build; only these API features are added.
 windows = { version = "0.61", features = [
   "Foundation",
   "UI_Input_Inking",
+  "UI_Input_Inking_Analysis",
   "Win32_System_Com",
 ] }
 windows-collections = "0.2"

@@ -1,3 +1,39 @@
+# In-app assistants (experimental): Codex and Claude Code
+
+Both assistants share conversations, grants, run events and the `helper_codex_*` commands. Only the
+process protocol differs: Codex App Server in `mod.rs`, `client.rs` and `config.rs`; Claude Code in
+`claude.rs`. Settings → AI helpers chooses the assistant for new conversations; a conversation keeps
+the assistant it started with. Both get the same short system prompt (`config::instructions`: in-app
+rules plus the skill's Essentials and Guides index, about 2.7 KB) and load topics with `get_guide`.
+
+## Claude Code (2026-12-04)
+
+Goodtype runs the user's unmodified `claude` (2.1.336 or newer) in print mode with stream-json:
+`--tools ""` (only `WebSearch,WebFetch` when web search is on), `--strict-mcp-config` with only the
+relay, `--allowedTools mcp__goodtype`, `--permission-mode dontAsk`, `--permission-prompts none`,
+`--restricted` (no user/project settings, so no hooks, plugins or permission rules),
+`--disable-slash-commands` and `--no-session-persistence`. The system prompt and MCP config are files
+in a private temp folder. Goodtype never reads or stores the Claude login; from `initialize` it keeps
+only whether a subscription is present.
+
+Fail closed, in order: version check; `initialize` (signed in, permission mode `dontAsk`);
+`mcp_status` (only `goodtype`, connected) before the first prompt; and each turn's `system/init`
+(tools, servers, permission mode, only built-in plugins, no skills) before anything from that turn
+reaches the panel. Every control request from Claude is refused. External MCP servers are not loaded
+for Claude. The relay's single-use launch token is issued before spawn, because Claude connects its
+MCP servers at startup.
+
+Opt-in probes against the installed `claude`:
+
+```
+cargo build -p goodtype-mcp
+cargo test -p goodtype-desktop claude_real -- --ignored --nocapture
+```
+
+On 2026-12-04 all three passed: status (models, account) without a prompt; the turn read-back with
+and without web search; and a real conversation through relay, pipe and bridge in which Haiku called
+`get_tools`, then `get_guide {"topic":"python"}`, and answered from the guide.
+
 # In-app Codex (experimental, step 3)
 
 The app-server process is the user's installed Codex, `codex-cli 0.166.0` or newer (0.166.0 is the

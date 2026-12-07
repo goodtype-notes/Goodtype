@@ -23,7 +23,25 @@ Verified against [official MCP documentation](https://developers.openai.com/code
 
 Copy the bundled `skill/goodtype` folder to `~/.agents/skills/goodtype` (Windows: `%USERPROFILE%\.agents\skills\goodtype`). The resulting file is `~/.agents/skills/goodtype/SKILL.md`. The current [official skill documentation](https://developers.openai.com/codex/skills), redirecting to [Build skills](https://learn.chatgpt.com/docs/build-skills), specifies YAML frontmatter with `name` and `description`. The source comment follows the frontmatter so it remains parseable. The current documented user folder is `.agents/skills`, rather than the older `.codex/skills` example. Invoke `$goodtype` in Codex.
 
-For tool discovery, call `get_tools {}` for names and one-word hints, then `get_tool_info {"name":"read_pages"}` for one complete description and input schema. Both return static help before notebook sharing.
+## Claude Code setup
+
+Enable Settings → AI helpers in Goodtype, choose Claude Code as the assistant, then register the relay for your user:
+
+```powershell
+claude mcp add --scope user goodtype -- "C:\Users\<user>\AppData\Local\Goodtype\bin\goodtype-mcp.exe"
+```
+
+Copy the bundled `skill/goodtype` folder to `~/.claude/skills/goodtype` (Windows: `%USERPROFILE%\.claude\skills\goodtype`). Tested with Claude Code 2.1.336.
+
+## Help tools
+
+The skill starts with a short **Essentials** section and a **Guides** index. In-app assistants receive only those two sections as their system prompt (about 2.7 KB instead of the whole skill). The rest loads on demand:
+
+- `get_tools {}`: tool names with one-word hints.
+- `get_tool_info {"name":"read_pages"}`: one tool's full description and input schema.
+- `get_guide {"topic":"python"}`: one skill section. Topics: workflow, pages, proposals, typst, recipes, packages, python, presets, images.
+
+All three return static help and work before any notebook content is shared.
 
 The assistant can read shared material, compile Typst and submit drafts for review in Goodtype. Review the destination, source and preview before accepting a change. Python cells run only when you choose Run. See the [bundled assistant skill](skill/goodtype/SKILL.md) for the available tools and their arguments.
 

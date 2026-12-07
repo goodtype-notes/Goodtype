@@ -107,3 +107,12 @@ export function presetError(error: string) {
   if (/changed|final|ended|revoked|authorization|scope/i.test(error)) return "proposal.presetChanged";
   return "proposal.presetFailed";
 }
+
+/** A proposal that one click can apply: a block insert/edit or Page text without overflow. Others need the full review. */
+export function quickApplicable(proposal: Proposal) {
+  return proposal.status === "pending" && !proposal.batch && !proposal.newPage && !proposal.cell && !proposal.preset
+    && proposal.kind !== "preset_install" && !proposal.overflow;
+}
+
+/** A conversation slot: the proposals of one turn, and whether it is the newest one (scope questions go there). */
+export type ReviewSlot = { filter: (proposal: Proposal) => boolean; last: boolean };

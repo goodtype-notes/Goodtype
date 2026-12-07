@@ -1,8 +1,8 @@
-import { it, expect, vi } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render } from "svelte/server";
 import ProposalCard from "./ProposalCard.svelte";
 import { acceptProposal, applyBlocked, compileDiagnostics, lineDiff, validateProposalPlacement } from "./proposal";
-import { sendProposalRevision } from "./proposal";
+import { quickApplicable, sendProposalRevision } from "./proposal";
 import type { Proposal } from "../ipc/helper";
 vi.mock("@tauri-apps/api/core",()=>({invoke:vi.fn()}));
 import { invoke } from "@tauri-apps/api/core";
@@ -217,4 +217,33 @@ it("batch review displays embedded child diffs and stable target IDs",()=>{
  const batch:Proposal={...proposal,id:"batch",kind:"batch",items:[],batch:{items:[{id:"i1",proposalId:proposal.id,proposalVersion:proposal.version,pageId:"stable-page"}]}};
  const html=render(ProposalCard,{props:{proposal:batch,proposals:[{...proposal,status:"batch_item"}],pages:[{id:"stable-page",title:"Lecture"}],onInsert:async()=>{},onClose(){},onUpdate(){}}}).body;
  expect(html).toContain('type="checkbox"');expect(html).toContain("Lecture (stable-page)");expect(html).toContain("Fix the equation");expect(html).toContain("broken");expect(html).toContain("$ F = m a $");
+});
+
+describe("proposals in the conversation", () => {
+  const props = (items: Proposal[]) => ({ items, proposals: items, pages: [{ id: "page", number: 13, title: "Notes" }], open: null, root: "book",
+    onOpen() {}, async onApply() {}, onUpdate() {}, onGoTo() {} });
+  it("shows a compact row with one-click Apply only for simple changes", async () => {
+    const { render } = await import("svelte/server");
+    const { default: ProposalList } = await import("./ProposalList.svelte");
+    const simple = render(ProposalList, { props: props([proposal]) }).body;
+    expect(simple).toContain("Fix the equation");
+    expect(simple).toContain("Page 13");
+    expect(simple).toContain(">Apply<");
+    const page = render(ProposalList, { props: props([{ ...proposal, newPage: { title: "Summary" } as Proposal["newPage"] }]) }).body;
+    expect(page).toContain("Summary");
+    expect(page).not.toContain(">Apply<");
+    expect(page).toContain(">Review<");
+  });
+  it("turns handled proposals into one-line receipts", async () => {
+    const { render } = await import("svelte/server");
+    const { default: ProposalList } = await import("./ProposalList.svelte");
+    expect(render(ProposalList, { props: props([{ ...proposal, status: "inserted" }]) }).body).toContain("Applied: Fix the equation");
+    expect(render(ProposalList, { props: props([{ ...proposal, status: "dismissed" }]) }).body).toContain("Dismissed: Fix the equation");
+  });
+  it("keeps one-click apply away from overflowing or batch changes", () => {
+    expect(quickApplicable(proposal)).toBe(true);
+    expect(quickApplicable({ ...proposal, overflow: true })).toBe(false);
+    expect(quickApplicable({ ...proposal, batch: { items: [] } })).toBe(false);
+    expect(quickApplicable({ ...proposal, status: "stale" })).toBe(false);
+  });
 });

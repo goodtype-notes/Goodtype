@@ -1,5 +1,7 @@
 import { cellProblemKeys } from "../ipc/helper";
-import type { CodexProblem } from "../ipc/helper";
+import type { Assistant, CodexProblem } from "../ipc/helper";
+import { get } from "svelte/store";
+import { codexStatus } from "./state";
 import { notice } from "../i18n";
 
 export const PROMPT_LIMIT = 4000;
@@ -14,7 +16,11 @@ export function composerKey(event: Pick<KeyboardEvent, "key" | "shiftKey" | "isC
     event.preventDefault(); event.stopPropagation(); send();
   }
 }
-const codes = ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "confinement_failed", "codex_crashed", "run_busy", "share_required", "model_unavailable", "provider_unreachable", "connection_retrying"] as const;
+/** Product and vendor names for UI text; not translated. */
+export function assistantNames(assistant: Assistant = get(codexStatus)?.assistant ?? "codex") {
+  return assistant === "claude" ? { assistant: "Claude Code", vendor: "Anthropic" } : { assistant: "Codex", vendor: "OpenAI" };
+}
+const codes = ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "claude_not_found", "claude_version_unsupported", "claude_signed_out", "confinement_failed", "codex_crashed", "run_busy", "share_required", "helper_unavailable", "model_unavailable", "provider_unreachable", "connection_retrying"] as const;
 export function codexProblem(problem: CodexProblem | unknown) {
   const value = typeof problem === "object" && problem !== null && "code" in problem ? problem as CodexProblem : null;
   if (value && value.code in cellProblemKeys) return notice(cellProblemKeys[value.code as keyof typeof cellProblemKeys]);
@@ -31,8 +37,18 @@ export function codexProblem(problem: CodexProblem | unknown) {
     return key === "calculationUnavailable" ? notice("helper.calculationUnavailable") : notice(`codex.${key}`, { ...value.params, count: "8" });
   }
   const code = codes.find(code => code === value?.code) ?? "codex_crashed";
-  return notice(`codex.${code}`, value?.params ?? {});
+  return notice(`codex.${code}`, { ...assistantNames(), ...value?.params });
 }
 export function withMcpServer(servers: string[], name: string, allowed: boolean) {
   return allowed ? [...new Set([...servers, name])] : servers.filter(server => server !== name);
+}
+
+/** Page IDs the prompt names as `@12`, `@p12`, `@page 12` or `@Seite 12`, in order and without duplicates. */
+export function mentionedPages(prompt: string, pages: readonly { id: string; number: number }[]): string[] {
+  const ids: string[] = [];
+  for (const match of prompt.matchAll(/(?:^|[\s(])@(?:(?:page|seite|p|s)\.?\s?)?(\d{1,4})\b/gi)) {
+    const id = pages.find(page => page.number === Number(match[1]))?.id;
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
 }

@@ -1,8 +1,9 @@
 //! Case-insensitive search across a notebook's Typst sources, and the list of PDF backgrounds
 //! whose text the frontend searches with the PDF library it already renders them with.
 //!
-//! Read-only, and deliberately without an index: the canonical files are the index. Nothing here
-//! writes, so a search can run against a notebook another window is editing.
+//! Read-only. Typed content is searched in the canonical files themselves; handwriting is searched
+//! in the derived `recognition/` index (ADR 0056), and only where that index matches the current
+//! ink. Nothing here writes, so a search can run against a notebook another window is editing.
 
 use std::path::Path;
 
@@ -20,20 +21,33 @@ pub struct SearchHit {
     pub page_id: String,
     pub page_number: usize,
     pub object_id: String,
+    /// `pageText` for a page's Page text, `block` for a movable Typst block, `handwriting` for a
+    /// line of recognized ink.
+    pub kind: &'static str,
     pub excerpt: String,
+    /// Where a handwriting match sits, as fractions of the page from its top left.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<MatchBox>,
+}
+
+/// A highlight box in fractions of the page, the same shape PDF text matches use.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+pub struct MatchBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Case-insensitive search across the notebook's Typst block sources, in manifest page order.
 /// The index is the canonical files themselves; nothing is cached or persisted.
 pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHit>, StorageError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() || trimmed.len() > 200 {
+    let Some(needle) = search_needle(query) else {
         return invalid("search text must be between 1 and 200 characters");
-    }
+    };
     let root = canonical_root(selected_root)?;
     let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
     validate_manifest(&manifest)?;
-    let needle = trimmed.to_lowercase();
 
     let mut hits = Vec::new();
     for (page_index, reference) in manifest.pages.iter().enumerate() {
@@ -53,24 +67,100 @@ pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHi
             ) else {
                 continue;
             };
-            let source = String::from_utf8_lossy(&bytes);
-            let lowered = source.to_lowercase();
-            let Some(position) = lowered.find(&needle) else {
+            let Some(excerpt) = match_excerpt(&String::from_utf8_lossy(&bytes), &needle) else {
                 continue;
             };
-            let (position, length) = original_match(&source, position, needle.len());
             hits.push(SearchHit {
                 page_id: page.id.clone(),
                 page_number: page_index + 1,
                 object_id: object.fields().id.clone(),
-                excerpt: excerpt_around(&source, position, length),
+                kind: if matches!(object, crate::PageObject::PageTypst { .. }) {
+                    "pageText"
+                } else {
+                    "block"
+                },
+                excerpt,
+                boxes: Vec::new(),
             });
+            if hits.len() >= MAX_SEARCH_RESULTS {
+                return Ok(hits);
+            }
+        }
+        for hit in handwriting_hits(&root, &page, page_index + 1, &needle) {
+            hits.push(hit);
             if hits.len() >= MAX_SEARCH_RESULTS {
                 return Ok(hits);
             }
         }
     }
     Ok(hits)
+}
+
+/// Recognized-handwriting matches on one page, for a caller that searches only the pages it was
+/// granted. Empty when the page has no current recognition.
+pub fn search_page_handwriting(
+    selected_root: &Path,
+    page_id: &str,
+    query: &str,
+) -> Result<Vec<SearchHit>, StorageError> {
+    let Some(needle) = search_needle(query) else {
+        return invalid("search text must be between 1 and 200 characters");
+    };
+    let root = canonical_root(selected_root)?;
+    let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
+    validate_manifest(&manifest)?;
+    let Some(index) = manifest.pages.iter().position(|page| page.id == page_id) else {
+        return invalid("page is not referenced by the notebook manifest");
+    };
+    let page: Page = read_json(&root, &manifest.pages[index].path)?;
+    Ok(handwriting_hits(&root, &page, index + 1, &needle))
+}
+
+/// Matches in a page's recognized handwriting, one per line. Stale recognition is skipped: the
+/// boxes would point at ink that has since moved or been erased.
+fn handwriting_hits(root: &Path, page: &Page, page_number: usize, needle: &str) -> Vec<SearchHit> {
+    let Some(recognition) = super::recognition::current_recognition(root, page) else {
+        return Vec::new();
+    };
+    let (width, height) = (page.geometry.width_pt, page.geometry.height_pt);
+    recognition
+        .ink
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let rects = super::recognition::line_match_rects(line, needle)?;
+            let excerpt = match_excerpt(&line.text, needle).unwrap_or_else(|| line.text.clone());
+            Some(SearchHit {
+                page_id: page.id.clone(),
+                page_number,
+                object_id: format!("ink-line-{}", index + 1),
+                kind: "handwriting",
+                excerpt,
+                boxes: rects
+                    .iter()
+                    .filter_map(|rect| page_box(*rect, width, height))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// A box in page points as page fractions, clipped to the page; `None` when it lies off it.
+fn page_box(rect: [f64; 4], width: f64, height: f64) -> Option<MatchBox> {
+    if !(width > 0.0 && height > 0.0) || rect.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let left = rect[0].clamp(0.0, width);
+    let top = rect[1].clamp(0.0, height);
+    let right = (rect[0] + rect[2]).clamp(0.0, width);
+    let bottom = (rect[1] + rect[3]).clamp(0.0, height);
+    (right > left && bottom > top).then(|| MatchBox {
+        x: left / width,
+        y: top / height,
+        width: (right - left) / width,
+        height: (bottom - top) / height,
+    })
 }
 
 /// A page whose background is one page of an imported PDF.
@@ -108,6 +198,20 @@ pub fn pdf_background_pages(selected_root: &Path) -> Result<Vec<PdfBackgroundPag
             })
         })
         .collect())
+}
+
+/// The one normalisation every notebook search uses: trimmed, 1 to 200 characters, lower case.
+pub fn search_needle(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    (!trimmed.is_empty() && trimmed.len() <= 200).then(|| trimmed.to_lowercase())
+}
+
+/// The one matching rule every notebook search uses: case-insensitive, and an excerpt around
+/// the first match. Callers walk their own sources (files, or a granted snapshot).
+pub fn match_excerpt(source: &str, needle: &str) -> Option<String> {
+    let position = source.to_lowercase().find(needle)?;
+    let (position, length) = original_match(source, position, needle.len());
+    Some(excerpt_around(source, position, length))
 }
 
 fn original_match(source: &str, start: usize, length: usize) -> (usize, usize) {

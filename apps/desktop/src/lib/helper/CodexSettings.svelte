@@ -4,15 +4,19 @@
   import type { AppSettings } from "../settings";
   import { helperCodexStatus } from "../ipc/helper";
   import { codexStatus } from "./state";
-  import { codexProblem, withMcpServer } from "./codex";
+  import { assistantNames, codexProblem, withMcpServer } from "./codex";
+  import type { Assistant } from "../ipc/helper";
   let { settings, onChange }: { settings: AppSettings; onChange: (settings: AppSettings) => void } = $props();
   let loading = $state(false), error = $state<UiText>("");
+  const assistant = $derived(settings.aiHelper.assistant);
+  const claude = $derived(assistant === "claude");
+  const names = $derived(assistantNames(assistant));
   function update(fields: Partial<AppSettings["aiHelper"]>) {
     onChange({ ...settings, aiHelper: { ...settings.aiHelper, ...fields } });
   }
-  async function refresh() {
+  async function refresh(choice: Assistant = assistant) {
     loading = true; error = "";
-    try { codexStatus.set(await helperCodexStatus(true)); }
+    try { const status = await helperCodexStatus(true, choice); if (choice === settings.aiHelper.assistant) codexStatus.set(status); }
     catch (problem) { error = codexProblem(problem); }
     finally { loading = false; }
   }
@@ -22,9 +26,16 @@
 <section aria-label={$t("codex.title")}>
   <header>
     <h3>{$t("codex.title")}</h3>
-    <button type="button" disabled={loading} onclick={refresh}>{$t(loading ? "codex.checking" : "codex.refresh")}</button>
+    <button type="button" disabled={loading} onclick={() => refresh()}>{$t(loading ? "codex.checking" : "codex.refresh")}</button>
   </header>
-  <p class="hint">{$t("codex.experimentalHint")}</p>
+  <label>
+    {$t("codex.assistantChoice")}
+    <span class="select-shell"><select value={assistant} onchange={event => { const choice = event.currentTarget.value as Assistant; update({ assistant: choice }); void refresh(choice); }}>
+      <option value="codex">Codex</option>
+      <option value="claude">Claude Code</option>
+    </select><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5" /></svg></span>
+  </label>
+  <p class="hint">{$t("codex.experimentalHint", names)}</p>
   <div class="connection">
     <p>{$t("codex.account", { account: $t(`codex.account_${$codexStatus?.account ?? "unknown"}`) })}</p>
     <p class="hint">{$t("codex.version", { version: $codexStatus?.version ?? $t("codex.unknown") })}</p>
@@ -33,8 +44,8 @@
   {#if error}<p class="problem" role="status">{renderMessage(error, $t)}</p>{/if}
   <label>
     {$t("codex.model")}
-    <span class="select-shell"><select value={settings.aiHelper.codexModel ?? ""} onchange={event => update({ codexModel: event.currentTarget.value || null })}>
-      <option value="">{$t("codex.defaultModel")}</option>
+    <span class="select-shell"><select value={(claude ? settings.aiHelper.claudeModel : settings.aiHelper.codexModel) ?? ""} onchange={event => update(claude ? { claudeModel: event.currentTarget.value || null } : { codexModel: event.currentTarget.value || null })}>
+      <option value="">{$t(claude ? "codex.defaultModelClaude" : "codex.defaultModel")}</option>
       {#each $codexStatus?.models ?? [] as model (model.id)}
         <option value={model.id}>{model.label}</option>
       {/each}
@@ -43,11 +54,14 @@
   <details>
     <summary>{$t("codex.advanced")}</summary>
   <label>
-    {$t("codex.path")}
-    <input value={settings.aiHelper.codexPath ?? ""} placeholder={$t("codex.automatic")}
-      onchange={event => update({ codexPath: event.currentTarget.value.trim() || null })} />
+    {$t("codex.path", names)}
+    <input value={(claude ? settings.aiHelper.claudePath : settings.aiHelper.codexPath) ?? ""} placeholder={$t("codex.automatic", { command: claude ? "claude" : "codex" })}
+      onchange={event => { const path = event.currentTarget.value.trim() || null; update(claude ? { claudePath: path } : { codexPath: path }); }} />
   </label>
   <p class="path hint">{$codexStatus?.path ?? $t("codex.unknown")}</p>
+  {#if claude}
+  <p class="hint">{$t("codex.claudeServers")}</p>
+  {:else}
   <h4>{$t("codex.servers")}</h4>
   <p class="hint">{$t("codex.warning")}</p>
   {#each $codexStatus?.mcpServers ?? [] as server (server.name)}
@@ -62,6 +76,7 @@
   {:else}
     <p class="hint">{$t("codex.noServers")}</p>
   {/each}
+  {/if}
   </details>
 </section>
 

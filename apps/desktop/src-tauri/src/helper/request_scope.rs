@@ -290,6 +290,7 @@ impl bridge::Bridge {
                         include_outputs: c.include_outputs,
                     });
                 let intent = RequestContextIntent {
+                    mode: old.mode,
                     share_page_names: old.share_page_names || names,
                     cells,
                     destination: RequestDestination {

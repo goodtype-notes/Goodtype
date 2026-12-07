@@ -109,13 +109,13 @@ export type EraserMode = "stroke" | "precise";
 
 /** What happens when the assistant asks for context the user did not attach. Rust enforces it. */
 export type HelperPermission = "allow" | "ask" | "never";
-export type HelperPermissions = { pages: HelperPermission; presets: HelperPermission; pageNames: HelperPermission };
+export type HelperPermissions = { pages: HelperPermission; presets: HelperPermission; pageNames: HelperPermission; blocks: HelperPermission; pageText: HelperPermission; newPages: HelperPermission; cells: HelperPermission; search: HelperPermission };
 
 export type AppSettings = {
   developerMode: boolean;
   developerModeForced?: boolean;
   themeId: string;
-  aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
+  aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; assistant: "codex" | "claude"; claudePath: string | null; claudeModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
   uiLanguage: "en" | "de";
   /** Resolved into ordinary Typst source when a new movable text block is created. */
   inlineTextFont: string;
@@ -188,6 +188,8 @@ export type AppSettings = {
   touchHistory: boolean;
   lassoTargets: LassoTargets;
   penSideButton: PenSideButton;
+  /** Background handwriting recognition for search; always paused in battery or energy saver. */
+  handwritingIndex: "on" | "plugged" | "off";
   /** After an erase picked from the bar, go back to the tool used before it. */
   eraserReturns: boolean;
   eraserReach: EraserReach;
@@ -201,7 +203,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   developerMode: false,
   developerModeForced: false,
   themeId: "",
-  aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow" }, pageLimit: 8 },
+  aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, assistant: "codex", claudePath: null, claudeModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow", blocks: "ask", pageText: "ask", newPages: "ask", cells: "ask", search: "allow" }, pageLimit: 8 },
   uiLanguage: "en",
   inlineTextFont: "",
   penPresets: [
@@ -257,6 +259,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   touchHistory: true,
   lassoTargets: { ...DEFAULT_LASSO_TARGETS },
   penSideButton: "eraser",
+  handwritingIndex: "on",
   eraserReturns: true,
   eraserReach: "everything",
   eraserMode: "stroke",
@@ -367,6 +370,8 @@ export async function loadSettings(tauriAvailable: boolean): Promise<AppSettings
     aiHelper.permissions = { ...DEFAULT_SETTINGS.aiHelper.permissions, ...loaded.aiHelper?.permissions };
     // Null is the Goodtype Luna default; preserve every nonblank explicit choice.
     if (!aiHelper.codexModel?.trim()) aiHelper.codexModel = null;
+    if (!aiHelper.claudeModel?.trim()) aiHelper.claudeModel = null;
+    if (aiHelper.assistant !== "claude") aiHelper.assistant = "codex";
     aiHelper.pageLimit = clampPageLimit(aiHelper.pageLimit);
     return { ...loaded, aiHelper };
   } catch {
@@ -400,8 +405,12 @@ export type SearchHit = {
   pageId: string;
   pageNumber: number;
   objectId: string;
+  /** What matched; PDF background text has no kind from the store and is marked by `pdf`. */
+  kind?: "pageText" | "block" | "handwriting";
   excerpt: string;
-  /** Set for a match in the text of a PDF background, which has no object to select. */
+  /** Handwriting match boxes from the store, in page fractions. */
+  boxes?: PdfMatchBox[];
+  /** Highlight for a match with no object to select: PDF background text or handwriting. */
   pdf?: PdfMatch;
 };
 

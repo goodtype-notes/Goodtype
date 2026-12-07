@@ -199,6 +199,22 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
         },
       },
       {
+        id: "handwritingIndex",
+        label: t("workspace.handwritingIndex"),
+        hint: t("workspace.handwritingIndexHint"),
+        keywords: [t("settingsSearch.handwritingIndex")],
+        control: {
+          kind: "choice",
+          options: [
+            { value: "on", label: t("workspace.handwritingIndexOn") },
+            { value: "plugged", label: t("workspace.handwritingIndexPlugged"), hint: t("workspace.handwritingIndexPluggedHint") },
+            { value: "off", label: t("workspace.handwritingIndexOff") },
+          ],
+          read: (settings) => settings.handwritingIndex,
+          write: (settings, value) => ({ ...settings, handwritingIndex: value as AppSettings["handwritingIndex"] }),
+        },
+      },
+      {
         id: "penSideButton",
         label: t("workspace.penSideButton"),
         hint: t("workspace.holdTheButtonOnTheBarrelWhile"),
@@ -418,6 +434,17 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
           return { value, label: t(`helper.permission${word}`), hint: t(`helper.permission${word}Hint`) };
         }), read: (s: AppSettings) => s.aiHelper.permissions[key], write: (s: AppSettings, value: string) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, [key]: value as HelperPermission } } }) } };
       }),
+      ...(["blocks", "pageText", "newPages", "cells"] as const).map(key => {
+        const name = ({ blocks: "Blocks", pageText: "PageText", newPages: "NewPages", cells: "Cells" } as const)[key];
+        return { id: `helperChange${name}`, label: t(`helper.change${name}`), hint: t(`helper.change${name}Hint`), control: { kind: "choice" as const, options: [
+          { value: "ask", label: t("helper.changeReview"), hint: t("helper.changeReviewHint") },
+          { value: "never", label: t("helper.changeOff"), hint: t("helper.changeOffHint") },
+        ], read: (s: AppSettings) => s.aiHelper.permissions[key], write: (s: AppSettings, value: string) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, [key]: value as HelperPermission } } }) } };
+      }),
+      { id: "helperSearch", label: t("helper.search_pages"), hint: t("helper.search_pagesHint"), control: { kind: "choice", options: [
+        { value: "allow", label: t("helper.permissionAllow"), hint: t("helper.search_pagesAllowHint") },
+        { value: "never", label: t("helper.changeOff"), hint: t("helper.search_pagesOffHint") },
+      ], read: s => s.aiHelper.permissions.search, write: (s, value) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, search: value as HelperPermission } } }) } },
     ],
   },
 ];

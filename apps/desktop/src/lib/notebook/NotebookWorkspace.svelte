@@ -99,6 +99,8 @@
   import ConflictDialog from "../workspace/ConflictDialog.svelte";
   import RecoveryDialog from "../workspace/RecoveryDialog.svelte";
   import SearchOverlay from "../workspace/SearchOverlay.svelte";
+  import { createHandwritingIndexer } from "./handwritingIndexer";
+  import { indexHandwriting } from "../ipc/notebook";
   import ShapePanel from "../workspace/addons/ShapePanel.svelte";
   import PackShapePreview from "../workspace/addons/PackShapePreview.svelte";
   import { applyTheme, contentPacks, installedThemes, packText, shapeLibraries, type ContentPack, type PackShape, type ShapeChoice } from "../workspace/addons/content";
@@ -180,11 +182,18 @@
     if (!aiPanelOpen || !snapshot) return;
     helperPages = untrack(() => helperPages.map(p => p.id === snapshot.page.id && p.root === root ? { ...p, snapshot } : p));
   });
+  /** The toolbar button: opens the panel, starting a chat on the active page when none is open. */
+  function toggleAiPanel() {
+    if (aiPanelOpen) { aiPanelOpen = false; return; }
+    // The button stays while AI is on; a helper that failed to start says why instead of vanishing.
+    if (!$helper?.enabled || !$helper.listening) { session.status = notice("codex.helper_unavailable"); return; }
+    if (!codexSelection && $codexStatus?.available && !session.pageInputLocked) askAboutPage();
+    aiPanelOpen = true;
+  }
   /** Opens the assistant with the active page attached; a Python page shares its cells. */
   function askAboutPage() {
     region = null;
     editorEntry = undefined;
-    if (!session.activeCalculation && session.activeBackground.kind !== "pdf" && !session.activeSnapshot?.page.objects.some(o => o.type === "pdf_material") && !session.strokes.length && !session.images.length && !session.shapes.length && !session.typstBlocks.length && !withPagePreset(session.pageTypst?.source ?? "", null).trim()) { session.status = notice("helper.emptyPageAsk"); return; }
     const pageId = session.activePageId;
     codexSelection = { share: { root: session.root, pageId, objectIds: [], strokeIds: [], cropPt: { x: 0, y: 0, width: session.activeGeometry.widthPt, height: session.activeGeometry.heightPt }, sessionIds: null }, anchor: { left: 0, top: 0 } };
     summaryDraft = { pageId, prompt: "", version: (summaryDraft?.version ?? 0) + 1 };
@@ -202,6 +211,26 @@
   let aiPanelOpen = $state(false);
   let aiWaiting = $state(false);
   $effect(() => { if (!settings.aiHelper.enabled) { aiPanelOpen = false; activityOpen = false; codexSelection = null; } });
+  // Background handwriting recognition for search (ADR 0056): one paced indexer per open
+  // notebook, held off by any input, so recognition never competes with the pen.
+  $effect(() => {
+    const root = session.root;
+    if (!root || !tauriAvailable || settings.handwritingIndex === "off") return;
+    const pluggedOnly = settings.handwritingIndex === "plugged";
+    const indexer = createHandwritingIndexer({
+      step: (prefer) => indexHandwriting(root, prefer, pluggedOnly),
+      preferredPage: () => untrack(() => session.activePageId) || null,
+      enabled: () => session.root === root,
+    });
+    const input = () => indexer.input();
+    const listen = { capture: true, passive: true };
+    for (const type of ["pointerdown", "pointerup", "keydown"]) window.addEventListener(type, input, listen);
+    indexer.start();
+    return () => {
+      indexer.stop();
+      for (const type of ["pointerdown", "pointerup", "keydown"]) window.removeEventListener(type, input, listen);
+    };
+  });
   function helperError() { session.status = notice("helper.error"); }
   let codexSelection = $state<{ share: SharePayload; anchor: { left: number; top: number } } | null>(null);
   $effect(() => {
@@ -1616,7 +1645,6 @@
         // the page count in the status bar; search, saving and closing live in the header, the
         // status bar and the tab.
         entries: [
-          ...($helper?.enabled ? [{ kind: "action" as const, id: "ask-ai", icon: "M5 5h14v10H10l-5 4Z", label: $t("helper.askAboutPage"), onSelect: $codexStatus?.available ? askAboutPage : explainAISetup }] : []),
           ...(entries("insert-form").length && !session.activeSnapshot?.page.calculation ? [{
             kind: "action" as const, id: "addon-insert", label: $t("addons.contributions.insertTitle"),
             icon: "M12 5v14M5 12h14",
@@ -2848,13 +2876,13 @@
       <button class="icon-button" class:active={sideEditorOpen} type="button" aria-label={$t("workspace.pageTextAndTypstSourceView")} aria-pressed={sideEditorOpen} title={$t("workspace.editorViewCtrlShiftE")} onclick={toggleSideEditor}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"></rect><path d="M10 4.5v15"></path></svg>
       </button>
-      {#if settings.aiHelper.enabled && $helper?.enabled}
-        <!-- The AI panel's one way in and back: a toggle beside the other panel toggles, shown only when
-             the helper is really running (the same test the panel uses), with a dot while a
+      {#if settings.aiHelper.enabled}
+        <!-- The AI panel's one way in and back: a toggle beside the other panel toggles, shown while AI
+             helpers are on. If the helper is not running, a click says why. A dot shows while a
              conversation or an unreviewed proposal waits behind it. -->
         <button class="icon-button ai-toggle" class:active={aiPanelOpen} type="button" data-preserve-selection
           aria-label={aiWaiting && !aiPanelOpen ? $t("codex.panelWaiting") : $t("codex.panelTitle")}
-          aria-pressed={aiPanelOpen} title={$t("codex.panelTitle")} onclick={() => (aiPanelOpen = !aiPanelOpen)}>
+          aria-pressed={aiPanelOpen} title={$t("codex.panelTitle")} onclick={toggleAiPanel}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H10l-5 4Z"></path></svg>
           {#if aiWaiting && !aiPanelOpen}<span class="waiting-dot" aria-hidden="true"></span>{/if}
         </button>
@@ -3007,6 +3035,7 @@
                     activate={() => session.activatePage(entry.id)} openSide={() => void openSideEditor()} />
                 {:else if active || entry.snapshot}
                   <PageSurface
+                    pageId={entry.id}
                     zooming={navigation.zooming}
                     blocks={active ? activeBlockViews : blockViewsFromSnapshot(entry.snapshot!)}
                     pageTypst={active

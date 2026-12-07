@@ -3,6 +3,7 @@ import type { TextItem, TextStyle } from "pdfjs-dist/types/src/display/api";
 
 import type { PdfBackgroundPage, PdfMatchBox, SearchHit } from "../settings";
 import { pdfDocument } from "./document";
+import { listPdfBackgroundPages } from "../ipc/notebook";
 
 const CONTEXT = 40;
 /** Enough to step through; a one-letter query would otherwise list a whole script. */
@@ -22,6 +23,17 @@ const texts = new WeakMap<PDFDocumentProxy, Map<number, Promise<PageText>>>();
 
 export function pdfPageKey(root: string, sourcePath: string, page: number): string {
   return `${root}\0${sourcePath}\0${page}`;
+}
+
+/** The highlight key for recognized handwriting on a notebook page. */
+export function inkPageKey(root: string, pageId: string): string {
+  return `${root}\0ink\0${pageId}`;
+}
+
+/** Give a store hit on recognized handwriting the same highlight a PDF text match has. */
+export function withInkHighlight(root: string, hit: SearchHit): SearchHit {
+  if (hit.kind !== "handwriting" || !hit.boxes?.length) return hit;
+  return { ...hit, pdf: { id: `${hit.pageId}:${hit.objectId}`, key: inkPageKey(root, hit.pageId), boxes: hit.boxes } };
 }
 
 async function extract(document: PDFDocumentProxy, number: number): Promise<PageText> {
@@ -105,6 +117,23 @@ function matchBoxes({ origins, items, styles, viewport }: PageText, start: numbe
     const y = Math.min(...vertical);
     return { x, y, width: Math.max(...horizontal) - x, height: Math.max(...vertical) - y };
   });
+}
+
+/**
+ * The one PDF text search: the search box and the assistant's `search` both call it. Lists the
+ * notebook's PDF-backed pages, then searches them; `onStart` reports whether any exist.
+ */
+export async function searchPdfText(
+  root: string,
+  query: string,
+  current: () => boolean,
+  onHits: (hits: SearchHit[]) => void,
+  onStart?: (hasPdf: boolean) => void,
+): Promise<{ unreadable: number; truncated: boolean }> {
+  const pages = await listPdfBackgroundPages(root);
+  if (!current()) return { unreadable: 0, truncated: false };
+  onStart?.(pages.length > 0);
+  return searchPdfBackgrounds(root, pages, query, current, onHits);
 }
 
 /**

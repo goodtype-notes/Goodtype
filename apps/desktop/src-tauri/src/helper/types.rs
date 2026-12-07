@@ -35,6 +35,13 @@ pub struct HelperPermissions {
     pub pages: Permission,
     pub presets: Permission,
     pub page_names: Permission,
+    /// Change categories: `Ask` means a reviewed proposal, `Never` refuses the tool.
+    pub blocks: Permission,
+    pub page_text: Permission,
+    pub new_pages: Permission,
+    pub cells: Permission,
+    /// `Allow` lets `search` name other pages that match (number and location, never their text).
+    pub search: Permission,
 }
 impl Default for HelperPermissions {
     fn default() -> Self {
@@ -42,8 +49,20 @@ impl Default for HelperPermissions {
             pages: Permission::Ask,
             presets: Permission::Ask,
             page_names: Permission::Allow,
+            blocks: Permission::Ask,
+            page_text: Permission::Ask,
+            new_pages: Permission::Ask,
+            cells: Permission::Ask,
+            search: Permission::Allow,
         }
     }
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum Assistant {
+    #[default]
+    Codex,
+    Claude,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -53,6 +72,10 @@ pub struct HelperSettings {
     pub web_search: bool,
     pub codex_path: Option<String>,
     pub codex_model: Option<String>,
+    /// The in-app assistant used for new conversations.
+    pub assistant: Assistant,
+    pub claude_path: Option<String>,
+    pub claude_model: Option<String>,
     pub allowed_mcp_servers: Vec<String>,
     pub permissions: HelperPermissions,
     /// Most pages one request may hand over, attached or asked for. Clamped by `page_limit()`.
@@ -73,6 +96,9 @@ impl Default for HelperSettings {
             web_search: true,
             codex_path: None,
             codex_model: None,
+            assistant: Assistant::Codex,
+            claude_path: None,
+            claude_model: None,
             allowed_mcp_servers: Vec::new(),
             permissions: HelperPermissions::default(),
             page_limit: 8,
@@ -142,6 +168,7 @@ pub struct HelperStatus {
     pub relay_problem: Option<UiProblem>,
     pub skill_path: Option<String>,
     pub usage: Usage,
+    pub assistant: Assistant,
     pub sessions: Vec<SessionInfo>,
     pub share: Option<ShareInfo>,
 }
@@ -153,6 +180,22 @@ pub struct ContextReply {
     pub root: Option<String>,
     pub page_id: Option<String>,
     pub edit_generation: Option<u64>,
+}
+/// The app's answer to a PDF text search: the same pdf.js search the search box runs.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PdfSearchReply {
+    pub request_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub hits: Vec<PdfSearchHit>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PdfSearchHit {
+    pub page_id: String,
+    pub page_number: usize,
+    pub excerpt: String,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,10 +229,21 @@ pub struct UiProblem {
     pub params: std::collections::HashMap<String, String>,
 }
 
+/// What the user allows for one request: answers only, or reviewed proposals too.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestMode {
+    Ask,
+    #[default]
+    Propose,
+}
+
 /// Ephemeral draft intent. No field is canonical notebook data.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestContextIntent {
+    #[serde(default)]
+    pub mode: RequestMode,
     #[serde(default)]
     pub share_page_names: bool,
     #[serde(default)]
@@ -216,6 +270,7 @@ pub struct CapturedPage {
 /// Installed only in the admitted session; snapshots and dependency bytes never persist.
 #[derive(Clone)]
 pub struct CapturedRequestGrant {
+    pub mode: RequestMode,
     pub share_page_names: bool,
     /// Python cells by page id: attached Python pages and an explicit cell selection alike.
     pub cells: std::collections::BTreeMap<String, super::cells::CapturedCells>,

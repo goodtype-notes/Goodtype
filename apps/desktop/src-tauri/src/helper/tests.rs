@@ -568,6 +568,7 @@ mod request_grants {
         }
         fn intent(&self, pages: &[usize]) -> RequestContextIntent {
             RequestContextIntent {
+                mode: Default::default(),
                 share_page_names: false,
                 cells: None,
                 destination: RequestDestination {
@@ -2291,6 +2292,21 @@ mod request_grants {
             .to_string();
         assert!(search.contains("SOURCE_2"));
         assert!(!search.contains("SOURCE_1"));
+        assert!(search.contains("elsewhere") && search.contains(&f.pages[1]));
+        f.bridge
+            .helper
+            .inner
+            .lock()
+            .unwrap()
+            .settings
+            .permissions
+            .search = crate::helper::types::Permission::Never;
+        let off = f
+            .call("search", json!({"query":"SOURCE"}))
+            .await
+            .unwrap()
+            .to_string();
+        assert!(off.contains("SOURCE_2") && !off.contains("elsewhere"));
         assert!(f.call("render", json!({"page":f.pages[1]})).await.is_err());
         assert!(
             f.call(

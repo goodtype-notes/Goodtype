@@ -2,17 +2,20 @@
   import { helper } from "./state";
   import { helperInstallRelay } from "../ipc/helper";
   import { t, notice, renderMessage, type UiText } from "../i18n";
+  import { assistantNames } from "./codex";
   let status = $state<UiText>("");
-  let command = $derived($helper?.relayPath ? `codex mcp add goodtype -- "${$helper.relayPath}"` : "");
+  const claude = $derived($helper?.assistant === "claude");
+  // Claude Code adds servers to the current project unless told otherwise; Goodtype is per user.
+  let command = $derived($helper?.relayPath ? claude ? `claude mcp add --scope user goodtype -- "${$helper.relayPath}"` : `codex mcp add goodtype -- "${$helper.relayPath}"` : "");
   async function copy() { try { await navigator.clipboard.writeText(command); status = notice("helper.copied"); } catch { status = notice("helper.error"); } }
   async function retry() { try { helper.set(await helperInstallRelay()); } catch { status = notice("helper.error"); } }
 </script>
 <details>
   <summary>{$t("helper.terminalSetup")}</summary>
-  <section aria-label={$t("helper.setup")}>
+  <section aria-label={$t("helper.setup", assistantNames($helper?.assistant))}>
   <p>{$helper?.listening ? $t("helper.listening", { count: $helper.sessions.length }) : $t("helper.off")}</p>
   {#if command}<code>{command}</code><button type="button" onclick={copy}>{$t("helper.copy")}</button>{/if}
-  {#if $helper?.skillPath}<p>{$t("helper.skill", { path: $helper.skillPath })}</p>{/if}
+  {#if $helper?.skillPath}<p>{$t(claude ? "helper.skillClaude" : "helper.skill", { path: $helper.skillPath })}</p>{/if}
   {#if $helper?.relayProblem}<p>{$t(`helper.${$helper.relayProblem.code}`)}</p><button type="button" onclick={retry}>{$t("helper.retry")}</button>{/if}
   {#if status}<p role="status">{renderMessage(status, $t)}</p>{/if}
 </section>

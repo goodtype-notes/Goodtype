@@ -2,11 +2,13 @@
   import { focusPrompt, type EditorFocus } from "./editorEntry";
   import type { Snippet } from "svelte";
   import { t, formatNumber } from "../i18n";
-  import type { CodexStatus } from "../ipc/helper";
-  import { canSend, composerKey, PROMPT_LIMIT } from "./codex";
-  let { regionContext = false, blockContext = false, cellContext = false, focus = null, status, count, model = $bindable(null), webSearch = $bindable(true), busy = false, followUp = false, thumbnail, selectionLabel, context, disclosure, initialPrompt = "", focusVersion = 0, promptVersion = 0, details = "", running = false, stopping = false, ending = false, onStop, onEnd, onSend, onClose }:
-    { regionContext?: boolean; blockContext?: boolean; cellContext?: boolean; focus?: EditorFocus | null; status: CodexStatus; count: number; model?: string | null; webSearch?: boolean; busy?: boolean; followUp?: boolean; thumbnail?: Snippet; selectionLabel?: string; context?: Snippet; disclosure?: string; initialPrompt?: string; focusVersion?: number; promptVersion?: number; details?: string; running?: boolean; stopping?: boolean; ending?: boolean; onStop?: () => void; onEnd?: () => void; onSend: (prompt: string) => Promise<boolean>; onClose: () => void } = $props();
+  import type { CodexStatus, RequestMode } from "../ipc/helper";
+  import { assistantNames, canSend, composerKey, PROMPT_LIMIT } from "./codex";
+  let { regionContext = false, blockContext = false, cellContext = false, focus = null, status, count, model = $bindable(null), webSearch = $bindable(true), mode = $bindable("propose"), busy = false, followUp = false, thumbnail, selectionLabel, context, disclosure, initialPrompt = "", focusVersion = 0, promptVersion = 0, details = "", running = false, stopping = false, ending = false, onStop, onEnd, onSend, onClose }:
+    { regionContext?: boolean; blockContext?: boolean; cellContext?: boolean; focus?: EditorFocus | null; status: CodexStatus; count: number; model?: string | null; webSearch?: boolean; mode?: RequestMode; busy?: boolean; followUp?: boolean; thumbnail?: Snippet; selectionLabel?: string; context?: Snippet; disclosure?: string; initialPrompt?: string; focusVersion?: number; promptVersion?: number; details?: string; running?: boolean; stopping?: boolean; ending?: boolean; onStop?: () => void; onEnd?: () => void; onSend: (prompt: string) => Promise<boolean>; onClose: () => void } = $props();
   const id = $props.id();
+  const names = $derived(assistantNames(status.assistant));
+  const claude = $derived(status.assistant === "claude");
   let prompt = $state("");
   let form = $state<HTMLFormElement>();
   let input = $state<HTMLTextAreaElement>();
@@ -33,13 +35,16 @@
   {#if context}{@render context()}{/if}
   </div>
   <div class="prompt-box">
-    <textarea bind:this={input} class:followup={followUp} aria-label={$t(followUp ? "codex.followUp" : "codex.prompt")} rows={followUp ? 2 : 3} maxlength={promptBudget} bind:value={prompt}
+    <textarea bind:this={input} class:followup={followUp} aria-label={$t(followUp ? "codex.followUp" : "codex.prompt", names)} rows={followUp ? 2 : 3} maxlength={promptBudget} bind:value={prompt}
       placeholder={$t(followUp ? "codex.followUpHint" : cellContext ? "codex.promptCells" : blockContext ? "codex.promptBlock" : regionContext ? "codex.promptRegion" : "codex.promptHint")}
-      onkeydown={event => { if (event.key !== "Escape") composerKey(event, send, onClose); }}></textarea>
+      onkeydown={event => { if (event.key === "Tab" && event.shiftKey) { event.preventDefault(); mode = mode === "ask" ? "propose" : "ask"; return; } if (event.key !== "Escape") composerKey(event, send, onClose); }}></textarea>
     <div class="input-actions">
+      <button class="mode" type="button" class:ask={mode === "ask"} disabled={busy} title={$t(mode === "ask" ? "codex.modeAskHint" : "codex.modeProposeHint")} aria-label={$t("codex.modeLabel", { mode: $t(mode === "ask" ? "codex.modeAsk" : "codex.modePropose") })} onclick={() => mode = mode === "ask" ? "propose" : "ask"}>
+        {#if mode === "ask"}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H10l-5 4Z" /></svg>{:else}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16Z" /></svg>{/if}{$t(mode === "ask" ? "codex.modeAsk" : "codex.modePropose")}
+      </button>
       <label class="select-shell"><span class="sr-only">{$t("codex.model")}</span>
-        <select bind:value={model} disabled={busy || followUp} title={followUp ? $t("codex.fixedOptions") : model ? status.models.find(item => item.id === model)?.label : $t("codex.defaultModelDescription")}>
-          <option value={null}>{$t("codex.defaultModel")}</option>
+        <select bind:value={model} disabled={busy || followUp} title={followUp ? $t("codex.fixedOptions") : model ? status.models.find(item => item.id === model)?.label : $t(claude ? "codex.defaultModelDescriptionClaude" : "codex.defaultModelDescription")}>
+          <option value={null}>{$t(claude ? "codex.defaultModelClaude" : "codex.defaultModel")}</option>
           {#each status.models as item (item.id)}<option value={item.id}>{item.label}</option>{/each}
         </select><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5" /></svg>
       </label>
@@ -58,7 +63,7 @@
     {#if prompt.length}<small>{$t("codex.limit", { length: formatNumber(prompt.length) })}</small>{/if}
     {#if onEnd}<button class="end" type="button" title={$t("proposal.lifetime")} disabled={ending} onclick={onEnd}>{$t("codex.endConversation")}</button>{/if}
   </div>
-  <div id={id + "-details"} class="details" popover="auto"><p>{$t("codex.experimentalHint")}</p><p>{details} {$t("codex.disclosure")}</p><p>{$t("codex.packageDownloads")}</p></div>
+  <div id={id + "-details"} class="details" popover="auto"><p>{$t("codex.experimentalHint", names)}</p><p>{details} {$t("codex.disclosure", names)}</p><p>{$t("codex.packageDownloads")}</p></div>
 </form>
 <style>
   .context-block { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 2px; margin: -2px; }
@@ -91,6 +96,9 @@
   .web:has(input:checked) { border-color: var(--accent-edge); background: var(--accent-fill); color: var(--text); }
   .web input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
   .web:has(input:focus-visible) { outline: 2px solid var(--blueprint-light); outline-offset: 2px; }
+  .mode { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: var(--control); padding: 0 10px; border: 1px solid var(--accent-edge); border-radius: var(--radius); background: var(--accent-fill); color: var(--text); font-size: var(--text-sm); }
+  .mode.ask { border-color: var(--edge); background: transparent; color: var(--muted); }
+  .mode:hover:not(:disabled) { border-color: var(--edge-strong); color: var(--text); }
   .primary { display: inline-flex; align-items: center; justify-content: center; flex: none; gap: 6px; min-height: var(--control); margin-left: auto; padding: 0 16px; border: 0; border-radius: var(--radius); background: var(--blueprint); color: var(--on-accent); font-size: var(--text-md); font-weight: 600; }
   .primary:hover:not(:disabled) { background: var(--blueprint-hover); }
   button:disabled, select:disabled, .web:has(input:disabled) { opacity: var(--disabled); cursor: not-allowed; }

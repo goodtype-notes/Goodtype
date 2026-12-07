@@ -17,6 +17,10 @@ pub const SHARED_STYLE: &str = "style.typ";
 pub const PAGES_DIR: &str = "pages";
 pub const INK_DIR: &str = "ink";
 
+/// Recognized handwriting (ADR 0056): derived, human-readable JSON per page. Never canonical and
+/// never fingerprinted; deleting the directory loses nothing that cannot be rebuilt.
+pub const RECOGNITION_DIR: &str = "recognition";
+
 /// Store-owned state that is not part of the document.
 pub const INTERNAL_DIR: &str = ".goodtype";
 pub const PENDING_TRANSACTION: &str = ".goodtype/pending-transaction.bin";
@@ -29,6 +33,10 @@ pub fn page_id(number: usize) -> String {
 
 pub fn page_path(page_id: &str) -> String {
     format!("{PAGES_DIR}/{page_id}.json")
+}
+
+pub fn recognition_path(page_id: &str) -> String {
+    format!("{RECOGNITION_DIR}/{page_id}.json")
 }
 
 pub fn ink_layer_id(page_id: &str, number: usize) -> String {

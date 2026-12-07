@@ -42,7 +42,7 @@ export function captureHelperIntent(intent: import("../ipc/helper").RequestConte
 
 /** Version comparison prevents an intervening attachment edit being hidden by A ? B ? A. */
 export function sameHelperIntent(a: import("../ipc/helper").RequestContextIntent, b: import("../ipc/helper").RequestContextIntent) {
-  return JSON.stringify(a.cells ?? null) === JSON.stringify(b.cells ?? null) && a.sharePageNames === b.sharePageNames && a.intentVersion === b.intentVersion
+  return JSON.stringify(a.cells ?? null) === JSON.stringify(b.cells ?? null) && a.sharePageNames === b.sharePageNames && (a.mode ?? "propose") === (b.mode ?? "propose") && a.intentVersion === b.intentVersion
     && a.destination.root === b.destination.root && a.destination.pageId === b.destination.pageId
     && a.presets === b.presets
     && a.pageIds.length === b.pageIds.length && a.pageIds.every((id, i) => id === b.pageIds[i])

@@ -5,27 +5,32 @@
     type HelperJob, type SharePayload, type CodexStatus, type CodexRunEvent, type CodexToolEvent, type Proposal } from "../ipc/helper";
   import type { AppSettings } from "../settings";
   import { contextReply, type ContextSession } from "./context";
-  import { canSend, codexProblem } from "./codex";
+  import { assistantNames, canSend, codexProblem, mentionedPages } from "./codex";
   import { matchesScope } from "./scope";
   import { sendProposalRevision } from "./proposal";
   import { captureHelperIntent, sameHelperIntent } from "./selection";
   import PageAttachments, { type AttachmentPage } from "./PageAttachments.svelte";
-  import type { RequestContextIntent } from "../ipc/helper";
+  import type { RequestContextIntent, RequestMode } from "../ipc/helper";
   import CodexComposer from "./CodexComposer.svelte";
   import SourceReferences from "./SourceReferences.svelte";
   import CodexRunPanel from "./CodexRunPanel.svelte";
   import { validateCellContext, cellsAbove, type CellEntry } from "../calculation/cellIntent";
   let { cellEntry, entry, share, pages = [], summary, status, defaults, session, thumbnail, review, selectionLabel, active = true, cropVersion = 0, needsPixels = false, onHide, onClose }:
-    { cellEntry?: CellEntry; entry?: { focus: import("./editorEntry").EditorFocus | null; pageId?: string; version: number }; share: SharePayload; pages?: AttachmentPage[]; summary?: { pageId: string; prompt: string; version: number }; status: CodexStatus; review?: Snippet<[((proposal: Proposal, text: string) => Promise<void>) | undefined, boolean]>; onHide: () => void;
+    { cellEntry?: CellEntry; entry?: { focus: import("./editorEntry").EditorFocus | null; pageId?: string; version: number }; share: SharePayload; pages?: AttachmentPage[]; summary?: { pageId: string; prompt: string; version: number }; status: CodexStatus; review?: Snippet<[((proposal: Proposal, text: string) => Promise<void>) | undefined, boolean, import("./proposal").ReviewSlot | undefined]>; onHide: () => void;
       active?: boolean; cropVersion?: number; needsPixels?: boolean; thumbnail?: Snippet; selectionLabel?: string; defaults: AppSettings["aiHelper"]; session: ContextSession & { readonly pageInputLocked?: boolean; navigateToHelperSource?:(pageId:string,objectId?:string)=>Promise<void> }; onClose: () => void } = $props();
   let allowImages = $state(false);
   $effect(() => { if (!active) allowImages = false; });
-  let model = $state<string | null>(untrack(() => defaults.codexModel)), webSearch = $state(untrack(() => defaults.webSearch));
+  // A conversation keeps the assistant it started with, even if Settings change meanwhile.
+  const assistant = untrack(() => status.assistant);
+  let model = $state<string | null>(untrack(() => assistant === "claude" ? defaults.claudeModel : defaults.codexModel)), webSearch = $state(untrack(() => defaults.webSearch));
   let run = $state<CodexRunEvent | null>(null), text = $state(""), tools = $state<CodexToolEvent[]>([]);
   let jobs = $state<HelperJob[]>([]);
   async function cancelJob(id:string) { if (!run) return; try { await helperCancelJob(run.runId,id); } catch (problem) { error=codexProblem(problem); } }
   let lastPrompt = $state("");
   let history = $state<{ prompt: string; answer: string }[]>([]);
+  /// Which turn produced each proposal, so its row and receipt stay beside that answer.
+  let turnOf = $state<Record<string, number>>({});
+  const live = (status: string) => ["pending", "stale", "change_requested"].includes(status);
   let body = $state<HTMLDivElement>();
   let responseEnd = $state<HTMLDivElement>();
   let followOutput = true;
@@ -71,7 +76,7 @@
     if (root !== draftRoot) {
       const previous = draftRoot;
       scopeVersions.clear();
-      grantedPages=[]; history=[]; jobs=[];
+      grantedPages=[]; history=[]; jobs=[]; turnOf={};
       draftRoot = root; destinationPageId = share.pageId; pageIds = []; presets = false; grantedPresets = false; intentVersion = untrack(() => intentVersion) + 1;
       if (previous) void helperRevokeNotebook(previous).catch(problem => error = codexProblem(problem));
     }
@@ -79,15 +84,15 @@
   // "Ask AI about this page" adds the page to the tray like any attachment, Python pages included.
   $effect(() => { if (summary) { const id = summary.pageId; untrack(() => { if (!pageIds.includes(id) && pageIds.length < pageLimit) pageIds = [...pageIds, id]; if (!pages.find(p => p.id === id)?.calculation) destinationPageId = id; intentVersion++; }); } });
   let suggestionVersion = $state(0);
-  function suggest(key: "codex.suggestSummaryPrompt" | "codex.suggestExplainPrompt" | "codex.suggestCheckPrompt") { initialPrompt = $t(key); suggestionVersion++; }
   $effect(() => { const next = entry; if (next) untrack(() => { destinationPageId = next.pageId ?? share.pageId; pageIds = next.pageId ? [next.pageId] : []; initialPrompt = ""; intentVersion++; }); });
   let cells = $state<import("../ipc/helper").CellGrantIntent>();
   $effect(() => { cells = cellEntry?.grant; if (cellEntry) destinationPageId = cellEntry.pageId; intentVersion = untrack(() => intentVersion) + 1; });
   const pageLimit = $derived(defaults.pageLimit ?? 8);
   const pixelsOff = $derived(defaults.usage === "low" && (needsPixels || pageIds.some(id => { const page = pages.find(p => p.id === id)?.snapshot; return page && helperSelectionNeedsPixels([...page.page.objects.map(o => o.type), ...(page.inkLayers.some(l => l.strokes.length) ? ["ink_group"] : [])], page.page.background.kind === "pdf", false); })));
   function updateCells(next: typeof cells) { if (next?.cellIds.length) { try { validateCellContext(next); } catch { error = notice("helper.cell_grant_denied"); return; } } cells = next; intentVersion++; if (conversationId && requestId) void helperRevokeAttachment(conversationId, requestId, "@cells").catch(problem => error = codexProblem(problem)); }
+  let mode = $state<RequestMode>("propose");
   function intent(): RequestContextIntent {
-    return { sharePageNames, destination: { root: session.root, pageId: destinationPageId },
+    return { mode, sharePageNames, destination: { root: session.root, pageId: destinationPageId },
       // Removing every cell chip simply sends without cells; attached Python pages share theirs.
       cells: cells?.cellIds.length ? cells : undefined, selection: cellEntry || pages.some(page => page.id === share.pageId && page.calculation) ? null : share.root === session.root ? share : null,
       pageIds, presets, intentVersion: `${intentVersion}:${cropVersion}` };
@@ -141,6 +146,9 @@
   }
   async function send(prompt: string, retry = false) {
     if (!canSend(prompt, busy)) return false;
+    // `@12` in the prompt attaches page 12, within the page limit.
+    const mentioned = mentionedPages(prompt, pages).filter(id => !pageIds.includes(id));
+    if (mentioned.length) { pageIds = [...pageIds, ...mentioned].slice(0, pageLimit); intentVersion++; }
     const usageOverride = allowImages ? "balanced" as const : undefined;
     const captured = captureHelperIntent(intent());
     if (captured.cells) captured.cells = { ...captured.cells, cellIds: [...captured.cells.cellIds] };
@@ -159,7 +167,7 @@
       if (!sameHelperIntent(captured, intent())) {
         error = notice("codex.contextChanged"); return false;
       }
-      const result = await helperCodexRun({ prompt, intent: captured, model, webSearch, conversationId, ...(usageOverride ? { usageOverride } : {}) });
+      const result = await helperCodexRun({ prompt, intent: captured, model, webSearch, conversationId, assistant, ...(usageOverride ? { usageOverride } : {}) });
       conversationId = result.conversationId; requestId = result.requestId; grantedPages = [...new Set([...captured.pageIds,...(captured.selection ? [captured.selection.pageId] : [])])]; grantedPresets = captured.presets;
       if (captured.cells && JSON.stringify(captured.cells) !== JSON.stringify(cells)) {
         await helperRevokeAttachment(conversationId, requestId, "@cells"); info = notice("codex.removedContext");
@@ -238,6 +246,7 @@
               if (value.scope.kind === "page_names" && (!sharePageNames || value.root !== session.root)) void helperRevokeAttachment(value.conversationId, value.contextRequestId, "@page_names").catch(() => {});
             }
           }),
+          () => listenHelper("proposal", value => { if (run && !(value.id in turnOf) && value.root === session.root) turnOf = { ...turnOf, [value.id]: history.length }; }),
           () => listenHelper("codex-run", value => receive({ kind: "run", value })),
           () => listenHelper("codex-delta", value => receive({ kind: "delta", value })),
           () => listenHelper("codex-tool", value => receive({ kind: "tool", value })),
@@ -263,32 +272,27 @@
 
 <div class="codex-workspace" class:started={Boolean(run)}>
   <div class="body" class:empty={!run} bind:this={body} onscroll={trackScroll} role="region" aria-label={$t("codex.conversation")}>
-  {#each history as message}
+  {#each history as message, index}
     <p class="request">{message.prompt}</p>
     <div class="answer"><SourceReferences text={message.answer} canOpen={canOpenSource} onOpen={openSource}/></div>
+    {#if review}{@render review((proposal, text) => sendProposalRevision(proposal, text, send), busy, { filter: (p: Proposal) => turnOf[p.id] === index, last: false })}{/if}
   {/each}
   {#if run}
     <p class="request">{lastPrompt}</p>
     <CodexRunPanel {jobs} onCancelJob={cancelJob} {canOpenSource} onOpenSource={openSource} state={run.state} {text} {tools} problem={run.problem} {stopping} onStop={stop} onRetry={retryConnection} retryDisabled={busy} onClose={close} />
     <div bind:this={responseEnd} aria-hidden="true"></div>
   {:else}
-    <div class="intro-heading"><h3>{$t("codex.askHeading")}</h3></div>
-    <p class="intro">{$t(cellEntry ? "cellAI.hint" : intent().selection ? "codex.askHint" : "codex.pageOnlyHint")}</p>
-    <div class="suggestions" role="group" aria-label={$t("codex.suggestions")}>
-      <button type="button" onclick={() => suggest("codex.suggestSummaryPrompt")}>{$t("codex.suggestSummary")}</button>
-      <button type="button" onclick={() => suggest("codex.suggestExplainPrompt")}>{$t("codex.suggestExplain")}</button>
-      <button type="button" onclick={() => suggest("codex.suggestCheckPrompt")}>{$t("codex.suggestCheck")}</button>
-    </div>
+    <p class="intro">{$t(cellEntry ? "cellAI.hint" : "codex.emptyHint")}</p>
   {/if}
-  {#if review}{@render review((proposal, text) => sendProposalRevision(proposal, text, send), busy)}{/if}
+  {#if review}{@render review((proposal, text) => sendProposalRevision(proposal, text, send), busy, { filter: (p: Proposal) => p.id in turnOf ? turnOf[p.id] === history.length : live(p.status) && p.root === session.root, last: true })}{/if}
   {#if info}<p class="context-note" role="status">{renderMessage(info, $t)}</p>{/if}
   </div>
   <div class="composer">
   {#if error}<div class="error" role="alert"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3h.01"/></svg><p>{renderMessage(error, $t)}</p><button class="dismiss" type="button" aria-label={$t("codex.dismissError")} onclick={() => error = ""}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>{/if}
-  <CodexComposer regionContext={Boolean(intent().selection && !share.objectIds.length && !share.strokeIds.length)} blockContext={Boolean(entry)} cellContext={Boolean(cellEntry)} disclosure={$t("codex.handoffShort")} details={$t("codex.contextHandoff", { page: formatNumber(pages.find(page => page.id === destinationPageId)?.number ?? 0), assistant: "Codex", material: $t(cells ? "newPage.mixedMaterial" : presets ? "codex.materialWithPresets" : "codex.material") })} focus={cellEntry?.focus ?? entry?.focus ?? null} focusVersion={cellEntry?.version ?? entry?.version ?? summary?.version ?? 0} promptVersion={suggestionVersion} {initialPrompt} thumbnail={intent().selection ? thumbnail : undefined} {status} selectionLabel={intent().selection ? selectionLabel : undefined} count={intent().selection ? share.objectIds.length + share.strokeIds.length : 0}
-    bind:model bind:webSearch {busy} followUp={Boolean(run)} running={Boolean(run && !["done", "failed", "stopped"].includes(run.state))} {stopping} onStop={stop} onEnd={run ? close : undefined} ending={sending || closing} onSend={send} onClose={onHide}>
+  <CodexComposer regionContext={Boolean(intent().selection && !share.objectIds.length && !share.strokeIds.length)} blockContext={Boolean(entry)} cellContext={Boolean(cellEntry)} disclosure={$t("codex.handoffShort", assistantNames(assistant))} details={$t("codex.contextHandoff", { page: formatNumber(pages.find(page => page.id === destinationPageId)?.number ?? 0), assistant: assistantNames(assistant).assistant, material: $t(cells ? "newPage.mixedMaterial" : presets ? "codex.materialWithPresets" : "codex.material") })} focus={cellEntry?.focus ?? entry?.focus ?? null} focusVersion={cellEntry?.version ?? entry?.version ?? summary?.version ?? 0} promptVersion={suggestionVersion} {initialPrompt} thumbnail={intent().selection ? thumbnail : undefined} {status} selectionLabel={intent().selection ? selectionLabel : undefined} count={intent().selection ? share.objectIds.length + share.strokeIds.length : 0}
+    bind:model bind:webSearch bind:mode {busy} followUp={Boolean(run)} running={Boolean(run && !["done", "failed", "stopped"].includes(run.state))} {stopping} onStop={stop} onEnd={run ? close : undefined} ending={sending || closing} onSend={send} onClose={onHide}>
     {#snippet context()}
-      {#if pixelsOff}<div class="image-notice"><p class="context-note" role="status">{$t(allowImages ? "codex.imagesAllowed" : "codex.imagesOff")}</p>{#if !allowImages}<button type="button" disabled={busy} onclick={() => allowImages = true}>{$t("codex.allowImages")}</button>{/if}</div>{/if}
+      {#if pixelsOff}<div class="image-notice"><p class="context-note" role="status">{$t(allowImages ? "codex.imagesAllowed" : "codex.imagesOff", assistantNames(assistant))}</p>{#if !allowImages}<button type="button" disabled={busy} onclick={() => allowImages = true}>{$t("codex.allowImages")}</button>{/if}</div>{/if}
       {#if cellEntry}
         {#if !cells?.cellIds.length}<button type="button" onclick={() => updateCells(cellEntry?.grant)}>{$t("cellAI.attachActive")}</button>{/if}
         <div class="cell-chips">{#each cells?.cellIds ?? [] as id}<button type="button" aria-label={$t("cellAI.remove", { number: cellEntry.ordered.indexOf(id) + 1 })} onclick={() => updateCells(cells ? { ...cells, cellIds: cells.cellIds.filter(c => c !== id) } : undefined)}>{$t("calculation.cell", { number: cellEntry.ordered.indexOf(id) + 1 })}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>{/each}</div>
@@ -296,11 +300,6 @@
         <label class="presets-consent"><input type="checkbox" checked={cells?.includeOutputs ?? true} onchange={e => cells && updateCells({ ...cells, includeOutputs: e.currentTarget.checked })} />{$t("cellAI.outputs")}</label>
 
       {/if}
-      <label class="presets-consent">{$t("codex.destination")}
-        <select value={destinationPageId} disabled={busy} onchange={event => { destinationPageId = event.currentTarget.value; intentVersion++; }}>
-          {#each pages as page}<option value={page.id}>{$t("codex.pageAttachment", {page: page.number, title: page.title ?? ""})}</option>{/each}
-        </select>
-      </label>
       <fieldset>
       <PageAttachments {pages} selected={pageIds} currentPageId={share.pageId} onToggle={id => void togglePage(id)} />
       {#if presets}<button class="shared-chip" type="button" aria-label={$t("codex.removeShared", { item: $t("codex.presetsChip") })} title={$t("codex.removeShared", { item: $t("codex.presetsChip") })} onclick={() => void togglePresets(false)}>{$t("codex.presetsChip")}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>{/if}
@@ -313,9 +312,6 @@
 </div>
 
 <style>
-  .suggestions { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
-  .suggestions button { min-height: var(--control-dense); padding: 0 12px; border: 1px solid var(--edge); background: transparent; color: var(--text); font-size: var(--text-md); font-weight: 400; }
-  .suggestions button:hover:not(:disabled) { background: var(--wash); border-color: var(--edge-strong); }
   fieldset { display: contents; border: 0; padding: 0; margin: 0; min-width: 0; }
   .cells-above:hover:not(:disabled) { background: var(--wash); color: var(--text); }
   .cells-above { background: transparent; color: var(--muted); display: inline-flex; align-items: center; gap: 4px; font-weight: 400; justify-self: start; padding: 0 8px; min-height: var(--control-dense); font-size: var(--text-md); }
@@ -332,7 +328,6 @@
   .body.empty { flex: 0 1 auto; overflow: auto; padding-bottom: 0; }
   .composer { flex: none; padding: 12px 16px; border-top: 1px solid var(--edge-soft); background: var(--panel); }
   .codex-workspace:not(.started) .composer { border-top: 0; background: transparent; padding-top: 4px; }
-  h3 { margin: 0; font-size: var(--text-md); font-weight: 600; line-height: 1.25; }
   .intro { margin: 0 0 12px; color: var(--muted); font-size: var(--text-md); line-height: 1.5; }
   .request { margin: 0 0 12px; padding: 8px 12px; border-radius: var(--radius); background: var(--wash); overflow-wrap: anywhere; font-weight: 400; }
   .answer { margin-bottom: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400; line-height: 1.6; user-select: text; }
@@ -344,7 +339,6 @@
   .presets-consent input:focus-visible { outline: 2px solid var(--blueprint-light); outline-offset: 2px; }
   @media (pointer: coarse) { .presets-consent { min-height: var(--control-touch); } }
   .context-note { margin: 6px 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
-  .intro-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 6px; }
   .error { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; padding: 8px 12px; border-radius: var(--radius); background: var(--oxide-wash); color: var(--oxide-text); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; }
   .error p { margin: 0; flex: 1; }
   .error svg { width: var(--icon-dense); height: var(--icon-dense); flex: none; margin-top: 2px; fill: none; stroke: currentColor; stroke-width: var(--stroke-dense); stroke-linecap: round; }
