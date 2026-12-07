@@ -118,12 +118,7 @@ pub fn search_page_handwriting(
 
 /// Matches in a page's recognized handwriting, one per line. Stale recognition is skipped: the
 /// boxes would point at ink that has since moved or been erased.
-fn handwriting_hits(
-    root: &Path,
-    page: &Page,
-    page_number: usize,
-    needle: &str,
-) -> Vec<SearchHit> {
+fn handwriting_hits(root: &Path, page: &Page, page_number: usize, needle: &str) -> Vec<SearchHit> {
     let Some(recognition) = super::recognition::current_recognition(root, page) else {
         return Vec::new();
     };

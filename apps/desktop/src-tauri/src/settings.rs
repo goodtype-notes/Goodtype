@@ -590,7 +590,10 @@ fn sanitize(mut settings: AppSettings) -> AppSettings {
     ) {
         settings.pen_side_button = defaults.pen_side_button;
     }
-    if !matches!(settings.handwriting_index.as_str(), "on" | "plugged" | "off") {
+    if !matches!(
+        settings.handwriting_index.as_str(),
+        "on" | "plugged" | "off"
+    ) {
         settings.handwriting_index = defaults.handwriting_index;
     }
     if !matches!(settings.eraser_reach.as_str(), "everything" | "highlighter") {

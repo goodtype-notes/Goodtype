@@ -1,5 +1,6 @@
 <script lang="ts">
   import ProposalTray from "./ProposalTray.svelte";
+  import { searchPdfText } from "../pdf/search";
   import { retainSessionProposals } from "./proposal";
   import ProposalCard from "./ProposalCard.svelte";
   import ProposalList from "./ProposalList.svelte";
@@ -116,7 +117,7 @@
       // The assistant's PDF search runs the same search as the search box; Rust filters the hits.
       if (value.root !== session.root) { await helperPdfSearchReply({ requestId: value.requestId, status: "other_notebook", hits: [] }); return; }
       const hits: { pageId: string; pageNumber: number; excerpt: string }[] = [];
-      try { const { searchPdfText } = await import("../pdf/search"); await searchPdfText(value.root, value.query, () => hits.length < 500, found => hits.push(...found.map(h => ({ pageId: h.pageId, pageNumber: h.pageNumber, excerpt: h.excerpt })))); }
+      try { await searchPdfText(value.root, value.query, () => hits.length < 500, found => hits.push(...found.map(h => ({ pageId: h.pageId, pageNumber: h.pageNumber, excerpt: h.excerpt })))); }
       catch { await helperPdfSearchReply({ requestId: value.requestId, status: "failed", hits: [] }); return; }
       await helperPdfSearchReply({ requestId: value.requestId, status: "ok", hits: hits.slice(0, 500) });
     }); }));

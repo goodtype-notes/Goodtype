@@ -803,7 +803,9 @@ impl Bridge {
                     .map_err(|e| e.to_string())?
                     .unwrap_or_default();
                     for hit in found.into_iter().take(max_search - hits.len()) {
-                        hits.push(json!({"pageId":page,"in":"handwriting","quotedExcerpt":hit.excerpt}));
+                        hits.push(
+                            json!({"pageId":page,"in":"handwriting","quotedExcerpt":hit.excerpt}),
+                        );
                     }
                 }
                 if hits.len() >= max_search {

@@ -415,8 +415,7 @@ mod native {
     ) -> Result<(Vec<RecognizedLine>, Vec<RecognizedRegion>), String> {
         use std::collections::HashMap;
         use windows::UI::Input::Inking::Analysis::{
-            IInkAnalysisNode, InkAnalysisInkWord, InkAnalysisNodeKind,
-            InkAnalyzer,
+            IInkAnalysisNode, InkAnalysisInkWord, InkAnalysisNodeKind, InkAnalyzer,
         };
         use windows::core::Interface;
         let strokes = strokes.to_vec();
@@ -435,8 +434,7 @@ mod native {
                         Y: (MARGIN_DIP + (point[1] - top) * DIP_PER_PT) as f32,
                     })
                     .collect();
-                let native =
-                    builder.CreateStroke(&windows_collections::IIterable::from(points))?;
+                let native = builder.CreateStroke(&windows_collections::IIterable::from(points))?;
                 ids.insert(native.Id()?, stroke.id.clone());
                 analyzer.AddDataForStroke(&native)?;
             }
@@ -551,16 +549,22 @@ mod tests {
         let ink: Vec<_> = strokes
             .iter()
             .enumerate()
-            .map(|(index, points)| goodtype_core::storage::RecognitionStroke {
-                id: format!("stroke-{index}"),
-                points: points.clone(),
-            })
+            .map(
+                |(index, points)| goodtype_core::storage::RecognitionStroke {
+                    id: format!("stroke-{index}"),
+                    points: points.clone(),
+                },
+            )
             .collect();
         let (lines, _) = native::analyze(&ink).expect("ink analysis");
         eprintln!("analysis {lines:?}, language {:?}", native::language());
         let words = lines.iter().flat_map(|line| &line.words);
         assert!(words.clone().all(|word| !word.stroke_ids.is_empty()));
-        assert!(words.flat_map(|word| &word.stroke_ids).all(|id| id.starts_with("stroke-")));
+        assert!(
+            words
+                .flat_map(|word| &word.stroke_ids)
+                .all(|id| id.starts_with("stroke-"))
+        );
         let result = native::recognize_text(&strokes, None).expect("text recognition");
         eprintln!("recognizers {:?}, text {:?}", capabilities, result.text);
         assert!(!result.text.trim().is_empty());
@@ -608,7 +612,10 @@ mod tests {
         assert!(storage::stale_recognition_pages(&root).unwrap().is_empty());
         if let Ok(query) = std::env::var("GOODTYPE_INDEX_QUERY") {
             for hit in storage::search_notebook(&root, &query).unwrap() {
-                eprintln!("hit p{} {} {:?} {:?}", hit.page_number, hit.kind, hit.excerpt, hit.boxes);
+                eprintln!(
+                    "hit p{} {} {:?} {:?}",
+                    hit.page_number, hit.kind, hit.excerpt, hit.boxes
+                );
             }
         }
     }

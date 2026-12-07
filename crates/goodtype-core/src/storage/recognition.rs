@@ -104,7 +104,9 @@ fn file_digest(path: &Path) -> Result<[u8; 32], StorageError> {
     static DIGESTS: Mutex<Option<Digests>> = Mutex::new(None);
     let metadata = fs::metadata(path)?;
     let key = (metadata.len(), metadata.modified()?);
-    let mut digests = DIGESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut digests = DIGESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let digests = digests.get_or_insert_with(HashMap::new);
     if let Some((known, digest)) = digests.get(path)
         && *known == key
@@ -218,8 +220,11 @@ pub fn stale_recognition_pages(selected_root: &Path) -> Result<Vec<String>, Stor
 
 fn has_pen_ink(root: &Path, page: &Page) -> bool {
     page.ink_layers.iter().any(|layer| {
-        read_ink(root, &layer.path)
-            .is_ok_and(|ink| ink.strokes.iter().any(|stroke| stroke.tool == StrokeTool::Pen))
+        read_ink(root, &layer.path).is_ok_and(|ink| {
+            ink.strokes
+                .iter()
+                .any(|stroke| stroke.tool == StrokeTool::Pen)
+        })
     })
 }
 
@@ -282,7 +287,8 @@ fn rounded(mut recognition: InkRecognition) -> InkRecognition {
 
 fn validate_recognition(recognition: &InkRecognition) -> Result<(), StorageError> {
     let rect_ok = |rect: &[f64; 4]| {
-        rect.iter().all(|value| value.is_finite() && value.abs() <= 1.0e6)
+        rect.iter()
+            .all(|value| value.is_finite() && value.abs() <= 1.0e6)
             && rect[2] >= 0.0
             && rect[3] >= 0.0
     };
@@ -302,7 +308,12 @@ fn validate_recognition(recognition: &InkRecognition) -> Result<(), StorageError
                 .iter()
                 .all(|word| rect_ok(&word.rect) && text_ok(&word.text))
     });
-    if !lines_ok || !recognition.drawings.iter().all(|region| rect_ok(&region.rect)) {
+    if !lines_ok
+        || !recognition
+            .drawings
+            .iter()
+            .all(|region| rect_ok(&region.rect))
+    {
         return invalid("recognized text has an invalid box or oversized text");
     }
     Ok(())
@@ -330,7 +341,11 @@ pub(crate) fn line_match_rects(line: &RecognizedLine, needle: &str) -> Option<Ve
         .filter(|(_, (from, to))| *from < end && start < *to)
         .map(|(word, _)| word.rect)
         .collect();
-    Some(if rects.is_empty() { vec![line.rect] } else { rects })
+    Some(if rects.is_empty() {
+        vec![line.rect]
+    } else {
+        rects
+    })
 }
 
 #[cfg(test)]
