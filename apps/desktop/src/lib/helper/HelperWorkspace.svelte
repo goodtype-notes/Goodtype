@@ -9,7 +9,7 @@
   import { answerScope } from "./scope";
   import { helper, proposalPreview, proposalPreviewActions, codexStatus } from "./state";
   import { contextReply, type ContextSession } from "./context";
-  import { helperCodexStatus, helperStatus, helperActivity, helperContextReply, helperAnswerConnection, helperRevoke, listenHelper, type SessionInfo, type ScopeRequest, type ActivityEntry } from "../ipc/helper";
+  import { helperCodexStatus, helperStatus, helperActivity, helperContextReply, helperPdfSearchReply, helperAnswerConnection, helperRevoke, listenHelper, type SessionInfo, type ScopeRequest, type ActivityEntry } from "../ipc/helper";
   import { t, formatNumber, formatDate } from "../i18n";
   type Review = Snippet<[((proposal: Proposal, text: string) => Promise<void>) | undefined, boolean, ReviewSlot | undefined]>;
   let { session, pages = [], activityOpen = $bindable(false), panelOpen = $bindable(false), hasConversation = false, waiting = $bindable(false), conversation, available, onError }: { pages?: {id:string;number?:number;title?:string}[]; session: ContextSession & { readonly pageInputLocked?: boolean; readonly pageEntries?: {id:string}[]; insertHelperProposal:(p:Proposal)=>Promise<void>; goToPageNumber?: (number: number) => Promise<void> }; activityOpen?: boolean; panelOpen?: boolean; hasConversation?: boolean; waiting?: boolean; conversation?: Snippet<[Review]>; available: boolean; onError: () => void } = $props();
@@ -112,6 +112,14 @@
     void add(listenHelper("proposal", updateProposal));
     void run(async()=>{const found=await helperProposals();if(!disposed)proposals=found;});
     void add(listenHelper("activity", value => { if (activityOpen) entries = [value, ...entries].slice(0, 500); }));
+    void add(listenHelper("pdf-search-request", value => { void run(async () => {
+      // The assistant's PDF search runs the same search as the search box; Rust filters the hits.
+      if (value.root !== session.root) { await helperPdfSearchReply({ requestId: value.requestId, status: "other_notebook", hits: [] }); return; }
+      const hits: { pageId: string; pageNumber: number; excerpt: string }[] = [];
+      try { const { searchPdfText } = await import("../pdf/search"); await searchPdfText(value.root, value.query, () => hits.length < 500, found => hits.push(...found.map(h => ({ pageId: h.pageId, pageNumber: h.pageNumber, excerpt: h.excerpt })))); }
+      catch { await helperPdfSearchReply({ requestId: value.requestId, status: "failed", hits: [] }); return; }
+      await helperPdfSearchReply({ requestId: value.requestId, status: "ok", hits: hits.slice(0, 500) });
+    }); }));
     void add(listenHelper("context-request", value => { void run(async () => { await helperContextReply(await contextReply(value.requestId, () => session, () => activePointers.size > 0 || Boolean(session.pageInputLocked))); }); }));
     void run(async () => { const value = await helperStatus(); if (!disposed) { helper.set(value); connections = value.sessions.filter(s => !s.approved); } });
     return () => { disposed = true; denyInApp(); document.removeEventListener("visibilitychange", visibility); cleanups.forEach(off => off()); window.removeEventListener("pointerdown", down, true); window.removeEventListener("pointerup", up, true); window.removeEventListener("pointercancel", up, true); window.removeEventListener("blur", blur); window.removeEventListener("keydown", key, true); };

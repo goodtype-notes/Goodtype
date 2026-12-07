@@ -1,9 +1,9 @@
 <script lang="ts">
   import { t } from "../i18n";
   import { errorDetails } from "../ipc/errors";
-  import { listPdfBackgroundPages, searchNotebook } from "../ipc/notebook";
+  import { searchNotebook } from "../ipc/notebook";
   import { searchHighlights } from "../pdf/highlights.svelte";
-  import { MAX_PDF_MATCHES, searchPdfBackgrounds } from "../pdf/search";
+  import { MAX_PDF_MATCHES, searchPdfText } from "../pdf/search";
   import type { SearchHit } from "../settings";
 
   let {
@@ -103,13 +103,10 @@
       if (!current()) return;
       hits = result;
       failure = "";
-      const pdfPages = await listPdfBackgroundPages(requestedRoot);
-      if (!current()) return;
-      readingPdf = pdfPages.length > 0;
-      const outcome = await searchPdfBackgrounds(requestedRoot, pdfPages, trimmed, current, (found) => {
+      const outcome = await searchPdfText(requestedRoot, trimmed, current, (found) => {
         // Typed hits are already listed; PDF hits slot in by page as they are found.
         hits = [...hits, ...found].sort((a, b) => a.pageNumber - b.pageNumber);
-      });
+      }, (hasPdf) => (readingPdf = hasPdf));
       if (!current()) return;
       unreadablePdfPages = outcome.unreadable;
       truncated = outcome.truncated;

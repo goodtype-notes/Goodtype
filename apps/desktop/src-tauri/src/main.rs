@@ -129,6 +129,7 @@ fn main() {
             helper::helper_revoke_attachment,
             helper::helper_revoke_notebook,
             helper::helper_context_reply,
+            helper::helper_pdf_search_reply,
             helper::helper_answer_connection,
             helper::helper_answer_scope,
             helper::helper_revoke,

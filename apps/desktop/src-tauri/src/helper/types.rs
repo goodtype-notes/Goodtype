@@ -181,6 +181,22 @@ pub struct ContextReply {
     pub page_id: Option<String>,
     pub edit_generation: Option<u64>,
 }
+/// The app's answer to a PDF text search: the same pdf.js search the search box runs.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PdfSearchReply {
+    pub request_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub hits: Vec<PdfSearchHit>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PdfSearchHit {
+    pub page_id: String,
+    pub page_number: usize,
+    pub excerpt: String,
+}
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandedOver {

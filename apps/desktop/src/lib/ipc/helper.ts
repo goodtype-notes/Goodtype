@@ -17,13 +17,15 @@ export const helperInstallRelay = () => invoke<HelperStatus>("helper_install_rel
 export const helperShare = (share: SharePayload) => invoke<ShareInfo>("helper_share", { share });
 export const helperUnshare = () => invoke<void>("helper_unshare");
 export const helperContextReply = (reply: ContextReply) => invoke<void>("helper_context_reply", { reply });
+export type PdfSearchReply = { requestId: string; status: string; hits: { pageId: string; pageNumber: number; excerpt: string }[] };
+export const helperPdfSearchReply = (reply: PdfSearchReply) => invoke<void>("helper_pdf_search_reply", { reply });
 export const helperAnswerConnection = (sessionId: string, allow: boolean) => invoke<void>("helper_answer_connection", { sessionId, allow });
 export const helperAnswerScope = (requestId: string, answer: "once" | "session" | "deny" | "request") => invoke<void>("helper_answer_scope", { requestId, answer });
 export const helperRevoke = (sessionId: string) => invoke<void>("helper_revoke", { sessionId });
 export const helperActivity = () => invoke<ActivityEntry[]>("helper_activity");
 export type HelperJob = {id:string;runId:string;completed:number;total:number;status:"running"|"completed"|"failed"|"cancelled"};
 export const helperCancelJob = (runId:string,id:string) => invoke<void>("helper_cancel_job", {runId,id});
-export type HelperEvents = { job: HelperJob; "codex-run": CodexRunEvent; "codex-delta": { runId: string; text: string; itemId?: string }; "codex-tool": CodexToolEvent; proposal: Proposal; "context-request": { requestId: string }; "connection-request": SessionInfo; "scope-request": ScopeRequest; "scope-granted": ScopeRequest; "scope-expired": { requestId: string }; status: HelperStatus; activity: ActivityEntry };
+export type HelperEvents = { job: HelperJob; "codex-run": CodexRunEvent; "codex-delta": { runId: string; text: string; itemId?: string }; "codex-tool": CodexToolEvent; proposal: Proposal; "context-request": { requestId: string }; "pdf-search-request": { requestId: string; root: string; query: string }; "connection-request": SessionInfo; "scope-request": ScopeRequest; "scope-granted": ScopeRequest; "scope-expired": { requestId: string }; status: HelperStatus; activity: ActivityEntry };
 export function listenHelper<K extends keyof HelperEvents>(event: K, handler: (payload: HelperEvents[K]) => void) {
   return listen<HelperEvents[K]>(`helper://${event}`, event => handler(event.payload));
 }

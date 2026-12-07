@@ -130,6 +130,7 @@ pub struct Inner {
     pub generation: u64,
     pub enable_generation: u64,
     pub contexts: HashMap<String, (String, oneshot::Sender<ContextReply>)>,
+    pub pdf_searches: HashMap<String, oneshot::Sender<PdfSearchReply>>,
     pub scopes: HashMap<String, (String, oneshot::Sender<String>)>,
     pub activity: VecDeque<ActivityEntry>,
     #[cfg(test)]
@@ -357,6 +358,62 @@ impl Helper {
         }
         Ok(reply)
     }
+}
+
+impl Helper {
+    /// Searches PDF text through the app's own pdf.js search; Rust filters what the model may see.
+    pub async fn pdf_search(
+        &self,
+        app: &tauri::AppHandle,
+        root: &str,
+        query: &str,
+    ) -> Result<Vec<PdfSearchHit>, String> {
+        let id = random_hex(16)?;
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pdf_searches
+            .insert(id.clone(), tx);
+        let emitted = app.emit_to(
+            "main",
+            "helper://pdf-search-request",
+            serde_json::json!({"requestId":id,"root":root,"query":query}),
+        );
+        let reply = if emitted.is_ok() {
+            tokio::time::timeout(Duration::from_secs(20), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pdf_searches
+            .remove(&id);
+        let reply = reply.ok_or("busy: PDF search timed out")?;
+        if reply.status != "ok" {
+            return Err(format!("PDF search unavailable: {}", reply.status));
+        }
+        Ok(reply.hits.into_iter().take(500).collect())
+    }
+}
+
+#[tauri::command]
+pub fn helper_pdf_search_reply(
+    helper: tauri::State<'_, Helper>,
+    reply: PdfSearchReply,
+) -> Result<(), String> {
+    let tx = helper
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pdf_searches
+        .remove(&reply.request_id)
+        .ok_or("unknown PDF search")?;
+    tx.send(reply).map_err(|_| "PDF search expired".into())
 }
 
 #[tauri::command]
