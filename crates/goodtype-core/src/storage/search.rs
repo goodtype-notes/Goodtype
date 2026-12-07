@@ -20,6 +20,8 @@ pub struct SearchHit {
     pub page_id: String,
     pub page_number: usize,
     pub object_id: String,
+    /// `pageText` for a page's Page text, `block` for a movable Typst block.
+    pub kind: &'static str,
     pub excerpt: String,
 }
 
@@ -63,6 +65,11 @@ pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHi
                 page_id: page.id.clone(),
                 page_number: page_index + 1,
                 object_id: object.fields().id.clone(),
+                kind: if matches!(object, crate::PageObject::PageTypst { .. }) {
+                    "pageText"
+                } else {
+                    "block"
+                },
                 excerpt: excerpt_around(&source, position, length),
             });
             if hits.len() >= MAX_SEARCH_RESULTS {

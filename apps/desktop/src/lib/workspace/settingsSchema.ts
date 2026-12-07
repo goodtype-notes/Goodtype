@@ -425,6 +425,10 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
           { value: "never", label: t("helper.changeOff"), hint: t("helper.changeOffHint") },
         ], read: (s: AppSettings) => s.aiHelper.permissions[key], write: (s: AppSettings, value: string) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, [key]: value as HelperPermission } } }) } };
       }),
+      { id: "helperSearch", label: t("helper.search_pages"), hint: t("helper.search_pagesHint"), control: { kind: "choice", options: [
+        { value: "allow", label: t("helper.permissionAllow"), hint: t("helper.search_pagesAllowHint") },
+        { value: "never", label: t("helper.changeOff"), hint: t("helper.search_pagesOffHint") },
+      ], read: s => s.aiHelper.permissions.search, write: (s, value) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, search: value as HelperPermission } } }) } },
     ],
   },
 ];

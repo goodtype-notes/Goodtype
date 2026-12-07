@@ -40,6 +40,8 @@ pub struct HelperPermissions {
     pub page_text: Permission,
     pub new_pages: Permission,
     pub cells: Permission,
+    /// `Allow` lets `search` name other pages that match (number and location, never their text).
+    pub search: Permission,
 }
 impl Default for HelperPermissions {
     fn default() -> Self {
@@ -51,6 +53,7 @@ impl Default for HelperPermissions {
             page_text: Permission::Ask,
             new_pages: Permission::Ask,
             cells: Permission::Ask,
+            search: Permission::Allow,
         }
     }
 }

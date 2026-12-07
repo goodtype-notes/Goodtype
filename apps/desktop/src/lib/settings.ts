@@ -109,7 +109,7 @@ export type EraserMode = "stroke" | "precise";
 
 /** What happens when the assistant asks for context the user did not attach. Rust enforces it. */
 export type HelperPermission = "allow" | "ask" | "never";
-export type HelperPermissions = { pages: HelperPermission; presets: HelperPermission; pageNames: HelperPermission; blocks: HelperPermission; pageText: HelperPermission; newPages: HelperPermission; cells: HelperPermission };
+export type HelperPermissions = { pages: HelperPermission; presets: HelperPermission; pageNames: HelperPermission; blocks: HelperPermission; pageText: HelperPermission; newPages: HelperPermission; cells: HelperPermission; search: HelperPermission };
 
 export type AppSettings = {
   developerMode: boolean;
@@ -201,7 +201,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   developerMode: false,
   developerModeForced: false,
   themeId: "",
-  aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, assistant: "codex", claudePath: null, claudeModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow", blocks: "ask", pageText: "ask", newPages: "ask", cells: "ask" }, pageLimit: 8 },
+  aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, assistant: "codex", claudePath: null, claudeModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow", blocks: "ask", pageText: "ask", newPages: "ask", cells: "ask", search: "allow" }, pageLimit: 8 },
   uiLanguage: "en",
   inlineTextFont: "",
   penPresets: [
