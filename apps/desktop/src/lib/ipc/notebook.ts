@@ -83,6 +83,13 @@ export function searchNotebook(root: string, query: string): Promise<SearchHit[]
   return invoke<SearchHit[]>("search_notebook", { root, query });
 }
 
+/** One background recognition step (ADR 0056); see `index_handwriting`. */
+export type IndexStep = { indexed: string | null; remaining: number; paused: "saver" | "battery" | null };
+
+export function indexHandwriting(root: string, prefer: string | null, pluggedOnly: boolean): Promise<IndexStep> {
+  return invoke<IndexStep>("index_handwriting", { root, prefer, pluggedOnly });
+}
+
 export function listPdfBackgroundPages(root: string): Promise<PdfBackgroundPage[]> {
   return invoke<PdfBackgroundPage[]>("list_pdf_background_pages", { root });
 }

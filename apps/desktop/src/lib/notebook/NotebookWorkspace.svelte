@@ -99,6 +99,8 @@
   import ConflictDialog from "../workspace/ConflictDialog.svelte";
   import RecoveryDialog from "../workspace/RecoveryDialog.svelte";
   import SearchOverlay from "../workspace/SearchOverlay.svelte";
+  import { createHandwritingIndexer } from "./handwritingIndexer";
+  import { indexHandwriting } from "../ipc/notebook";
   import ShapePanel from "../workspace/addons/ShapePanel.svelte";
   import PackShapePreview from "../workspace/addons/PackShapePreview.svelte";
   import { applyTheme, contentPacks, installedThemes, packText, shapeLibraries, type ContentPack, type PackShape, type ShapeChoice } from "../workspace/addons/content";
@@ -209,6 +211,26 @@
   let aiPanelOpen = $state(false);
   let aiWaiting = $state(false);
   $effect(() => { if (!settings.aiHelper.enabled) { aiPanelOpen = false; activityOpen = false; codexSelection = null; } });
+  // Background handwriting recognition for search (ADR 0056): one paced indexer per open
+  // notebook, held off by any input, so recognition never competes with the pen.
+  $effect(() => {
+    const root = session.root;
+    if (!root || !tauriAvailable || settings.handwritingIndex === "off") return;
+    const pluggedOnly = settings.handwritingIndex === "plugged";
+    const indexer = createHandwritingIndexer({
+      step: (prefer) => indexHandwriting(root, prefer, pluggedOnly),
+      preferredPage: () => untrack(() => session.activePageId) || null,
+      enabled: () => session.root === root,
+    });
+    const input = () => indexer.input();
+    const listen = { capture: true, passive: true };
+    for (const type of ["pointerdown", "pointerup", "keydown"]) window.addEventListener(type, input, listen);
+    indexer.start();
+    return () => {
+      indexer.stop();
+      for (const type of ["pointerdown", "pointerup", "keydown"]) window.removeEventListener(type, input, listen);
+    };
+  });
   function helperError() { session.status = notice("helper.error"); }
   let codexSelection = $state<{ share: SharePayload; anchor: { left: number; top: number } } | null>(null);
   $effect(() => {
@@ -3013,6 +3035,7 @@
                     activate={() => session.activatePage(entry.id)} openSide={() => void openSideEditor()} />
                 {:else if active || entry.snapshot}
                   <PageSurface
+                    pageId={entry.id}
                     zooming={navigation.zooming}
                     blocks={active ? activeBlockViews : blockViewsFromSnapshot(entry.snapshot!)}
                     pageTypst={active

@@ -199,6 +199,22 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
         },
       },
       {
+        id: "handwritingIndex",
+        label: t("workspace.handwritingIndex"),
+        hint: t("workspace.handwritingIndexHint"),
+        keywords: [t("settingsSearch.handwritingIndex")],
+        control: {
+          kind: "choice",
+          options: [
+            { value: "on", label: t("workspace.handwritingIndexOn") },
+            { value: "plugged", label: t("workspace.handwritingIndexPlugged"), hint: t("workspace.handwritingIndexPluggedHint") },
+            { value: "off", label: t("workspace.handwritingIndexOff") },
+          ],
+          read: (settings) => settings.handwritingIndex,
+          write: (settings, value) => ({ ...settings, handwritingIndex: value as AppSettings["handwritingIndex"] }),
+        },
+      },
+      {
         id: "penSideButton",
         label: t("workspace.penSideButton"),
         hint: t("workspace.holdTheButtonOnTheBarrelWhile"),

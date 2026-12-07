@@ -177,6 +177,9 @@ pub struct AppSettings {
     /// What the stylus barrel button does: "eraser", "lasso" or "none". The eraser end of the
     /// pen always erases.
     pub pen_side_button: String,
+    /// Background handwriting recognition for search (ADR 0056): "on", "plugged" (only on mains
+    /// power) or "off". It always pauses in battery or energy saver.
+    pub handwriting_index: String,
     /// After an erase picked from the bar, hand the page back to the tool used before it.
     pub eraser_returns: bool,
     /// What the eraser removes: "everything" or "highlighter" only.
@@ -370,6 +373,7 @@ impl Default for AppSettings {
             touch_history: true,
             lasso_targets: LassoTargets::default(),
             pen_side_button: "eraser".into(),
+            handwriting_index: "on".into(),
             eraser_returns: true,
             eraser_reach: "everything".into(),
             eraser_mode: "stroke".into(),
@@ -585,6 +589,9 @@ fn sanitize(mut settings: AppSettings) -> AppSettings {
         "eraser" | "lasso" | "none"
     ) {
         settings.pen_side_button = defaults.pen_side_button;
+    }
+    if !matches!(settings.handwriting_index.as_str(), "on" | "plugged" | "off") {
+        settings.handwriting_index = defaults.handwriting_index;
     }
     if !matches!(settings.eraser_reach.as_str(), "everything" | "highlighter") {
         settings.eraser_reach = defaults.eraser_reach;

@@ -3,7 +3,7 @@
   import { errorDetails } from "../ipc/errors";
   import { searchNotebook } from "../ipc/notebook";
   import { searchHighlights } from "../pdf/highlights.svelte";
-  import { MAX_PDF_MATCHES, searchPdfText } from "../pdf/search";
+  import { MAX_PDF_MATCHES, searchPdfText, withInkHighlight } from "../pdf/search";
   import type { SearchHit } from "../settings";
 
   let {
@@ -101,7 +101,7 @@
     try {
       const result = await searchNotebook(requestedRoot, trimmed);
       if (!current()) return;
-      hits = result;
+      hits = result.map((hit) => withInkHighlight(requestedRoot, hit));
       failure = "";
       const outcome = await searchPdfText(requestedRoot, trimmed, current, (found) => {
         // Typed hits are already listed; PDF hits slot in by page as they are found.
@@ -132,7 +132,7 @@
 
 <svelte:window onkeydown={windowKeydown} />
 
-<!-- Notebook-scoped search of Typst sources and PDF background text. No handwriting, no OCR. -->
+<!-- Notebook-scoped search of Typst sources, PDF background text and recognized handwriting. -->
 <section class="search" role="search" aria-label={$t("workspace.searchTypedNotebookContent")}>
   <div class="field">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg>
@@ -167,7 +167,8 @@
         <li>
           <button type="button" aria-current={keyOf(hit) === activeKey || undefined} onclick={() => go(hit)}>
             <span class="page">{$t("workspace.p", { "pageNumber": hit.pageNumber })}</span>
-            {#if hit.pdf}<span class="page">{$t("workspace.searchPdfHit")}</span>{/if}
+            {#if hit.kind === "handwriting"}<span class="page">{$t("workspace.searchHandwritingHit")}</span>
+            {:else if hit.pdf}<span class="page">{$t("workspace.searchPdfHit")}</span>{/if}
             <span class="excerpt">{hit.excerpt}</span>
           </button>
         </li>

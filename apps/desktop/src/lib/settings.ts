@@ -188,6 +188,8 @@ export type AppSettings = {
   touchHistory: boolean;
   lassoTargets: LassoTargets;
   penSideButton: PenSideButton;
+  /** Background handwriting recognition for search; always paused in battery or energy saver. */
+  handwritingIndex: "on" | "plugged" | "off";
   /** After an erase picked from the bar, go back to the tool used before it. */
   eraserReturns: boolean;
   eraserReach: EraserReach;
@@ -257,6 +259,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   touchHistory: true,
   lassoTargets: { ...DEFAULT_LASSO_TARGETS },
   penSideButton: "eraser",
+  handwritingIndex: "on",
   eraserReturns: true,
   eraserReach: "everything",
   eraserMode: "stroke",
@@ -402,8 +405,12 @@ export type SearchHit = {
   pageId: string;
   pageNumber: number;
   objectId: string;
+  /** What matched; PDF background text has no kind from the store and is marked by `pdf`. */
+  kind?: "pageText" | "block" | "handwriting";
   excerpt: string;
-  /** Set for a match in the text of a PDF background, which has no object to select. */
+  /** Handwriting match boxes from the store, in page fractions. */
+  boxes?: PdfMatchBox[];
+  /** Highlight for a match with no object to select: PDF background text or handwriting. */
   pdf?: PdfMatch;
 };
 

@@ -57,6 +57,7 @@
     zooming = false,
     interactive = false,
     root = null,
+    pageId = null,
     inlineEditing = true,
     sharedStyle = "",
     pageTextBaselineGrid = true,
@@ -143,6 +144,8 @@
     interactive?: boolean;
     /** Notebook root, forwarded to the editor for completions. */
     root?: string | null;
+    /** Page id, for search highlights on recognized handwriting. */
+    pageId?: string | null;
     /** False while the side view is open: blocks route editing there instead. */
     inlineEditing?: boolean;
     sharedStyle?: string;
@@ -244,7 +247,7 @@
   />
 {/snippet}
 
-<PaperLayer {background} widthPt={pageWidthPt} heightPt={pageHeightPt} {root} {zoom} />
+<PaperLayer {background} widthPt={pageWidthPt} heightPt={pageHeightPt} {root} {pageId} {zoom} />
 <div class="page-text-layer">
   {#if pageTypst}
     {@render pageTextFor(pageTypst)}

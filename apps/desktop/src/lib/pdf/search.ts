@@ -25,6 +25,17 @@ export function pdfPageKey(root: string, sourcePath: string, page: number): stri
   return `${root}\0${sourcePath}\0${page}`;
 }
 
+/** The highlight key for recognized handwriting on a notebook page. */
+export function inkPageKey(root: string, pageId: string): string {
+  return `${root}\0ink\0${pageId}`;
+}
+
+/** Give a store hit on recognized handwriting the same highlight a PDF text match has. */
+export function withInkHighlight(root: string, hit: SearchHit): SearchHit {
+  if (hit.kind !== "handwriting" || !hit.boxes?.length) return hit;
+  return { ...hit, pdf: { id: `${hit.pageId}:${hit.objectId}`, key: inkPageKey(root, hit.pageId), boxes: hit.boxes } };
+}
+
 async function extract(document: PDFDocumentProxy, number: number): Promise<PageText> {
   const page = await document.getPage(number);
   const content = await page.getTextContent();
