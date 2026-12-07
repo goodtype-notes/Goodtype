@@ -2,25 +2,39 @@
   import ProposalTray from "./ProposalTray.svelte";
   import { retainSessionProposals } from "./proposal";
   import ProposalCard from "./ProposalCard.svelte";
-  import { helperProposals, type Proposal } from "../ipc/helper";
+  import ProposalList from "./ProposalList.svelte";
+  import { quickApplicable, type ReviewSlot } from "./proposal";
+  import { helperProposals, helperDismissProposal, type Proposal } from "../ipc/helper";
   import { onMount, tick, type Snippet } from "svelte";
   import { answerScope } from "./scope";
-  import { helper, proposalPreview, codexStatus } from "./state";
+  import { helper, proposalPreview, proposalPreviewActions, codexStatus } from "./state";
   import { contextReply, type ContextSession } from "./context";
   import { helperCodexStatus, helperStatus, helperActivity, helperContextReply, helperAnswerConnection, helperRevoke, listenHelper, type SessionInfo, type ScopeRequest, type ActivityEntry } from "../ipc/helper";
   import { t, formatNumber, formatDate } from "../i18n";
-  type Review = Snippet<[((proposal: Proposal, text: string) => Promise<void>) | undefined, boolean]>;
+  type Review = Snippet<[((proposal: Proposal, text: string) => Promise<void>) | undefined, boolean, ReviewSlot | undefined]>;
   let { session, pages = [], activityOpen = $bindable(false), panelOpen = $bindable(false), hasConversation = false, waiting = $bindable(false), conversation, available, onError }: { pages?: {id:string;number?:number;title?:string}[]; session: ContextSession & { readonly pageInputLocked?: boolean; readonly pageEntries?: {id:string}[]; insertHelperProposal:(p:Proposal)=>Promise<void>; goToPageNumber?: (number: number) => Promise<void> }; activityOpen?: boolean; panelOpen?: boolean; hasConversation?: boolean; waiting?: boolean; conversation?: Snippet<[Review]>; available: boolean; onError: () => void } = $props();
   let proposals=$state<Proposal[]>([]), selected=$state<string|null>(null), discarded=$state(false);
   /// Something in the panel needs the writer: a live conversation or a proposal not yet reviewed. The
   /// header's AI toggle shows a dot for it while the panel is hidden.
   $effect(() => { waiting = Boolean($helper?.enabled && (hasConversation || proposals.some(p => p.status === "pending" || p.status === "stale") || discarded)); });
   const reviewed=$derived(proposals.find(p=>p.id===selected));
-  $effect(()=>{proposalPreview.set(reviewed && ["pending", "change_requested"].includes(reviewed.status) && reviewed.kind !== "preset_install" && !reviewed.edit && !reviewed.newPage?reviewed:null);return()=>proposalPreview.set(null);});
+  /// The page shows the open review, else the newest pending proposal, so a compact row still previews.
+  let previewId=$state<string|null>(null), quickBusy=$state(false);
+  const previewed=$derived(reviewed ?? proposals.find(p=>p.id===previewId && p.status==="pending"));
+  $effect(()=>{
+    const shown=previewed && ["pending", "change_requested"].includes(previewed.status) && previewed.kind !== "preset_install" && !previewed.edit && !previewed.newPage?previewed:null;
+    proposalPreview.set(shown);
+    proposalPreviewActions.set(shown && !reviewed ? { busy: quickBusy, apply: quickApplicable(shown) && session.root===shown.root ? () => void quickApply(shown) : undefined, dismiss: () => void run(() => helperDismissProposal(shown.id)), review: () => { selected=shown.id; panelOpen=true; } } : null);
+    return()=>{proposalPreview.set(null);proposalPreviewActions.set(null);};
+  });
+  async function quickApply(p:Proposal){
+    quickBusy=true;
+    try { await insertProposal(p); } catch { selected=p.id; panelOpen=true; } finally { quickBusy=false; }
+  }
   let applied = $state(false);
   function updateProposal(p:Proposal){
     proposals=[...proposals.filter(v=>v.id!==p.id),p];
-    if(p.status === "pending") { selected=p.id; applied=false; panelOpen=true; }
+    if(p.status === "pending") { previewId=p.id; if(!hasConversation) selected=p.id; applied=false; panelOpen=true; }
     if(p.batch) void helperProposals().then(values => {
       // A newer event wins over the list fetched for this batch's child reviews.
       const current=proposals.find(value=>value.id===p.id);
@@ -108,7 +122,7 @@
     <p>{$t("helper.connection", { name: connections[0].clientName })}</p><p>{$t("helper.disclosure")}</p>
     <button type="button" onclick={() => connection(true)}>{$t("helper.allow")}</button><button type="button" onclick={() => connection(false)}>{$t("helper.deny")}</button>
   </aside>
-{:else if scopes[0]}
+{:else if scopes[0] && !(scopes[0].conversationId && hasConversation && panelOpen)}
   {@const request = scopes[0]}
   <aside class="helper-card" aria-label={$t("helper.title")} data-preserve-selection>
     <p>{$t("helper.scope", { name: request.clientName, scope: request.scope.kind === "notebook" ? $t("helper.notebook") : request.scope.kind === "presets" ? $t("helper.presetsScope") : request.scope.kind === "page_names" ? $t("helper.pageNamesScope") : $t("helper.pages", { pages: request.scope.pages.map(n => formatNumber(n)).join(", ") }) })}</p>
@@ -133,12 +147,27 @@
     </div>
   </aside>
 {/if}
-{#snippet review(requestChange: ((proposal: Proposal, text: string) => Promise<void>) | undefined, requestBusy: boolean)}
+{#snippet review(requestChange: ((proposal: Proposal, text: string) => Promise<void>) | undefined, requestBusy: boolean, slot: ReviewSlot | undefined)}
+  {#if slot}
+    <ProposalList items={proposals.filter(p => p.status !== "batch_item" && slot.filter(p))} {proposals} {pages} open={selected} root={session.root} {requestBusy} onOpen={id => selected = id} onApply={insertProposal} onUpdate={updateProposal} onRequestChange={requestChange}
+      onGoTo={p => { const index = pages.findIndex(page => page.id === p.pageId); if (session.root === p.root && index >= 0) void session.goToPageNumber?.(index + 1); }} />
+    {#if slot.last && discarded}<p class="hint" role="status">{$t("proposal.discarded")}</p>{/if}
+    {#if slot.last && scopes[0]?.conversationId}
+      {@const request = scopes[0]}
+      <div class="scope-inline" role="group" aria-label={$t("helper.title")} data-preserve-selection>
+        <p>{$t("helper.scope", { name: request.clientName, scope: request.scope.kind === "notebook" ? $t("helper.notebook") : request.scope.kind === "presets" ? $t("helper.presetsScope") : request.scope.kind === "page_names" ? $t("helper.pageNamesScope") : $t("helper.pages", { pages: request.scope.kind === "pages" ? request.scope.pages.map(n => formatNumber(n)).join(", ") : "" }) })}</p>
+        {#if request.reason}<p class="hint">{$t("helper.scopeReason", { reason: request.reason })}</p>{/if}
+        <p class="hint">{$t("helper.scopeDisclosure", { name: request.clientName })}</p>
+        <div class="scope-actions"><button type="button" class="allow" onclick={() => scope("request")}>{$t("helper.allowRequest")}</button><button type="button" onclick={() => scope("deny")}>{$t("helper.deny")}</button></div>
+      </div>
+    {/if}
+  {:else}
   <ProposalTray {proposals} {discarded} selected={selected} onOpen={id => selected = id} onClearNotice={() => discarded = false} />
   {#if reviewed && ["pending","stale","change_requested"].includes(reviewed.status)}
     {#key reviewed.id+reviewed.version}<ProposalCard {proposals} {pages} proposal={reviewed} onGoTo={p => { const index = pages.findIndex(page => page.id === p.pageId); if (session.root === p.root && index >= 0) void session.goToPageNumber?.(index + 1); }} onInsert={insertProposal} onClose={()=>selected=null} onUpdate={updateProposal} onRequestChange={requestChange} {requestBusy} away={session.root!==reviewed.root}/>{/key}
   {/if}
   {#if applied}<p class="applied" role="status">{$t("proposal.applied")}</p>{/if}
+  {/if}
 {/snippet}
 <aside class="ai-panel" hidden={!panelOpen || !$helper?.enabled} aria-label={$t("codex.panelTitle")} data-preserve-selection onwheel={event => event.stopPropagation()}>
   <header>
@@ -153,7 +182,7 @@
   {#if hasConversation && conversation}
     {@render conversation(review)}
   {:else}
-    <div class="panel-body">{@render review(undefined, false)}{#if !reviewed}<p class="hint">{$t("codex.selectHint")}</p>{/if}</div>
+    <div class="panel-body">{@render review(undefined, false, undefined)}{#if !reviewed}<p class="hint">{$t("codex.selectHint")}</p>{/if}</div>
   {/if}
 </aside>
 <style>
@@ -184,4 +213,9 @@ time { display: block; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
 .ai-panel header { min-height: 44px; padding-left: 16px; }
 .panel-body { min-height: 0; flex: 1; overflow-y: auto; padding: 16px; }
 .applied { color: var(--sage-text); font-size: var(--text-sm); }
+.scope-inline { margin: 0 0 12px; padding: 12px; border: 1px solid var(--accent-edge); border-radius: var(--radius); background: var(--accent-fill); }
+.scope-inline p { margin: 0 0 8px; }
+.scope-actions { display: flex; gap: 8px; }
+.scope-actions .allow { background: var(--blueprint); color: var(--on-accent); font-weight: 600; }
+.scope-actions .allow:hover:not(:disabled) { background: var(--blueprint-hover); }
 </style>

@@ -16,7 +16,7 @@
   import CodexRunPanel from "./CodexRunPanel.svelte";
   import { validateCellContext, cellsAbove, type CellEntry } from "../calculation/cellIntent";
   let { cellEntry, entry, share, pages = [], summary, status, defaults, session, thumbnail, review, selectionLabel, active = true, cropVersion = 0, needsPixels = false, onHide, onClose }:
-    { cellEntry?: CellEntry; entry?: { focus: import("./editorEntry").EditorFocus | null; pageId?: string; version: number }; share: SharePayload; pages?: AttachmentPage[]; summary?: { pageId: string; prompt: string; version: number }; status: CodexStatus; review?: Snippet<[((proposal: Proposal, text: string) => Promise<void>) | undefined, boolean]>; onHide: () => void;
+    { cellEntry?: CellEntry; entry?: { focus: import("./editorEntry").EditorFocus | null; pageId?: string; version: number }; share: SharePayload; pages?: AttachmentPage[]; summary?: { pageId: string; prompt: string; version: number }; status: CodexStatus; review?: Snippet<[((proposal: Proposal, text: string) => Promise<void>) | undefined, boolean, import("./proposal").ReviewSlot | undefined]>; onHide: () => void;
       active?: boolean; cropVersion?: number; needsPixels?: boolean; thumbnail?: Snippet; selectionLabel?: string; defaults: AppSettings["aiHelper"]; session: ContextSession & { readonly pageInputLocked?: boolean; navigateToHelperSource?:(pageId:string,objectId?:string)=>Promise<void> }; onClose: () => void } = $props();
   let allowImages = $state(false);
   $effect(() => { if (!active) allowImages = false; });
@@ -28,6 +28,9 @@
   async function cancelJob(id:string) { if (!run) return; try { await helperCancelJob(run.runId,id); } catch (problem) { error=codexProblem(problem); } }
   let lastPrompt = $state("");
   let history = $state<{ prompt: string; answer: string }[]>([]);
+  /// Which turn produced each proposal, so its row and receipt stay beside that answer.
+  let turnOf = $state<Record<string, number>>({});
+  const live = (status: string) => ["pending", "stale", "change_requested"].includes(status);
   let body = $state<HTMLDivElement>();
   let responseEnd = $state<HTMLDivElement>();
   let followOutput = true;
@@ -73,7 +76,7 @@
     if (root !== draftRoot) {
       const previous = draftRoot;
       scopeVersions.clear();
-      grantedPages=[]; history=[]; jobs=[];
+      grantedPages=[]; history=[]; jobs=[]; turnOf={};
       draftRoot = root; destinationPageId = share.pageId; pageIds = []; presets = false; grantedPresets = false; intentVersion = untrack(() => intentVersion) + 1;
       if (previous) void helperRevokeNotebook(previous).catch(problem => error = codexProblem(problem));
     }
@@ -243,6 +246,7 @@
               if (value.scope.kind === "page_names" && (!sharePageNames || value.root !== session.root)) void helperRevokeAttachment(value.conversationId, value.contextRequestId, "@page_names").catch(() => {});
             }
           }),
+          () => listenHelper("proposal", value => { if (run && !(value.id in turnOf) && value.root === session.root) turnOf = { ...turnOf, [value.id]: history.length }; }),
           () => listenHelper("codex-run", value => receive({ kind: "run", value })),
           () => listenHelper("codex-delta", value => receive({ kind: "delta", value })),
           () => listenHelper("codex-tool", value => receive({ kind: "tool", value })),
@@ -268,9 +272,10 @@
 
 <div class="codex-workspace" class:started={Boolean(run)}>
   <div class="body" class:empty={!run} bind:this={body} onscroll={trackScroll} role="region" aria-label={$t("codex.conversation")}>
-  {#each history as message}
+  {#each history as message, index}
     <p class="request">{message.prompt}</p>
     <div class="answer"><SourceReferences text={message.answer} canOpen={canOpenSource} onOpen={openSource}/></div>
+    {#if review}{@render review((proposal, text) => sendProposalRevision(proposal, text, send), busy, { filter: (p: Proposal) => turnOf[p.id] === index, last: false })}{/if}
   {/each}
   {#if run}
     <p class="request">{lastPrompt}</p>
@@ -279,7 +284,7 @@
   {:else}
     <p class="intro">{$t(cellEntry ? "cellAI.hint" : "codex.emptyHint")}</p>
   {/if}
-  {#if review}{@render review((proposal, text) => sendProposalRevision(proposal, text, send), busy)}{/if}
+  {#if review}{@render review((proposal, text) => sendProposalRevision(proposal, text, send), busy, { filter: (p: Proposal) => p.id in turnOf ? turnOf[p.id] === history.length : live(p.status) && p.root === session.root, last: true })}{/if}
   {#if info}<p class="context-note" role="status">{renderMessage(info, $t)}</p>{/if}
   </div>
   <div class="composer">
