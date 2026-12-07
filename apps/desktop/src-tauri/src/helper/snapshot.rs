@@ -906,8 +906,10 @@ pub fn context_text(request: &super::CapturedRequestGrant) -> serde_json::Value 
 }
 
 /// Pixel-only empty selections are explicit rectangle grants, never page grants.
+/// Whether the model needs to see the page: ink, images and PDF pages have no text to give
+/// instead. Typst and Page text arrive as source, so a page of only those needs no image.
 pub fn needs_pixels(bundle: &NotebookSnapshot) -> bool {
-    bundle.page.objects.is_empty()
+    bundle.ink_layers.iter().any(|layer| !layer.strokes.is_empty())
         || matches!(
             bundle.page.background,
             goodtype_core::PageBackground::Pdf { .. }
@@ -918,6 +920,7 @@ pub fn needs_pixels(bundle: &NotebookSnapshot) -> bool {
                 PageObject::InkGroup { .. }
                     | PageObject::Image { .. }
                     | PageObject::PdfMaterial { .. }
+                    | PageObject::Shape { .. }
             )
         })
 }
@@ -1051,6 +1054,23 @@ mod pdf_tests {
         assert_eq!(page.blocks[0].rotation_degrees, 30.);
         assert!(page.blocks[0].source.contains("page: 1"));
         assert!(needs_pixels(&full));
+        let mut text_only = full.clone();
+        text_only.page.background = goodtype_core::PageBackground::Plain {
+            color: "#ffffff".into(),
+        };
+        text_only.page.objects.retain(|o| o.searchable_source().is_some());
+        let stroke = text_only
+            .ink_layers
+            .iter()
+            .flat_map(|l| l.strokes.iter())
+            .next()
+            .cloned();
+        text_only.ink_layers.iter_mut().for_each(|l| l.strokes.clear());
+        assert!(!needs_pixels(&text_only), "Typst-only pages go as text");
+        if let Some(stroke) = stroke {
+            text_only.ink_layers[0].strokes.push(stroke);
+            assert!(needs_pixels(&text_only), "loose strokes need an image");
+        }
         for source in [
             "#read(\"/references/lecture.pdf\")",
             "#image(\"/references/lecture.pdf\")",
