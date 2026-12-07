@@ -165,7 +165,7 @@ it("omits the selection row for page-only requests", () => {
   expect(html).not.toContain('class="context-row');
   for (const language of ["en", "de"] as const) {
     setLanguage(language);
-    expect(translate("codex.pageOnlyHint")).not.toContain("codex.");
+    expect(translate("codex.emptyHint")).not.toContain("codex.");
   }
   setLanguage("en");
 });

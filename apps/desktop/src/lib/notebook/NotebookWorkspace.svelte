@@ -180,11 +180,16 @@
     if (!aiPanelOpen || !snapshot) return;
     helperPages = untrack(() => helperPages.map(p => p.id === snapshot.page.id && p.root === root ? { ...p, snapshot } : p));
   });
+  /** The toolbar button: opens the panel, starting a chat on the active page when none is open. */
+  function toggleAiPanel() {
+    if (aiPanelOpen) { aiPanelOpen = false; return; }
+    if (!codexSelection && $codexStatus?.available && !session.pageInputLocked) askAboutPage();
+    aiPanelOpen = true;
+  }
   /** Opens the assistant with the active page attached; a Python page shares its cells. */
   function askAboutPage() {
     region = null;
     editorEntry = undefined;
-    if (!session.activeCalculation && session.activeBackground.kind !== "pdf" && !session.activeSnapshot?.page.objects.some(o => o.type === "pdf_material") && !session.strokes.length && !session.images.length && !session.shapes.length && !session.typstBlocks.length && !withPagePreset(session.pageTypst?.source ?? "", null).trim()) { session.status = notice("helper.emptyPageAsk"); return; }
     const pageId = session.activePageId;
     codexSelection = { share: { root: session.root, pageId, objectIds: [], strokeIds: [], cropPt: { x: 0, y: 0, width: session.activeGeometry.widthPt, height: session.activeGeometry.heightPt }, sessionIds: null }, anchor: { left: 0, top: 0 } };
     summaryDraft = { pageId, prompt: "", version: (summaryDraft?.version ?? 0) + 1 };
@@ -1616,7 +1621,6 @@
         // the page count in the status bar; search, saving and closing live in the header, the
         // status bar and the tab.
         entries: [
-          ...($helper?.enabled ? [{ kind: "action" as const, id: "ask-ai", icon: "M5 5h14v10H10l-5 4Z", label: $t("helper.askAboutPage"), onSelect: $codexStatus?.available ? askAboutPage : explainAISetup }] : []),
           ...(entries("insert-form").length && !session.activeSnapshot?.page.calculation ? [{
             kind: "action" as const, id: "addon-insert", label: $t("addons.contributions.insertTitle"),
             icon: "M12 5v14M5 12h14",
@@ -2854,7 +2858,7 @@
              conversation or an unreviewed proposal waits behind it. -->
         <button class="icon-button ai-toggle" class:active={aiPanelOpen} type="button" data-preserve-selection
           aria-label={aiWaiting && !aiPanelOpen ? $t("codex.panelWaiting") : $t("codex.panelTitle")}
-          aria-pressed={aiPanelOpen} title={$t("codex.panelTitle")} onclick={() => (aiPanelOpen = !aiPanelOpen)}>
+          aria-pressed={aiPanelOpen} title={$t("codex.panelTitle")} onclick={toggleAiPanel}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H10l-5 4Z"></path></svg>
           {#if aiWaiting && !aiPanelOpen}<span class="waiting-dot" aria-hidden="true"></span>{/if}
         </button>

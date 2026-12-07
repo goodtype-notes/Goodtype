@@ -81,7 +81,6 @@
   // "Ask AI about this page" adds the page to the tray like any attachment, Python pages included.
   $effect(() => { if (summary) { const id = summary.pageId; untrack(() => { if (!pageIds.includes(id) && pageIds.length < pageLimit) pageIds = [...pageIds, id]; if (!pages.find(p => p.id === id)?.calculation) destinationPageId = id; intentVersion++; }); } });
   let suggestionVersion = $state(0);
-  function suggest(key: "codex.suggestSummaryPrompt" | "codex.suggestExplainPrompt" | "codex.suggestCheckPrompt") { initialPrompt = $t(key); suggestionVersion++; }
   $effect(() => { const next = entry; if (next) untrack(() => { destinationPageId = next.pageId ?? share.pageId; pageIds = next.pageId ? [next.pageId] : []; initialPrompt = ""; intentVersion++; }); });
   let cells = $state<import("../ipc/helper").CellGrantIntent>();
   $effect(() => { cells = cellEntry?.grant; if (cellEntry) destinationPageId = cellEntry.pageId; intentVersion = untrack(() => intentVersion) + 1; });
@@ -278,13 +277,7 @@
     <CodexRunPanel {jobs} onCancelJob={cancelJob} {canOpenSource} onOpenSource={openSource} state={run.state} {text} {tools} problem={run.problem} {stopping} onStop={stop} onRetry={retryConnection} retryDisabled={busy} onClose={close} />
     <div bind:this={responseEnd} aria-hidden="true"></div>
   {:else}
-    <div class="intro-heading"><h3>{$t("codex.askHeading")}</h3></div>
-    <p class="intro">{$t(cellEntry ? "cellAI.hint" : intent().selection ? "codex.askHint" : "codex.pageOnlyHint")}</p>
-    <div class="suggestions" role="group" aria-label={$t("codex.suggestions")}>
-      <button type="button" onclick={() => suggest("codex.suggestSummaryPrompt")}>{$t("codex.suggestSummary")}</button>
-      <button type="button" onclick={() => suggest("codex.suggestExplainPrompt")}>{$t("codex.suggestExplain")}</button>
-      <button type="button" onclick={() => suggest("codex.suggestCheckPrompt")}>{$t("codex.suggestCheck")}</button>
-    </div>
+    <p class="intro">{$t(cellEntry ? "cellAI.hint" : "codex.emptyHint")}</p>
   {/if}
   {#if review}{@render review((proposal, text) => sendProposalRevision(proposal, text, send), busy)}{/if}
   {#if info}<p class="context-note" role="status">{renderMessage(info, $t)}</p>{/if}
@@ -314,9 +307,6 @@
 </div>
 
 <style>
-  .suggestions { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
-  .suggestions button { min-height: var(--control-dense); padding: 0 12px; border: 1px solid var(--edge); background: transparent; color: var(--text); font-size: var(--text-md); font-weight: 400; }
-  .suggestions button:hover:not(:disabled) { background: var(--wash); border-color: var(--edge-strong); }
   fieldset { display: contents; border: 0; padding: 0; margin: 0; min-width: 0; }
   .cells-above:hover:not(:disabled) { background: var(--wash); color: var(--text); }
   .cells-above { background: transparent; color: var(--muted); display: inline-flex; align-items: center; gap: 4px; font-weight: 400; justify-self: start; padding: 0 8px; min-height: var(--control-dense); font-size: var(--text-md); }
@@ -333,7 +323,6 @@
   .body.empty { flex: 0 1 auto; overflow: auto; padding-bottom: 0; }
   .composer { flex: none; padding: 12px 16px; border-top: 1px solid var(--edge-soft); background: var(--panel); }
   .codex-workspace:not(.started) .composer { border-top: 0; background: transparent; padding-top: 4px; }
-  h3 { margin: 0; font-size: var(--text-md); font-weight: 600; line-height: 1.25; }
   .intro { margin: 0 0 12px; color: var(--muted); font-size: var(--text-md); line-height: 1.5; }
   .request { margin: 0 0 12px; padding: 8px 12px; border-radius: var(--radius); background: var(--wash); overflow-wrap: anywhere; font-weight: 400; }
   .answer { margin-bottom: 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400; line-height: 1.6; user-select: text; }
@@ -345,7 +334,6 @@
   .presets-consent input:focus-visible { outline: 2px solid var(--blueprint-light); outline-offset: 2px; }
   @media (pointer: coarse) { .presets-consent { min-height: var(--control-touch); } }
   .context-note { margin: 6px 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
-  .intro-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 6px; }
   .error { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; padding: 8px 12px; border-radius: var(--radius); background: var(--oxide-wash); color: var(--oxide-text); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; }
   .error p { margin: 0; flex: 1; }
   .error svg { width: var(--icon-dense); height: var(--icon-dense); flex: none; margin-top: 2px; fill: none; stroke: currentColor; stroke-width: var(--stroke-dense); stroke-linecap: round; }
