@@ -183,6 +183,8 @@
   /** The toolbar button: opens the panel, starting a chat on the active page when none is open. */
   function toggleAiPanel() {
     if (aiPanelOpen) { aiPanelOpen = false; return; }
+    // The button stays while AI is on; a helper that failed to start says why instead of vanishing.
+    if (!$helper?.enabled || !$helper.listening) { session.status = notice("codex.helper_unavailable"); return; }
     if (!codexSelection && $codexStatus?.available && !session.pageInputLocked) askAboutPage();
     aiPanelOpen = true;
   }
@@ -2852,9 +2854,9 @@
       <button class="icon-button" class:active={sideEditorOpen} type="button" aria-label={$t("workspace.pageTextAndTypstSourceView")} aria-pressed={sideEditorOpen} title={$t("workspace.editorViewCtrlShiftE")} onclick={toggleSideEditor}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"></rect><path d="M10 4.5v15"></path></svg>
       </button>
-      {#if settings.aiHelper.enabled && $helper?.enabled}
-        <!-- The AI panel's one way in and back: a toggle beside the other panel toggles, shown only when
-             the helper is really running (the same test the panel uses), with a dot while a
+      {#if settings.aiHelper.enabled}
+        <!-- The AI panel's one way in and back: a toggle beside the other panel toggles, shown while AI
+             helpers are on. If the helper is not running, a click says why. A dot shows while a
              conversation or an unreviewed proposal waits behind it. -->
         <button class="icon-button ai-toggle" class:active={aiPanelOpen} type="button" data-preserve-selection
           aria-label={aiWaiting && !aiPanelOpen ? $t("codex.panelWaiting") : $t("codex.panelTitle")}
