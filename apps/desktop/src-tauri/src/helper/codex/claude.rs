@@ -422,7 +422,7 @@ fn launch(
     let relay = {
         let s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !s.settings.enabled {
-            return Err(problem("share_required", "helper disabled"));
+            return Err(problem("helper_unavailable", "helper disabled"));
         }
         s.relay_path
             .clone()

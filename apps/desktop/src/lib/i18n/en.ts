@@ -587,6 +587,7 @@ export const en = {
     "codex_crashed": "{{assistant}} stopped unexpectedly. Refresh its status or try again.",
     "run_busy": "{{assistant}} is busy. Stop the current run or wait.",
     "share_required": "Select content on the current page before sending.",
+    "helper_unavailable": "The AI helper isn't running. Close other Goodtype windows, then turn AI helpers off and on in Settings.",
     "search": "Codex Claude Code in-app assistant model account MCP servers experimental"
   },
   "proposal": {

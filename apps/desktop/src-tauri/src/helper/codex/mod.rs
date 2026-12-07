@@ -354,7 +354,7 @@ pub async fn helper_codex_run(
         .settings
         .clone();
     if !settings.enabled || !helper.status().listening {
-        return Err(problem("share_required", "helper disabled"));
+        return Err(problem("helper_unavailable", "helper disabled"));
     }
     let run = random_hex(16).map_err(|e| problem("codex_crashed", e))?;
     let conversation = request
@@ -605,7 +605,7 @@ fn actor(
                         let relay = {
                             let s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
                             if !s.settings.enabled {
-                                return Err(problem("share_required", "helper disabled"));
+                                return Err(problem("helper_unavailable", "helper disabled"));
                             }
                             s.relay_path
                                 .clone()

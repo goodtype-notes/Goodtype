@@ -109,7 +109,7 @@ describe("Codex settings", () => {
   it("localizes every contract problem code and falls back for unknown errors", () => {
     for (const lang of ["en", "de"] as const) {
       setLanguage(lang);
-      for (const code of ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "claude_not_found", "claude_version_unsupported", "claude_signed_out", "confinement_failed", "provider_unreachable", "codex_crashed", "run_busy", "share_required"]) {
+      for (const code of ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "claude_not_found", "claude_version_unsupported", "claude_signed_out", "confinement_failed", "provider_unreachable", "codex_crashed", "run_busy", "share_required", "helper_unavailable"]) {
         const text = renderMessage(codexProblem({ code, params: {} }), translate);
         expect(text).not.toContain(`codex.${code}`); expect(text.length).toBeGreaterThan(15);
       }
