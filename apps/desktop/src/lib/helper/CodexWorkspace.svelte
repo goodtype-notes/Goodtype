@@ -5,7 +5,7 @@
     type HelperJob, type SharePayload, type CodexStatus, type CodexRunEvent, type CodexToolEvent, type Proposal } from "../ipc/helper";
   import type { AppSettings } from "../settings";
   import { contextReply, type ContextSession } from "./context";
-  import { canSend, codexProblem } from "./codex";
+  import { assistantNames, canSend, codexProblem } from "./codex";
   import { matchesScope } from "./scope";
   import { sendProposalRevision } from "./proposal";
   import { captureHelperIntent, sameHelperIntent } from "./selection";
@@ -20,7 +20,9 @@
       active?: boolean; cropVersion?: number; needsPixels?: boolean; thumbnail?: Snippet; selectionLabel?: string; defaults: AppSettings["aiHelper"]; session: ContextSession & { readonly pageInputLocked?: boolean; navigateToHelperSource?:(pageId:string,objectId?:string)=>Promise<void> }; onClose: () => void } = $props();
   let allowImages = $state(false);
   $effect(() => { if (!active) allowImages = false; });
-  let model = $state<string | null>(untrack(() => defaults.codexModel)), webSearch = $state(untrack(() => defaults.webSearch));
+  // A conversation keeps the assistant it started with, even if Settings change meanwhile.
+  const assistant = untrack(() => status.assistant);
+  let model = $state<string | null>(untrack(() => assistant === "claude" ? defaults.claudeModel : defaults.codexModel)), webSearch = $state(untrack(() => defaults.webSearch));
   let run = $state<CodexRunEvent | null>(null), text = $state(""), tools = $state<CodexToolEvent[]>([]);
   let jobs = $state<HelperJob[]>([]);
   async function cancelJob(id:string) { if (!run) return; try { await helperCancelJob(run.runId,id); } catch (problem) { error=codexProblem(problem); } }
@@ -159,7 +161,7 @@
       if (!sameHelperIntent(captured, intent())) {
         error = notice("codex.contextChanged"); return false;
       }
-      const result = await helperCodexRun({ prompt, intent: captured, model, webSearch, conversationId, ...(usageOverride ? { usageOverride } : {}) });
+      const result = await helperCodexRun({ prompt, intent: captured, model, webSearch, conversationId, assistant, ...(usageOverride ? { usageOverride } : {}) });
       conversationId = result.conversationId; requestId = result.requestId; grantedPages = [...new Set([...captured.pageIds,...(captured.selection ? [captured.selection.pageId] : [])])]; grantedPresets = captured.presets;
       if (captured.cells && JSON.stringify(captured.cells) !== JSON.stringify(cells)) {
         await helperRevokeAttachment(conversationId, requestId, "@cells"); info = notice("codex.removedContext");
@@ -285,10 +287,10 @@
   </div>
   <div class="composer">
   {#if error}<div class="error" role="alert"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3h.01"/></svg><p>{renderMessage(error, $t)}</p><button class="dismiss" type="button" aria-label={$t("codex.dismissError")} onclick={() => error = ""}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>{/if}
-  <CodexComposer regionContext={Boolean(intent().selection && !share.objectIds.length && !share.strokeIds.length)} blockContext={Boolean(entry)} cellContext={Boolean(cellEntry)} disclosure={$t("codex.handoffShort")} details={$t("codex.contextHandoff", { page: formatNumber(pages.find(page => page.id === destinationPageId)?.number ?? 0), assistant: "Codex", material: $t(cells ? "newPage.mixedMaterial" : presets ? "codex.materialWithPresets" : "codex.material") })} focus={cellEntry?.focus ?? entry?.focus ?? null} focusVersion={cellEntry?.version ?? entry?.version ?? summary?.version ?? 0} promptVersion={suggestionVersion} {initialPrompt} thumbnail={intent().selection ? thumbnail : undefined} {status} selectionLabel={intent().selection ? selectionLabel : undefined} count={intent().selection ? share.objectIds.length + share.strokeIds.length : 0}
+  <CodexComposer regionContext={Boolean(intent().selection && !share.objectIds.length && !share.strokeIds.length)} blockContext={Boolean(entry)} cellContext={Boolean(cellEntry)} disclosure={$t("codex.handoffShort", assistantNames(assistant))} details={$t("codex.contextHandoff", { page: formatNumber(pages.find(page => page.id === destinationPageId)?.number ?? 0), assistant: assistantNames(assistant).assistant, material: $t(cells ? "newPage.mixedMaterial" : presets ? "codex.materialWithPresets" : "codex.material") })} focus={cellEntry?.focus ?? entry?.focus ?? null} focusVersion={cellEntry?.version ?? entry?.version ?? summary?.version ?? 0} promptVersion={suggestionVersion} {initialPrompt} thumbnail={intent().selection ? thumbnail : undefined} {status} selectionLabel={intent().selection ? selectionLabel : undefined} count={intent().selection ? share.objectIds.length + share.strokeIds.length : 0}
     bind:model bind:webSearch {busy} followUp={Boolean(run)} running={Boolean(run && !["done", "failed", "stopped"].includes(run.state))} {stopping} onStop={stop} onEnd={run ? close : undefined} ending={sending || closing} onSend={send} onClose={onHide}>
     {#snippet context()}
-      {#if pixelsOff}<div class="image-notice"><p class="context-note" role="status">{$t(allowImages ? "codex.imagesAllowed" : "codex.imagesOff")}</p>{#if !allowImages}<button type="button" disabled={busy} onclick={() => allowImages = true}>{$t("codex.allowImages")}</button>{/if}</div>{/if}
+      {#if pixelsOff}<div class="image-notice"><p class="context-note" role="status">{$t(allowImages ? "codex.imagesAllowed" : "codex.imagesOff", assistantNames(assistant))}</p>{#if !allowImages}<button type="button" disabled={busy} onclick={() => allowImages = true}>{$t("codex.allowImages")}</button>{/if}</div>{/if}
       {#if cellEntry}
         {#if !cells?.cellIds.length}<button type="button" onclick={() => updateCells(cellEntry?.grant)}>{$t("cellAI.attachActive")}</button>{/if}
         <div class="cell-chips">{#each cells?.cellIds ?? [] as id}<button type="button" aria-label={$t("cellAI.remove", { number: cellEntry.ordered.indexOf(id) + 1 })} onclick={() => updateCells(cells ? { ...cells, cellIds: cells.cellIds.filter(c => c !== id) } : undefined)}>{$t("calculation.cell", { number: cellEntry.ordered.indexOf(id) + 1 })}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>{/each}</div>
@@ -296,11 +298,6 @@
         <label class="presets-consent"><input type="checkbox" checked={cells?.includeOutputs ?? true} onchange={e => cells && updateCells({ ...cells, includeOutputs: e.currentTarget.checked })} />{$t("cellAI.outputs")}</label>
 
       {/if}
-      <label class="presets-consent">{$t("codex.destination")}
-        <select value={destinationPageId} disabled={busy} onchange={event => { destinationPageId = event.currentTarget.value; intentVersion++; }}>
-          {#each pages as page}<option value={page.id}>{$t("codex.pageAttachment", {page: page.number, title: page.title ?? ""})}</option>{/each}
-        </select>
-      </label>
       <fieldset>
       <PageAttachments {pages} selected={pageIds} currentPageId={share.pageId} onToggle={id => void togglePage(id)} />
       {#if presets}<button class="shared-chip" type="button" aria-label={$t("codex.removeShared", { item: $t("codex.presetsChip") })} title={$t("codex.removeShared", { item: $t("codex.presetsChip") })} onclick={() => void togglePresets(false)}>{$t("codex.presetsChip")}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>{/if}

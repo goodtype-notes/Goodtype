@@ -3,10 +3,12 @@
   import type { Snippet } from "svelte";
   import { t, formatNumber } from "../i18n";
   import type { CodexStatus } from "../ipc/helper";
-  import { canSend, composerKey, PROMPT_LIMIT } from "./codex";
+  import { assistantNames, canSend, composerKey, PROMPT_LIMIT } from "./codex";
   let { regionContext = false, blockContext = false, cellContext = false, focus = null, status, count, model = $bindable(null), webSearch = $bindable(true), busy = false, followUp = false, thumbnail, selectionLabel, context, disclosure, initialPrompt = "", focusVersion = 0, promptVersion = 0, details = "", running = false, stopping = false, ending = false, onStop, onEnd, onSend, onClose }:
     { regionContext?: boolean; blockContext?: boolean; cellContext?: boolean; focus?: EditorFocus | null; status: CodexStatus; count: number; model?: string | null; webSearch?: boolean; busy?: boolean; followUp?: boolean; thumbnail?: Snippet; selectionLabel?: string; context?: Snippet; disclosure?: string; initialPrompt?: string; focusVersion?: number; promptVersion?: number; details?: string; running?: boolean; stopping?: boolean; ending?: boolean; onStop?: () => void; onEnd?: () => void; onSend: (prompt: string) => Promise<boolean>; onClose: () => void } = $props();
   const id = $props.id();
+  const names = $derived(assistantNames(status.assistant));
+  const claude = $derived(status.assistant === "claude");
   let prompt = $state("");
   let form = $state<HTMLFormElement>();
   let input = $state<HTMLTextAreaElement>();
@@ -33,13 +35,13 @@
   {#if context}{@render context()}{/if}
   </div>
   <div class="prompt-box">
-    <textarea bind:this={input} class:followup={followUp} aria-label={$t(followUp ? "codex.followUp" : "codex.prompt")} rows={followUp ? 2 : 3} maxlength={promptBudget} bind:value={prompt}
+    <textarea bind:this={input} class:followup={followUp} aria-label={$t(followUp ? "codex.followUp" : "codex.prompt", names)} rows={followUp ? 2 : 3} maxlength={promptBudget} bind:value={prompt}
       placeholder={$t(followUp ? "codex.followUpHint" : cellContext ? "codex.promptCells" : blockContext ? "codex.promptBlock" : regionContext ? "codex.promptRegion" : "codex.promptHint")}
       onkeydown={event => { if (event.key !== "Escape") composerKey(event, send, onClose); }}></textarea>
     <div class="input-actions">
       <label class="select-shell"><span class="sr-only">{$t("codex.model")}</span>
-        <select bind:value={model} disabled={busy || followUp} title={followUp ? $t("codex.fixedOptions") : model ? status.models.find(item => item.id === model)?.label : $t("codex.defaultModelDescription")}>
-          <option value={null}>{$t("codex.defaultModel")}</option>
+        <select bind:value={model} disabled={busy || followUp} title={followUp ? $t("codex.fixedOptions") : model ? status.models.find(item => item.id === model)?.label : $t(claude ? "codex.defaultModelDescriptionClaude" : "codex.defaultModelDescription")}>
+          <option value={null}>{$t(claude ? "codex.defaultModelClaude" : "codex.defaultModel")}</option>
           {#each status.models as item (item.id)}<option value={item.id}>{item.label}</option>{/each}
         </select><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5" /></svg>
       </label>
@@ -58,7 +60,7 @@
     {#if prompt.length}<small>{$t("codex.limit", { length: formatNumber(prompt.length) })}</small>{/if}
     {#if onEnd}<button class="end" type="button" title={$t("proposal.lifetime")} disabled={ending} onclick={onEnd}>{$t("codex.endConversation")}</button>{/if}
   </div>
-  <div id={id + "-details"} class="details" popover="auto"><p>{$t("codex.experimentalHint")}</p><p>{details} {$t("codex.disclosure")}</p><p>{$t("codex.packageDownloads")}</p></div>
+  <div id={id + "-details"} class="details" popover="auto"><p>{$t("codex.experimentalHint", names)}</p><p>{details} {$t("codex.disclosure", names)}</p><p>{$t("codex.packageDownloads")}</p></div>
 </form>
 <style>
   .context-block { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 2px; margin: -2px; }

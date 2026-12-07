@@ -236,6 +236,12 @@ impl Bridge {
         approval: &mut Option<super::request_scope::Receipt>,
     ) -> Result<Vec<ContentBlock>, String> {
         // Public metadata already exposed by MCP tools/list. No notebook access or work budget.
+        if tool == "get_guide" {
+            let topic = args["topic"]
+                .as_str()
+                .ok_or("Pass a topic from the Guides list")?;
+            return Ok(vec![ContentBlock::text(super::guide::guide(topic)?)]);
+        }
         if tool == "get_tools" || tool == "get_tool_info" {
             let catalog = labeled_catalog();
             let value = if tool == "get_tools" {
@@ -1552,6 +1558,12 @@ fn labeled_catalog() -> Vec<(&'static str, Tool)> {
             json!({"name":{"type":"string","description":"Exact tool name from get_tools"}}),
         ),
         (
+            "get_guide",
+            "Guide",
+            "Return one how-to guide from the Goodtype skill. Load it before a task you are unsure about.",
+            json!({"topic":{"enum":super::guide::GUIDES.iter().map(|(t, _)| *t).collect::<Vec<_>>()}}),
+        ),
+        (
             "propose_batch",
             "Group",
             "Group up to twenty reviewed Typst changes on existing pages. Each item names propose_blocks, propose_block_edit or propose_page_text_edit and includes its normal arguments with an explicit stable page ID. The user selects items and applies them in one undo step.",
@@ -1712,6 +1724,7 @@ fn labeled_catalog() -> Vec<(&'static str, Tool)> {
                 (hint, Tool::new(name, description,
                     json!({"type":"object","properties":properties,"required": match name {
                         "get_tool_info" => vec!["name"],
+                        "get_guide" => vec!["topic"],
                         "search" => vec!["query"],
                         "typst_compile" => vec!["source"],
                         "propose_batch" => vec!["summary","items"],

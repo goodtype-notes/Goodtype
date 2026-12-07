@@ -115,7 +115,7 @@ export type AppSettings = {
   developerMode: boolean;
   developerModeForced?: boolean;
   themeId: string;
-  aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
+  aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; assistant: "codex" | "claude"; claudePath: string | null; claudeModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
   uiLanguage: "en" | "de";
   /** Resolved into ordinary Typst source when a new movable text block is created. */
   inlineTextFont: string;
@@ -201,7 +201,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   developerMode: false,
   developerModeForced: false,
   themeId: "",
-  aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow" }, pageLimit: 8 },
+  aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, assistant: "codex", claudePath: null, claudeModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow" }, pageLimit: 8 },
   uiLanguage: "en",
   inlineTextFont: "",
   penPresets: [
@@ -367,6 +367,8 @@ export async function loadSettings(tauriAvailable: boolean): Promise<AppSettings
     aiHelper.permissions = { ...DEFAULT_SETTINGS.aiHelper.permissions, ...loaded.aiHelper?.permissions };
     // Null is the Goodtype Luna default; preserve every nonblank explicit choice.
     if (!aiHelper.codexModel?.trim()) aiHelper.codexModel = null;
+    if (!aiHelper.claudeModel?.trim()) aiHelper.claudeModel = null;
+    if (aiHelper.assistant !== "claude") aiHelper.assistant = "codex";
     aiHelper.pageLimit = clampPageLimit(aiHelper.pageLimit);
     return { ...loaded, aiHelper };
   } catch {

@@ -1,6 +1,7 @@
 mod bridge;
 pub(crate) mod cells;
 pub mod codex;
+mod guide;
 mod jobs;
 #[tauri::command]
 pub fn helper_cancel_job(
@@ -168,6 +169,7 @@ impl Helper {
             relay_problem: s.relay_problem.clone(),
             skill_path: s.skill_path.clone(),
             usage: s.settings.usage,
+            assistant: s.settings.assistant,
             sessions: s.sessions.values().map(|s| s.info.clone()).collect(),
             share: s.share.as_ref().map(|(_, i)| i.clone()),
         }
@@ -220,6 +222,7 @@ impl Helper {
         let (listening, close_conversations) = {
             let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let changed = s.settings.codex_path != settings.codex_path
+                || s.settings.claude_path != settings.claude_path
                 || s.settings.allowed_mcp_servers != settings.allowed_mcp_servers;
             s.settings = settings.clone();
             (s.listening, changed)

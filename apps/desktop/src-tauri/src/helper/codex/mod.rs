@@ -1,3 +1,6 @@
+//! In-app assistants: Codex App Server and, in `claude.rs`, Claude Code. Both share conversations,
+//! grants, run events and the `helper_codex_*` commands; only the process protocol differs.
+mod claude;
 mod client;
 mod config;
 #[cfg(test)]
@@ -19,6 +22,7 @@ pub struct Launch {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexStatus {
+    pub assistant: Assistant,
     pub available: bool,
     pub path: Option<String>,
     pub version: Option<String>,
@@ -48,6 +52,8 @@ pub struct CodexRunRequest {
     pub model: Option<String>,
     pub web_search: bool,
     pub conversation_id: Option<String>,
+    /// Defaults to the assistant chosen in Settings.
+    pub assistant: Option<Assistant>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +65,7 @@ pub struct RunInfo {
 #[derive(Default)]
 pub struct Manager {
     cache: Mutex<Option<(HelperSettings, CodexStatus)>>,
+    claude_cache: Mutex<Option<(HelperSettings, CodexStatus)>>,
     conversations: Mutex<HashMap<String, Conversation>>,
 }
 struct Conversation {
@@ -67,6 +74,7 @@ struct Conversation {
     busy: bool,
     model: Option<String>,
     web: bool,
+    assistant: Assistant,
     control: mpsc::Sender<Control>,
 }
 enum Control {
@@ -149,6 +157,7 @@ fn version_supported(reported: &str) -> bool {
 
 fn probe(settings: &HelperSettings) -> CodexStatus {
     let mut s = CodexStatus {
+        assistant: Assistant::Codex,
         available: false,
         path: None,
         version: None,
@@ -228,27 +237,46 @@ fn probe(settings: &HelperSettings) -> CodexStatus {
 pub async fn helper_codex_status(
     helper: tauri::State<'_, Helper>,
     refresh: Option<bool>,
+    assistant: Option<Assistant>,
 ) -> Result<CodexStatus, UiProblem> {
     let helper = helper.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || status(&helper, refresh.unwrap_or(false)))
-        .await
-        .map_err(|e| problem("codex_crashed", e.to_string()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let assistant = assistant.unwrap_or(
+            helper
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settings
+                .assistant,
+        );
+        status(&helper, refresh.unwrap_or(false), assistant)
+    })
+    .await
+    .map_err(|e| problem("codex_crashed", e.to_string()))
 }
-fn status(helper: &Helper, refresh: bool) -> CodexStatus {
+fn status(helper: &Helper, refresh: bool, assistant: Assistant) -> CodexStatus {
     let settings = helper
         .inner
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings
         .clone();
-    let mut cache = helper.codex.cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = match assistant {
+        Assistant::Codex => &helper.codex.cache,
+        Assistant::Claude => &helper.codex.claude_cache,
+    }
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
     if !refresh
         && let Some((old, s)) = &*cache
         && serde_json::to_value(old).ok() == serde_json::to_value(&settings).ok()
     {
         return s.clone();
     }
-    let s = probe(&settings);
+    let s = match assistant {
+        Assistant::Codex => probe(&settings),
+        Assistant::Claude => claude::probe(&settings),
+    };
     *cache = Some((settings, s.clone()));
     s
 }
@@ -285,12 +313,13 @@ pub async fn helper_codex_run(
             ));
         }
     };
-    let (usage, capture_generation, page_limit) = {
+    let (usage, capture_generation, page_limit, assistant) = {
         let state = helper.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
             state.settings.usage,
             state.generation,
             state.settings.page_limit(),
+            request.assistant.unwrap_or(state.settings.assistant),
         )
     };
     snapshot::check_page_limit(&intent.page_ids, page_limit)?;
@@ -312,7 +341,7 @@ pub async fn helper_codex_run(
     let share = captured.anchor.clone();
     let request_id = captured.request_id.clone();
     let h = helper.inner().clone();
-    let s = tauri::async_runtime::spawn_blocking(move || status(&h, false))
+    let s = tauri::async_runtime::spawn_blocking(move || status(&h, false, assistant))
         .await
         .map_err(|e| problem("codex_crashed", e.to_string()))?;
     if !s.available {
@@ -337,21 +366,30 @@ pub async fn helper_codex_run(
         .conversations
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let selected_model = Some(resolve_model(
-        request.model.as_deref(),
-        settings.codex_model.as_deref(),
-    ));
-    require_model(&s.models, selected_model.as_deref().unwrap())?;
+    let selected_model = Some(match assistant {
+        Assistant::Codex => {
+            resolve_model(request.model.as_deref(), settings.codex_model.as_deref())
+        }
+        Assistant::Claude => resolve_model_or(
+            request.model.as_deref(),
+            settings.claude_model.as_deref(),
+            claude::DEFAULT_MODEL,
+        ),
+    });
+    if !(assistant == Assistant::Claude && selected_model.as_deref() == Some(claude::DEFAULT_MODEL))
+    {
+        require_model(&s.models, selected_model.as_deref().unwrap())?;
+    }
     captured.conversation_id = conversation.clone();
     // Validate the conversation before replacing any live authority.
     if let Some(c) = conversations.get(&conversation) {
         if c.busy {
             return Err(problem("run_busy", "conversation is running"));
         }
-        if c.web != request.web_search || c.model != selected_model {
+        if c.web != request.web_search || c.model != selected_model || c.assistant != assistant {
             return Err(problem(
                 "confinement_failed",
-                "close the conversation before changing model or web search",
+                "close the conversation before changing assistant, model or web search",
             ));
         }
     } else if request.conversation_id.is_some() || conversations.len() >= 2 {
@@ -407,6 +445,7 @@ pub async fn helper_codex_run(
                 cancelled,
                 model: selected_model.clone(),
                 web: request.web_search,
+                assistant,
                 run: run.clone(),
                 busy: true,
                 control: tx,
@@ -419,7 +458,21 @@ pub async fn helper_codex_run(
         let web = request.web_search;
         state(&app, &run, &conversation, "starting", None);
         std::thread::spawn(move || {
-            actor(&a, &h, &id, &s, &settings, model, web, rx, actor_cancelled);
+            match assistant {
+                Assistant::Codex => {
+                    actor(&a, &h, &id, &s, &settings, model, web, rx, actor_cancelled)
+                }
+                Assistant::Claude => claude::actor(
+                    &a,
+                    &h,
+                    &id,
+                    &s,
+                    model.as_deref().unwrap_or(claude::DEFAULT_MODEL),
+                    web,
+                    rx,
+                    actor_cancelled,
+                ),
+            }
             cleanup(&h, &id);
             h.codex
                 .conversations
@@ -791,36 +844,7 @@ fn event(app: &tauri::AppHandle, h: &Helper, id: &str, run: &str, v: &Value) {
         } else {
             "done"
         };
-        let _=app.emit_to("main","helper://codex-tool",json!({"runId":run,"server":server,"tool":tool,"phase":phase,"external":server!="goodtype"}));
-        if server == "goodtype" {
-            let next = match tool {
-                "get_context" | "read_page" | "read_pages" | "render" => Some("reading"),
-                "typst_compile" => Some("checking"),
-                "propose_blocks"
-                | "propose_batch"
-                | "propose_block_edit"
-                | "propose_cell_edit"
-                | "propose_cell_insert" => Some(
-                    if phase == "done"
-                        && h.inner
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .sessions
-                            .values()
-                            .filter(|s| s.conversation.as_deref() == Some(id))
-                            .any(|s| s.proposals.values().any(|p| p.status == "pending"))
-                    {
-                        "ready"
-                    } else {
-                        "preparing"
-                    },
-                ),
-                _ => None,
-            };
-            if let Some(next) = next {
-                state(app, run, id, next, None);
-            }
-        }
+        tool_event(app, h, id, run, server, tool, phase);
     }
     if method == "turn/completed" {
         if let Some(conversation) = h
@@ -850,14 +874,62 @@ fn event(app: &tauri::AppHandle, h: &Helper, id: &str, run: &str, v: &Value) {
         );
     }
 }
+/// One tool step for the panel; Goodtype's own tools also advance the run state.
+fn tool_event(
+    app: &tauri::AppHandle,
+    h: &Helper,
+    id: &str,
+    run: &str,
+    server: &str,
+    tool: &str,
+    phase: &str,
+) {
+    {
+        let _=app.emit_to("main","helper://codex-tool",json!({"runId":run,"server":server,"tool":tool,"phase":phase,"external":server!="goodtype"}));
+        if server == "goodtype" {
+            let next = match tool {
+                "get_context" | "read_page" | "read_pages" | "render" => Some("reading"),
+                "typst_compile" => Some("checking"),
+                "propose_blocks"
+                | "propose_batch"
+                | "propose_page"
+                | "propose_page_text_edit"
+                | "propose_block_edit"
+                | "propose_cell_edit"
+                | "propose_cell_insert" => Some(
+                    if phase == "done"
+                        && h.inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sessions
+                            .values()
+                            .filter(|s| s.conversation.as_deref() == Some(id))
+                            .any(|s| s.proposals.values().any(|p| p.status == "pending"))
+                    {
+                        "ready"
+                    } else {
+                        "preparing"
+                    },
+                ),
+                _ => None,
+            };
+            if let Some(next) = next {
+                state(app, run, id, next, None);
+            }
+        }
+    }
+}
 
 // Null/missing/blank means the app default, never the user's inherited Codex model.
 const DEFAULT_MODEL: &str = "gpt-6-luna";
 fn resolve_model(request: Option<&str>, saved: Option<&str>) -> String {
+    resolve_model_or(request, saved, DEFAULT_MODEL)
+}
+fn resolve_model_or(request: Option<&str>, saved: Option<&str>, default: &str) -> String {
     request
         .filter(|v| !v.trim().is_empty())
         .or(saved.filter(|v| !v.trim().is_empty()))
-        .unwrap_or(DEFAULT_MODEL)
+        .unwrap_or(default)
         .into()
 }
 fn require_model(models: &[Model], selected: &str) -> Result<(), UiProblem> {

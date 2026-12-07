@@ -76,7 +76,7 @@
   $effect(() => {
     if (!available || !$helper?.enabled) { codexStatus.set(null); return; }
     let disposed = false;
-    void helperCodexStatus().then(value => { if (!disposed) codexStatus.set(value); }).catch(() => { if (!disposed) codexStatus.set(null); });
+    void helperCodexStatus(false, $helper.assistant).then(value => { if (!disposed) codexStatus.set(value); }).catch(() => { if (!disposed) codexStatus.set(null); });
     return () => { disposed = true; };
   });
   onMount(() => {

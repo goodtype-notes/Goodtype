@@ -45,6 +45,13 @@ impl Default for HelperPermissions {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum Assistant {
+    #[default]
+    Codex,
+    Claude,
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HelperSettings {
@@ -53,6 +60,10 @@ pub struct HelperSettings {
     pub web_search: bool,
     pub codex_path: Option<String>,
     pub codex_model: Option<String>,
+    /// The in-app assistant used for new conversations.
+    pub assistant: Assistant,
+    pub claude_path: Option<String>,
+    pub claude_model: Option<String>,
     pub allowed_mcp_servers: Vec<String>,
     pub permissions: HelperPermissions,
     /// Most pages one request may hand over, attached or asked for. Clamped by `page_limit()`.
@@ -73,6 +84,9 @@ impl Default for HelperSettings {
             web_search: true,
             codex_path: None,
             codex_model: None,
+            assistant: Assistant::Codex,
+            claude_path: None,
+            claude_model: None,
             allowed_mcp_servers: Vec::new(),
             permissions: HelperPermissions::default(),
             page_limit: 8,
@@ -142,6 +156,7 @@ pub struct HelperStatus {
     pub relay_problem: Option<UiProblem>,
     pub skill_path: Option<String>,
     pub usage: Usage,
+    pub assistant: Assistant,
     pub sessions: Vec<SessionInfo>,
     pub share: Option<ShareInfo>,
 }

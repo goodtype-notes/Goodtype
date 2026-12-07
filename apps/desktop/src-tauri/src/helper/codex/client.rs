@@ -23,13 +23,18 @@ pub struct Client {
 }
 impl Client {
     pub fn spawn(path: &Path, overrides: &[String]) -> Result<Self, String> {
-        let cwd = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let mut command = Command::new(path);
+        let mut args = Vec::new();
         for value in overrides {
-            command.arg("-c").arg(value);
+            args.extend(["-c".to_owned(), value.clone()]);
         }
+        args.extend(["app-server", "--listen", "stdio://"].map(String::from));
+        Self::start(path, &args, tempfile::tempdir().map_err(|e| e.to_string())?)
+    }
+    /// Starts any JSONL child in `cwd`, a private directory that lives as long as the client.
+    pub fn start(path: &Path, args: &[String], cwd: tempfile::TempDir) -> Result<Self, String> {
+        let mut command = Command::new(path);
         command
-            .args(["app-server", "--listen", "stdio://"])
+            .args(args)
             .current_dir(cwd.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -70,7 +75,7 @@ impl Client {
             while let Ok(line) = read_line(&mut reader) {
                 if total < 8192 {
                     total += line.len();
-                    eprintln!("Codex stderr: {} bytes (content withheld)", line.len());
+                    eprintln!("Assistant stderr: {} bytes (content withheld)", line.len());
                 }
             }
         });
@@ -272,6 +277,14 @@ pub fn decline(method: &str) -> Option<Value> {
     }
 }
 pub fn resolve(configured: Option<&str>) -> Result<PathBuf, String> {
+    resolve_named(configured, "codex", &[])
+}
+/// A configured absolute path, else `name` on PATH, else the `extra` install locations.
+pub fn resolve_named(
+    configured: Option<&str>,
+    name: &str,
+    extra: &[PathBuf],
+) -> Result<PathBuf, String> {
     if let Some(path) = configured {
         let path = Path::new(path);
         if !path.is_absolute() {
@@ -279,13 +292,20 @@ pub fn resolve(configured: Option<&str>) -> Result<PathBuf, String> {
         }
         return path.canonicalize().map_err(|e| e.to_string());
     }
-    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let path = dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    let path_dirs = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(&file))
+        .collect::<Vec<_>>();
+    for path in path_dirs.iter().chain(extra) {
         if path.is_file() {
             return path.canonicalize().map_err(|e| e.to_string());
         }
     }
-    Err("codex executable not found".into())
+    Err(format!("{name} executable not found"))
 }
 pub fn version(path: &Path) -> Result<String, String> {
     let mut cmd = Command::new(path);
