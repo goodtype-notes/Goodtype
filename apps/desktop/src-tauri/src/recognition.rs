@@ -327,15 +327,26 @@ mod native {
         apartment: windows::Win32::System::Com::COINIT,
         work: impl FnOnce() -> windows::core::Result<T> + Send + 'static,
     ) -> Result<T, String> {
+        // Windows ink analysis caches COM objects process-wide. If the multithreaded apartment
+        // is torn down when a recognition thread exits, the next analysis crashes, so the
+        // apartment is kept alive for the life of the process.
+        static KEEP_MTA: std::sync::Once = std::sync::Once::new();
+        KEEP_MTA.call_once(|| {
+            // SAFETY: plain Win32 call; the cookie is deliberately never released.
+            let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+        });
         std::thread::spawn(move || unsafe {
-            CoInitializeEx(None, apartment).ok()?;
-            let result = work();
+            CoInitializeEx(None, apartment)
+                .ok()
+                .map_err(|error| error.message())?;
+            // A WinRT error holds COM error info; it must become text and be released while the
+            // apartment is still open, or releasing it afterwards crashes the process.
+            let result = work().map_err(|error| error.message());
             CoUninitialize();
             result
         })
         .join()
         .map_err(|_| "the recognition thread stopped unexpectedly".to_owned())?
-        .map_err(|error| error.message())
     }
 
     pub fn capabilities() -> Vec<String> {
@@ -553,6 +564,53 @@ mod tests {
         let result = native::recognize_text(&strokes, None).expect("text recognition");
         eprintln!("recognizers {:?}, text {:?}", capabilities, result.text);
         assert!(!result.text.trim().is_empty());
+    }
+
+    /// Indexes a real notebook end to end and prints what search would find. Point it at a copy:
+    /// `GOODTYPE_INDEX_NOTEBOOK=<dir> cargo test -- --ignored --nocapture indexes_a_real_notebook`.
+    #[test]
+    #[ignore = "needs a notebook copy in GOODTYPE_INDEX_NOTEBOOK"]
+    fn indexes_a_real_notebook() {
+        use goodtype_core::storage;
+        let Ok(root) = std::env::var("GOODTYPE_INDEX_NOTEBOOK") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let stale = storage::stale_recognition_pages(&root).unwrap();
+        eprintln!("stale pages: {stale:?}");
+        for page in &stale {
+            let started = std::time::Instant::now();
+            let ink = storage::recognition_ink(&root, page).unwrap();
+            let (lines, drawings) = native::analyze(&ink.strokes).unwrap();
+            let elapsed = started.elapsed();
+            let text: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+            eprintln!(
+                "{page}: {} strokes, {} lines, {} drawings, {elapsed:?}\n  {}",
+                ink.strokes.len(),
+                lines.len(),
+                drawings.len(),
+                text.join("\n  ")
+            );
+            let stored = storage::store_recognition(
+                &root,
+                page,
+                storage::InkRecognition {
+                    engine: "windows-ink-analysis".into(),
+                    language: native::language(),
+                    ink_hash: ink.ink_hash,
+                    lines,
+                    drawings,
+                },
+            )
+            .unwrap();
+            assert!(stored);
+        }
+        assert!(storage::stale_recognition_pages(&root).unwrap().is_empty());
+        if let Ok(query) = std::env::var("GOODTYPE_INDEX_QUERY") {
+            for hit in storage::search_notebook(&root, &query).unwrap() {
+                eprintln!("hit p{} {} {:?} {:?}", hit.page_number, hit.kind, hit.excerpt, hit.boxes);
+            }
+        }
     }
 
     #[test]
