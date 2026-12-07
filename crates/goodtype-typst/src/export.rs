@@ -1516,13 +1516,18 @@ fn offset_point(point: ShapePoint, handle: Option<ShapePoint>) -> ShapePoint {
 }
 
 fn transformed_point(point: ExportPoint, transform: ExportTransform) -> ExportPoint {
-    let x = point.x * transform.scale_x;
-    let y = point.y * transform.scale_y;
-    let radians = transform.rotation_degrees.to_radians();
+    let (x, y) = goodtype_core::Transform {
+        translate_x: transform.translate_x,
+        translate_y: transform.translate_y,
+        scale_x: transform.scale_x,
+        scale_y: transform.scale_y,
+        rotation: transform.rotation_degrees,
+    }
+    .apply(point.x, point.y);
+    // Placement moves a sample; how hard it was pressed does not change.
     ExportPoint {
-        x: x * radians.cos() - y * radians.sin() + transform.translate_x,
-        y: x * radians.sin() + y * radians.cos() + transform.translate_y,
-        // Placement moves a sample; how hard it was pressed does not change.
+        x,
+        y,
         pressure: point.pressure,
     }
 }

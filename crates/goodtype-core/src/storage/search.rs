@@ -1,8 +1,9 @@
 //! Case-insensitive search across a notebook's Typst sources, and the list of PDF backgrounds
 //! whose text the frontend searches with the PDF library it already renders them with.
 //!
-//! Read-only, and deliberately without an index: the canonical files are the index. Nothing here
-//! writes, so a search can run against a notebook another window is editing.
+//! Read-only. Typed content is searched in the canonical files themselves; handwriting is searched
+//! in the derived `recognition/` index (ADR 0056), and only where that index matches the current
+//! ink. Nothing here writes, so a search can run against a notebook another window is editing.
 
 use std::path::Path;
 
@@ -20,9 +21,22 @@ pub struct SearchHit {
     pub page_id: String,
     pub page_number: usize,
     pub object_id: String,
-    /// `pageText` for a page's Page text, `block` for a movable Typst block.
+    /// `pageText` for a page's Page text, `block` for a movable Typst block, `handwriting` for a
+    /// line of recognized ink.
     pub kind: &'static str,
     pub excerpt: String,
+    /// Where a handwriting match sits, as fractions of the page from its top left.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<MatchBox>,
+}
+
+/// A highlight box in fractions of the page, the same shape PDF text matches use.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+pub struct MatchBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Case-insensitive search across the notebook's Typst block sources, in manifest page order.
@@ -66,13 +80,72 @@ pub fn search_notebook(selected_root: &Path, query: &str) -> Result<Vec<SearchHi
                     "block"
                 },
                 excerpt,
+                boxes: Vec::new(),
             });
+            if hits.len() >= MAX_SEARCH_RESULTS {
+                return Ok(hits);
+            }
+        }
+        for hit in handwriting_hits(&root, &page, page_index + 1, &needle) {
+            hits.push(hit);
             if hits.len() >= MAX_SEARCH_RESULTS {
                 return Ok(hits);
             }
         }
     }
     Ok(hits)
+}
+
+/// Matches in a page's recognized handwriting, one per line. Stale recognition is skipped: the
+/// boxes would point at ink that has since moved or been erased.
+pub(crate) fn handwriting_hits(
+    root: &Path,
+    page: &Page,
+    page_number: usize,
+    needle: &str,
+) -> Vec<SearchHit> {
+    let Some(recognition) = super::recognition::current_recognition(root, page) else {
+        return Vec::new();
+    };
+    let (width, height) = (page.geometry.width_pt, page.geometry.height_pt);
+    recognition
+        .ink
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let rects = super::recognition::line_match_rects(line, needle)?;
+            let excerpt = match_excerpt(&line.text, needle).unwrap_or_else(|| line.text.clone());
+            Some(SearchHit {
+                page_id: page.id.clone(),
+                page_number,
+                object_id: format!("ink-line-{}", index + 1),
+                kind: "handwriting",
+                excerpt,
+                boxes: rects
+                    .iter()
+                    .filter_map(|rect| page_box(*rect, width, height))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// A box in page points as page fractions, clipped to the page; `None` when it lies off it.
+fn page_box(rect: [f64; 4], width: f64, height: f64) -> Option<MatchBox> {
+    if !(width > 0.0 && height > 0.0) || rect.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let left = rect[0].clamp(0.0, width);
+    let top = rect[1].clamp(0.0, height);
+    let right = (rect[0] + rect[2]).clamp(0.0, width);
+    let bottom = (rect[1] + rect[3]).clamp(0.0, height);
+    (right > left && bottom > top).then(|| MatchBox {
+        x: left / width,
+        y: top / height,
+        width: (right - left) / width,
+        height: (bottom - top) / height,
+    })
 }
 
 /// A page whose background is one page of an imported PDF.

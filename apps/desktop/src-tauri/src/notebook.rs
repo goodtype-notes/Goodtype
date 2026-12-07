@@ -248,8 +248,9 @@ pub(crate) async fn on_page<T: Send + 'static>(
     .await
 }
 
-/// For the read-only operations that touch no history at all, and so need no lock.
-async fn on_root<T: Send + 'static>(
+/// For the operations that touch no history at all, and so need no lock: reads, and the derived
+/// `recognition/` index, which is outside every page's canonical file set.
+pub(crate) async fn on_root<T: Send + 'static>(
     roots: &tauri::State<'_, AllowedRoots>,
     root: String,
     operation: impl FnOnce(&Path) -> Result<T, NotebookError> + Send + 'static,

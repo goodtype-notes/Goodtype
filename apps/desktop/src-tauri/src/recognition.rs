@@ -200,6 +200,83 @@ pub async fn recognize_math(
     .map_err(|e| e.to_string())?
 }
 
+/// Whether the machine is saving energy. Background recognition never runs in a saver mode.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Power {
+    pub on_battery: bool,
+    pub saver: bool,
+}
+
+/// One step of background handwriting indexing (ADR 0056).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStep {
+    /// The page whose recognition was just stored.
+    pub indexed: Option<String>,
+    /// Pages still missing or stale after this step.
+    pub remaining: usize,
+    /// `saver` or `battery` when the step did nothing because of power; the caller waits.
+    pub paused: Option<&'static str>,
+}
+
+/// Recognize at most one stale page, `prefer` first, and store it under `recognition/`. One page
+/// per call keeps each step short, so the frontend can stop between pages the moment the pen
+/// comes down. Reads the stored ink only; canonical files are never written.
+#[tauri::command]
+pub async fn index_handwriting(
+    roots: tauri::State<'_, crate::workspace::AllowedRoots>,
+    root: String,
+    prefer: Option<String>,
+    plugged_only: bool,
+) -> Result<IndexStep, crate::notebook::NotebookError> {
+    use crate::notebook::NotebookError;
+    use goodtype_core::storage;
+    crate::notebook::on_root(&roots, root, move |root| {
+        let power = native::power();
+        let paused = if power.saver {
+            Some("saver")
+        } else if plugged_only && power.on_battery {
+            Some("battery")
+        } else {
+            None
+        };
+        let stale = storage::stale_recognition_pages(root)?;
+        if paused.is_some() || stale.is_empty() {
+            return Ok(IndexStep {
+                indexed: None,
+                remaining: stale.len(),
+                paused,
+            });
+        }
+        let page_id = prefer
+            .filter(|page| stale.contains(page))
+            .unwrap_or_else(|| stale[0].clone());
+        let ink = storage::recognition_ink(root, &page_id)?;
+        let (lines, drawings) = if ink.strokes.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            native::analyze(&ink.strokes).map_err(NotebookError::other)?
+        };
+        let stored = storage::store_recognition(
+            root,
+            &page_id,
+            storage::InkRecognition {
+                engine: "windows-ink-analysis".into(),
+                language: native::language(),
+                ink_hash: ink.ink_hash,
+                lines,
+                drawings,
+            },
+        )?;
+        Ok(IndexStep {
+            indexed: stored.then_some(page_id),
+            remaining: stale.len() - usize::from(stored),
+            paused: None,
+        })
+    })
+    .await
+}
+
 #[cfg(not(windows))]
 mod native {
     use super::{Strokes, TextRecognition};
@@ -212,11 +289,29 @@ mod native {
     ) -> Result<TextRecognition, String> {
         Err("handwriting recognition is only available on Windows".into())
     }
+    pub fn analyze(
+        _strokes: &[goodtype_core::storage::RecognitionStroke],
+    ) -> Result<
+        (
+            Vec<goodtype_core::storage::RecognizedLine>,
+            Vec<goodtype_core::storage::RecognizedRegion>,
+        ),
+        String,
+    > {
+        Err("handwriting recognition is only available on Windows".into())
+    }
+    pub fn language() -> String {
+        String::new()
+    }
+    pub fn power() -> super::Power {
+        super::Power::default()
+    }
 }
 
 #[cfg(windows)]
 mod native {
     use super::{Strokes, TextRecognition, origin};
+    use goodtype_core::storage::{RecognizedLine, RecognizedRegion, RecognizedWord};
     use windows::Foundation::Point;
     use windows::UI::Input::Inking::{
         InkRecognitionTarget, InkRecognizerContainer, InkStrokeBuilder, InkStrokeContainer,
@@ -301,6 +396,125 @@ mod native {
             })
         })
     }
+
+    /// Whole-page layout analysis: Windows splits ink into written lines of words and drawings,
+    /// so sketches never pose as text. Boxes come back in page points; stroke ids are ours.
+    pub fn analyze(
+        strokes: &[goodtype_core::storage::RecognitionStroke],
+    ) -> Result<(Vec<RecognizedLine>, Vec<RecognizedRegion>), String> {
+        use std::collections::HashMap;
+        use windows::UI::Input::Inking::Analysis::{
+            IInkAnalysisNode, InkAnalysisInkWord, InkAnalysisNodeKind,
+            InkAnalyzer,
+        };
+        use windows::core::Interface;
+        let strokes = strokes.to_vec();
+        on_com_thread(COINIT_MULTITHREADED, move || {
+            let polylines: Strokes = strokes.iter().map(|stroke| stroke.points.clone()).collect();
+            let (left, top) = origin(&polylines);
+            let builder = InkStrokeBuilder::new()?;
+            let analyzer = InkAnalyzer::new()?;
+            let mut ids = HashMap::new();
+            for stroke in &strokes {
+                let points: Vec<Point> = stroke
+                    .points
+                    .iter()
+                    .map(|point| Point {
+                        X: (MARGIN_DIP + (point[0] - left) * DIP_PER_PT) as f32,
+                        Y: (MARGIN_DIP + (point[1] - top) * DIP_PER_PT) as f32,
+                    })
+                    .collect();
+                let native =
+                    builder.CreateStroke(&windows_collections::IIterable::from(points))?;
+                ids.insert(native.Id()?, stroke.id.clone());
+                analyzer.AddDataForStroke(&native)?;
+            }
+            analyzer.AnalyzeAsync()?.get()?;
+            let to_page = |r: windows::Foundation::Rect| {
+                [
+                    (f64::from(r.X) - MARGIN_DIP) / DIP_PER_PT + left,
+                    (f64::from(r.Y) - MARGIN_DIP) / DIP_PER_PT + top,
+                    f64::from(r.Width) / DIP_PER_PT,
+                    f64::from(r.Height) / DIP_PER_PT,
+                ]
+            };
+            let stroke_ids = |node: &IInkAnalysisNode| -> windows::core::Result<Vec<String>> {
+                Ok(node
+                    .GetStrokeIds()?
+                    .into_iter()
+                    .filter_map(|id| ids.get(&id).cloned())
+                    .collect())
+            };
+            let root = analyzer.AnalysisRoot()?;
+            let mut lines = Vec::new();
+            for node in root.FindNodes(InkAnalysisNodeKind::Line)? {
+                let mut words = Vec::new();
+                for child in node.Children()? {
+                    if child.Kind()? != InkAnalysisNodeKind::InkWord {
+                        continue;
+                    }
+                    let word: InkAnalysisInkWord = child.cast()?;
+                    let text = word.RecognizedText()?.to_string();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    words.push(RecognizedWord {
+                        text,
+                        rect: to_page(child.BoundingRect()?),
+                        stroke_ids: stroke_ids(&child)?,
+                    });
+                }
+                if words.is_empty() {
+                    continue;
+                }
+                // Built from the words, so a search match maps back onto word boxes exactly.
+                let text = words
+                    .iter()
+                    .map(|word| word.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                lines.push(RecognizedLine {
+                    text,
+                    rect: to_page(node.BoundingRect()?),
+                    words,
+                });
+            }
+            let mut drawings = Vec::new();
+            for node in root.FindNodes(InkAnalysisNodeKind::InkDrawing)? {
+                drawings.push(RecognizedRegion {
+                    rect: to_page(node.BoundingRect()?),
+                    stroke_ids: stroke_ids(&node)?,
+                });
+            }
+            Ok((lines, drawings))
+        })
+    }
+
+    /// The user's locale, which is what selects the Windows handwriting recognizer.
+    pub fn language() -> String {
+        use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+        let mut buffer = [0u16; 85];
+        // SAFETY: the buffer and its length are passed together; the call writes at most that.
+        let written = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+        if written <= 1 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buffer[..written as usize - 1])
+    }
+
+    /// Battery saver or Energy saver is on. Background recognition waits while it is.
+    pub fn power() -> super::Power {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: a plain out-parameter struct owned by this frame.
+        if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+            return super::Power::default();
+        }
+        super::Power {
+            on_battery: status.ACLineStatus == 0,
+            saver: status.SystemStatusFlag == 1,
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -316,13 +530,26 @@ mod tests {
             "no handwriting recognizer installed"
         );
         // "1", then "7": vertical bar; bar with a top stroke. Page points, roughly 20pt tall.
-        let strokes = vec![
+        let strokes: Strokes = vec![
             (0..=20).map(|i| [10.0, 10.0 + f64::from(i)]).collect(),
             (0..=10)
                 .map(|i| [24.0 + f64::from(i), 10.0])
                 .chain((0..=20).map(|i| [34.0 - f64::from(i) * 0.4, 10.0 + f64::from(i)]))
                 .collect(),
         ];
+        let ink: Vec<_> = strokes
+            .iter()
+            .enumerate()
+            .map(|(index, points)| goodtype_core::storage::RecognitionStroke {
+                id: format!("stroke-{index}"),
+                points: points.clone(),
+            })
+            .collect();
+        let (lines, _) = native::analyze(&ink).expect("ink analysis");
+        eprintln!("analysis {lines:?}, language {:?}", native::language());
+        let words = lines.iter().flat_map(|line| &line.words);
+        assert!(words.clone().all(|word| !word.stroke_ids.is_empty()));
+        assert!(words.flat_map(|word| &word.stroke_ids).all(|id| id.starts_with("stroke-")));
         let result = native::recognize_text(&strokes, None).expect("text recognition");
         eprintln!("recognizers {:?}, text {:?}", capabilities, result.text);
         assert!(!result.text.trim().is_empty());

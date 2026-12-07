@@ -247,6 +247,7 @@ fn main() {
             export::render_notebook_cover,
             recognition::recognition_capabilities,
             recognition::recognize_ink_text,
+            recognition::index_handwriting,
             recognition::recognize_ink_math,
             recognition::prepare_math_recognition,
             addons::recognize::remove_math_recognizer,

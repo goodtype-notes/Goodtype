@@ -299,6 +299,20 @@ pub struct Transform {
     pub rotation: f64,
 }
 
+impl Transform {
+    /// Where a point in a stroke's own coordinates lands on the page, in points: scale, rotate
+    /// by `rotation` degrees about the stroke origin, then translate. Export and the recognition
+    /// index both place ink through this one function.
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = (x * self.scale_x, y * self.scale_y);
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        (
+            x * cos - y * sin + self.translate_x,
+            x * sin + y * cos + self.translate_y,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path};

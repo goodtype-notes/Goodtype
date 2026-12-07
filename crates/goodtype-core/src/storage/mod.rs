@@ -20,6 +20,7 @@ mod history;
 mod pages;
 mod paths;
 mod proposal;
+mod recognition;
 mod recovery;
 mod search;
 mod validate;
@@ -50,12 +51,17 @@ pub use pages::{
     save_notebook, undo_structure,
 };
 pub use proposal::*;
+pub use recognition::{
+    InkRecognition, PageRecognition, RECOGNITION_SCHEMA_VERSION, RecognitionInk, RecognitionStroke,
+    RecognizedLine, RecognizedRegion, RecognizedWord, read_recognition, recognition_ink,
+    stale_recognition_pages, store_recognition,
+};
 pub use recovery::{
     RecoveryCandidate, discard_recovery_candidate, list_recovery_candidates,
     restore_recovery_candidate,
 };
 pub use search::{
-    PdfBackgroundPage, SearchHit, match_excerpt, pdf_background_pages, search_needle,
+    MatchBox, PdfBackgroundPage, SearchHit, match_excerpt, pdf_background_pages, search_needle,
     search_notebook,
 };
 pub use validate::raise_schema_version;
