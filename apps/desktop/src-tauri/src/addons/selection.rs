@@ -1,5 +1,5 @@
 use super::{session, *};
-use crate::helper::proposals::ProposalItem;
+use crate::helper::proposals::{ProposalItem, append_page_object, page_max_z};
 use goodtype_core::{
     ObjectFields, PageGeometry, PageObject,
     storage::{self, NotebookSnapshot, ProposalBase, StorageError},
@@ -933,38 +933,20 @@ impl Proposals {
             pending.remove(id);
             return Err(stale);
         }
-        let mut z = candidate
-            .page
-            .objects
-            .iter()
-            .map(|o| o.fields().z_index)
-            .chain(
-                candidate
-                    .ink_layers
-                    .iter()
-                    .flat_map(|l| l.strokes.iter().map(|s| s.z_index)),
-            )
-            .max()
-            .unwrap_or(0);
+        let mut z = page_max_z(&candidate);
         for item in &p.review.items {
-            let mut object = item.object.clone();
+            let object = item.object.clone();
             let path = object
                 .searchable_source()
                 .ok_or_else(|| invalid("addon-invalid-response"))?
                 .to_owned();
-            let fields = object.fields_mut();
-            z = z
-                .checked_add(1)
-                .ok_or_else(|| invalid("addon-invalid-response"))?;
-            fields.z_index = z;
-            fields.reading_order = candidate
-                .page
-                .reading_order
-                .len()
-                .try_into()
-                .map_err(|_| invalid("addon-invalid-response"))?;
-            candidate.page.reading_order.push(fields.id.clone());
-            candidate.page.objects.push(object);
+            append_page_object(
+                &mut candidate.page.objects,
+                &mut candidate.page.reading_order,
+                object,
+                &mut z,
+            )
+            .map_err(|_| invalid("addon-invalid-response"))?;
             candidate.blocks.push(storage::StoredFile {
                 path,
                 bytes: item.source.as_bytes().to_vec(),
