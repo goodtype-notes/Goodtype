@@ -725,9 +725,5 @@ fn project_file_id(name: &str) -> FileId {
 }
 
 #[cfg(test)]
-#[path = "computation_spike.rs"]
-mod computation_spike;
-
-#[cfg(test)]
 #[path = "content_package_tests.rs"]
 mod content_package_tests;

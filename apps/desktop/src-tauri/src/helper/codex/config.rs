@@ -1,3 +1,4 @@
+use super::bridge;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
@@ -11,37 +12,6 @@ pub const HARDENING: &[(&str, bool)] = &[
     ("remote_plugin", false),
     ("tool_suggest", false),
     ("skip_host_skill_discovery", true),
-];
-const GOODTYPE_TOOLS: &[&str] = &[
-    "get_tools",
-    "get_tool_info",
-    "get_guide",
-    "status",
-    "get_context",
-    "list_pages",
-    "read_page",
-    "read_pages",
-    "job_start",
-    "job_status",
-    "job_result",
-    "job_cancel",
-    "render",
-    "transcribe",
-    "search",
-    "request_scope",
-    "typst_compile",
-    "propose_block_edit",
-    "propose_cell_edit",
-    "propose_cell_insert",
-    "propose_page_text_edit",
-    "propose_blocks",
-    "propose_batch",
-    "propose_page",
-    "proposal_status",
-    "presets_list",
-    "preset_read",
-    "preset_preview",
-    "propose_preset",
 ];
 fn quoted(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization")
@@ -90,9 +60,10 @@ pub fn overrides(
         // proposal review; Codex's approval_policy=never otherwise rejects these MCP calls.
         "mcp_servers.goodtype.default_tools_approval_mode=\"approve\"".into(),
     ]);
-    for tool in GOODTYPE_TOOLS {
+    for tool in bridge::catalog() {
         values.push(format!(
-            "mcp_servers.goodtype.tools.{tool}.approval_mode=\"approve\""
+            "mcp_servers.goodtype.tools.{}.approval_mode=\"approve\"",
+            tool.name
         ));
     }
     values
@@ -181,9 +152,9 @@ pub fn check_config(config: &Value, allowed: &[String], web: bool) -> Result<(),
     }
     let goodtype = &servers["goodtype"];
     if goodtype["default_tools_approval_mode"] != "approve"
-        || GOODTYPE_TOOLS
+        || bridge::catalog()
             .iter()
-            .any(|tool| goodtype["tools"][tool]["approval_mode"] != "approve")
+            .any(|tool| goodtype["tools"][tool.name.as_ref()]["approval_mode"] != "approve")
     {
         return Err("Goodtype tool approval policy did not read back as approved".into());
     }
@@ -285,8 +256,8 @@ mod tests {
             c["config"]["features"][k] = json!(v);
         }
         c["config"]["mcp_servers"]["goodtype"]["default_tools_approval_mode"] = json!("approve");
-        for tool in GOODTYPE_TOOLS {
-            c["config"]["mcp_servers"]["goodtype"]["tools"][tool]["approval_mode"] =
+        for tool in bridge::catalog() {
+            c["config"]["mcp_servers"]["goodtype"]["tools"][tool.name.as_ref()]["approval_mode"] =
                 json!("approve");
         }
         let allowed = ["solidworks".to_owned()];
@@ -350,26 +321,19 @@ mod tests {
         }
     }
     #[test]
-    fn catalog_matches_preapproved_tools_and_page_text_policy_is_required() {
-        let mut catalog: Vec<String> = crate::helper::bridge::catalog()
-            .into_iter()
-            .map(|tool| tool.name.into_owned())
-            .collect();
-        let mut approved: Vec<String> = GOODTYPE_TOOLS.iter().map(|t| (*t).to_owned()).collect();
-        catalog.sort();
-        approved.sort();
-        assert_eq!(catalog, approved);
-        let preset = crate::helper::bridge::catalog()
-            .into_iter()
+    fn proposal_schemas_and_tool_approval_policy_are_required() {
+        let catalog = bridge::catalog();
+        let preset = catalog
+            .iter()
             .find(|tool| tool.name == "propose_preset")
             .unwrap();
         assert_eq!(
             preset.input_schema["required"],
             json!(["source", "name", "candidateHash"])
         );
-        assert!(!catalog.iter().any(|name| name.contains("install")));
-        let page_text = crate::helper::bridge::catalog()
-            .into_iter()
+        assert!(!catalog.iter().any(|tool| tool.name.contains("install")));
+        let page_text = catalog
+            .iter()
             .find(|tool| tool.name == "propose_page_text_edit")
             .unwrap();
         assert_eq!(
@@ -383,8 +347,8 @@ mod tests {
         for (k, v) in HARDENING {
             c["config"]["features"][k] = json!(v);
         }
-        for tool in GOODTYPE_TOOLS {
-            c["config"]["mcp_servers"]["goodtype"]["tools"][tool]["approval_mode"] =
+        for tool in bridge::catalog() {
+            c["config"]["mcp_servers"]["goodtype"]["tools"][tool.name.as_ref()]["approval_mode"] =
                 json!("approve");
         }
         let i = json!({"data":[{"name":"goodtype","tools":{"status":{}},"serverInfo":{},"runtimeStatus":"ready"}],"nextCursor":null});

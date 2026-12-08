@@ -1,5 +1,5 @@
 use super::{selection, *};
-use crate::helper::proposals::ProposalItem;
+use crate::helper::proposals::{ProposalItem, append_page_object, page_max_z};
 use goodtype_core::addon_data::{AddonData, AddonEntry};
 use goodtype_core::{
     ObjectFields, PageBackground, PageGeometry, PageObject, ShapeGeometry, ShapePoint, ShapeStyle,
@@ -943,19 +943,7 @@ impl PreviewPage {
     }
 
     pub fn insert(self, snapshot: &mut storage::NotebookSnapshot) -> Result<(), String> {
-        let last = snapshot
-            .page
-            .objects
-            .iter()
-            .map(|obj| obj.fields().z_index)
-            .chain(
-                snapshot
-                    .ink_layers
-                    .iter()
-                    .flat_map(|layer| layer.strokes.iter().map(|stroke| stroke.z_index)),
-            )
-            .max()
-            .unwrap_or(0);
+        let last = page_max_z(snapshot);
         append(
             self.items,
             &mut snapshot.page.objects,
@@ -976,21 +964,14 @@ fn append(
     mut z: i32,
 ) -> Result<(), String> {
     for item in items {
-        let mut object = item.object;
+        let object = item.object;
         if let Some(path) = object.searchable_source() {
             blocks.push(storage::StoredFile {
                 path: path.into(),
                 bytes: item.source.into_bytes(),
             });
         }
-        let fields = object.fields_mut();
-        z = z.checked_add(1).ok_or(INVALID)?;
-        fields.z_index = z;
-        if fields.group_id.is_none() {
-            fields.reading_order = order.len().try_into().map_err(|_| INVALID)?;
-            order.push(fields.id.clone());
-        }
-        objects.push(object);
+        append_page_object(objects, order, object, &mut z).map_err(|_| INVALID)?;
     }
     Ok(())
 }

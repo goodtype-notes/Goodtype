@@ -39,6 +39,9 @@ pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PDF_BYTES: usize = 128 * 1024 * 1024;
 
 impl SourceRole {
+    pub(crate) const ALL: [Self; 4] =
+        [Self::Block, Self::Calculation, Self::Asset, Self::Reference];
+
     /// The one directory a file in this role may live in.
     pub fn directory(self) -> &'static str {
         match self {

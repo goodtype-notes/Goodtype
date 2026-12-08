@@ -108,15 +108,6 @@ fn admit_recent_root(
     path_string(allow_root(roots, path)?)
 }
 
-#[tauri::command]
-pub fn open_recent_root(
-    app: tauri::AppHandle,
-    roots: tauri::State<'_, AllowedRoots>,
-    root: String,
-) -> Result<String, String> {
-    admit_recent_root(&app, &roots, &root)
-}
-
 /// Re-admit the notebook that was still open before a reload or application exit.
 /// A stale marker is cleared so a missing notebook cannot fail every future launch.
 #[tauri::command]
@@ -247,7 +238,6 @@ pub async fn record_notebook_page(
 
 /// Mark an explicit return to the library. Application exit deliberately does not call this:
 /// leaving a notebook open is what makes it eligible for startup restoration.
-#[tauri::command]
 pub fn close_notebook_session(
     app: tauri::AppHandle,
     roots: tauri::State<'_, AllowedRoots>,

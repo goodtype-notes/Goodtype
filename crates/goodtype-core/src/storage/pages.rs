@@ -33,6 +33,7 @@ pub fn create_notebook(
     save_to_root(&root, snapshot).map(|_| ())
 }
 
+/// Test support for saving a snapshot over an existing notebook.
 pub fn save_notebook(
     selected_root: &Path,
     snapshot: &NotebookSnapshot,

@@ -426,3 +426,61 @@ fn initial_and_followup_payloads_pin_model_and_medium_effort() {
         }
     }
 }
+
+#[test]
+fn every_catalog_tool_has_a_panel_activity_classification() {
+    for tool in crate::helper::bridge::catalog() {
+        assert!(tool_activity(&tool.name).is_some(), "{}", tool.name);
+    }
+    assert_eq!(tool_activity("unknown"), None);
+}
+
+#[test]
+fn preset_tools_advance_panel_state() {
+    for (tool, activity) in [
+        ("presets_list", ToolActivity::Progress("reading")),
+        ("preset_read", ToolActivity::Progress("reading")),
+        ("preset_preview", ToolActivity::Progress("checking")),
+        ("propose_preset", ToolActivity::Proposal),
+    ] {
+        assert_eq!(tool_activity(tool), Some(activity), "{tool}");
+    }
+}
+
+#[test]
+fn issue_launch_refuses_a_revoked_request() {
+    let helper = Helper::default();
+    helper.inner.lock().unwrap().settings.enabled = true;
+    let share = SharePayload {
+        root: "test".into(),
+        page_id: "page".into(),
+        object_ids: vec![],
+        stroke_ids: vec![],
+        crop_pt: Rect {
+            x: 0.,
+            y: 0.,
+            width: 1.,
+            height: 1.,
+        },
+        session_ids: None,
+    };
+    let info = ShareInfo {
+        page_id: share.page_id.clone(),
+        page_number: 1,
+        object_count: 0,
+        crop_pt: share.crop_pt,
+        session_ids: vec![],
+        shared_at: 0,
+    };
+    let result = issue_launch(
+        &helper,
+        "test-token".into(),
+        "conversation",
+        &share,
+        &info,
+        "revoked",
+        &Arc::default(),
+    );
+    assert_eq!(result.unwrap_err().code, "stale_request");
+    assert!(helper.inner.lock().unwrap().pending_launches.is_empty());
+}

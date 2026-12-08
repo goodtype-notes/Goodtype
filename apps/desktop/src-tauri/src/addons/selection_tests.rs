@@ -217,6 +217,24 @@ fn reviewed_insert_is_one_undo_step_without_ai() {
         before.page.objects.len() + 1
     );
     let added = result.snapshot.page.objects.last().unwrap();
+    let previous_z = before
+        .page
+        .objects
+        .iter()
+        .map(|object| object.fields().z_index)
+        .chain(
+            before
+                .ink_layers
+                .iter()
+                .flat_map(|layer| layer.strokes.iter().map(|stroke| stroke.z_index)),
+        )
+        .max()
+        .unwrap();
+    assert_eq!(added.fields().z_index, previous_z + 1);
+    assert_eq!(
+        added.fields().reading_order as usize,
+        before.page.reading_order.len()
+    );
     assert!(added.fields().id.starts_with("addon-a-"));
     assert_eq!(
         result.snapshot.page.reading_order.last(),
