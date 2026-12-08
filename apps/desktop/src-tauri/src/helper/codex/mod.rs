@@ -875,6 +875,34 @@ fn event(app: &tauri::AppHandle, h: &Helper, id: &str, run: &str, v: &Value) {
         );
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+enum ToolActivity {
+    Progress(&'static str),
+    Proposal,
+    Unchanged,
+}
+
+fn tool_activity(tool: &str) -> Option<ToolActivity> {
+    Some(match tool {
+        "get_context" | "read_page" | "read_pages" | "render" | "presets_list" | "preset_read" => {
+            ToolActivity::Progress("reading")
+        }
+        "typst_compile" | "preset_preview" => ToolActivity::Progress("checking"),
+        "propose_blocks"
+        | "propose_batch"
+        | "propose_page"
+        | "propose_page_text_edit"
+        | "propose_block_edit"
+        | "propose_cell_edit"
+        | "propose_cell_insert"
+        | "propose_preset" => ToolActivity::Proposal,
+        "get_tools" | "get_tool_info" | "get_guide" | "status" | "list_pages" | "job_start"
+        | "job_status" | "job_result" | "job_cancel" | "transcribe" | "search"
+        | "request_scope" | "proposal_status" => ToolActivity::Unchanged,
+        _ => return None,
+    })
+}
+
 /// One tool step for the panel; Goodtype's own tools also advance the run state.
 fn tool_event(
     app: &tauri::AppHandle,
@@ -888,16 +916,9 @@ fn tool_event(
     {
         let _=app.emit_to("main","helper://codex-tool",json!({"runId":run,"server":server,"tool":tool,"phase":phase,"external":server!="goodtype"}));
         if server == "goodtype" {
-            let next = match tool {
-                "get_context" | "read_page" | "read_pages" | "render" => Some("reading"),
-                "typst_compile" => Some("checking"),
-                "propose_blocks"
-                | "propose_batch"
-                | "propose_page"
-                | "propose_page_text_edit"
-                | "propose_block_edit"
-                | "propose_cell_edit"
-                | "propose_cell_insert" => Some(
+            let next = match tool_activity(tool) {
+                Some(ToolActivity::Progress(next)) => Some(next),
+                Some(ToolActivity::Proposal) => Some(
                     if phase == "done"
                         && h.inner
                             .lock()
@@ -912,7 +933,7 @@ fn tool_event(
                         "preparing"
                     },
                 ),
-                _ => None,
+                Some(ToolActivity::Unchanged) | None => None,
             };
             if let Some(next) = next {
                 state(app, run, id, next, None);

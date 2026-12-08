@@ -426,3 +426,23 @@ fn initial_and_followup_payloads_pin_model_and_medium_effort() {
         }
     }
 }
+
+#[test]
+fn every_catalog_tool_has_a_panel_activity_classification() {
+    for tool in crate::helper::bridge::catalog() {
+        assert!(tool_activity(&tool.name).is_some(), "{}", tool.name);
+    }
+    assert_eq!(tool_activity("unknown"), None);
+}
+
+#[test]
+fn preset_tools_advance_panel_state() {
+    for (tool, activity) in [
+        ("presets_list", ToolActivity::Progress("reading")),
+        ("preset_read", ToolActivity::Progress("reading")),
+        ("preset_preview", ToolActivity::Progress("checking")),
+        ("propose_preset", ToolActivity::Proposal),
+    ] {
+        assert_eq!(tool_activity(tool), Some(activity), "{tool}");
+    }
+}
