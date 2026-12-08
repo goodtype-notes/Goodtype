@@ -22,6 +22,21 @@ pub struct Client {
     job: Option<Job>,
 }
 impl Client {
+    #[cfg(test)]
+    pub(super) fn with_incoming(incoming: mpsc::Receiver<Result<Value, String>>) -> Self {
+        Self {
+            cancelled: Default::default(),
+            child: None,
+            input: Box::new(std::io::sink()),
+            incoming,
+            next: 0,
+            responses: HashMap::new(),
+            cwd: tempfile::tempdir().unwrap(),
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
     pub fn spawn(path: &Path, overrides: &[String]) -> Result<Self, String> {
         let mut args = Vec::new();
         for value in overrides {

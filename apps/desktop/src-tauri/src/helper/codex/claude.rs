@@ -17,6 +17,7 @@ pub(super) const DEFAULT_MODEL: &str = "default";
 const WEB_TOOLS: [&str; 2] = ["WebSearch", "WebFetch"];
 const TOOL_PREFIX: &str = "mcp__goodtype__";
 const MCP_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// `claude --version` prints `MAJOR.MINOR.PATCH (Claude Code)`.
 pub(super) fn version_supported(reported: &str) -> bool {
@@ -104,18 +105,25 @@ fn control(
     c: &mut Client,
     id: &str,
     request: Value,
+    timeout: Duration,
     other: &mut impl FnMut(&mut Client, Value),
 ) -> Result<Value, String> {
     c.send(json!({"type":"control_request","request_id":id,"request":request}))?;
-    let until = Instant::now() + Duration::from_secs(90);
+    let until = Instant::now() + timeout;
     loop {
         if c.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        let value = match c.incoming.recv_timeout(Duration::from_millis(100)) {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("claude response timed out".into());
+        }
+        let value = match c
+            .incoming
+            .recv_timeout(remaining.min(Duration::from_millis(100)))
+        {
             Ok(value) => value?,
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err("claude response timed out".into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(e) => return Err(e.to_string()),
         };
         let response = &value["response"];
@@ -283,6 +291,7 @@ pub(super) fn probe(settings: &HelperSettings) -> CodexStatus {
             &mut c,
             "initialize",
             json!({"subtype":"initialize"}),
+            CONTROL_TIMEOUT,
             &mut |c, v| refuse(c, &v),
         )
         .map_err(|e| problem("codex_crashed", e))?;
@@ -472,6 +481,7 @@ fn ready(mut c: Client) -> Result<Client, UiProblem> {
         &mut c,
         "initialize",
         json!({"subtype":"initialize"}),
+        CONTROL_TIMEOUT,
         &mut |c, v| refuse(c, &v),
     )
     .map_err(|e| problem("provider_unreachable", e))?;
@@ -484,6 +494,7 @@ fn ready(mut c: Client) -> Result<Client, UiProblem> {
             &mut c,
             &format!("mcp{n}"),
             json!({"subtype":"mcp_status"}),
+            CONTROL_TIMEOUT,
             &mut |c, v| refuse(c, &v),
         )
         .map_err(|e| problem("confinement_failed", e))?;
@@ -608,6 +619,53 @@ fn split_tool(name: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn control_times_out_with_unrelated_frames() {
+        let (tx, rx) = mpsc::channel();
+        let frame = json!({"type":"control_response","response":{"request_id":"other"}});
+        tx.send(Ok(frame.clone())).unwrap();
+        let mut client = Client::with_incoming(rx);
+        let timeout = Duration::from_millis(5);
+        let mut received = 0;
+        let result = control(&mut client, "test", json!({}), timeout, &mut |_, _| {
+            received += 1;
+            if received == 1 {
+                std::thread::sleep(timeout);
+            }
+            // Bound the fake stream so a regression fails without hanging the suite.
+            tx.send(if received < 8 {
+                Ok(frame.clone())
+            } else {
+                Err("fake stream exhausted".into())
+            })
+            .unwrap();
+        });
+        assert_eq!(result.unwrap_err(), "claude response timed out");
+    }
+
+    #[test]
+    fn control_honors_cancellation_with_unrelated_frames() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..2 {
+            tx.send(Ok(json!({"type":"assistant"}))).unwrap();
+        }
+        let mut client = Client::with_incoming(rx);
+        let mut received = 0;
+        let result = control(
+            &mut client,
+            "test",
+            json!({}),
+            CONTROL_TIMEOUT,
+            &mut |c, _| {
+                received += 1;
+                c.cancelled.store(true, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert_eq!(received, 1);
+    }
 
     fn turn_init() -> Value {
         json!({"type":"system","subtype":"init","tools":["mcp__goodtype__status","mcp__goodtype__read_pages"],
