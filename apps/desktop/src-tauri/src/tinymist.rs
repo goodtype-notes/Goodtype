@@ -367,6 +367,8 @@ struct Client {
     semantic_modifiers: Vec<String>,
     diagnostics: PublishedDiagnostics,
     watchdog: Watchdog,
+    #[cfg(windows)]
+    job: Option<crate::addons::job::Job>,
     deadline: Instant,
     input: Arc<Mutex<ChildStdin>>,
     pending: Pending,
@@ -392,6 +394,9 @@ impl Client {
             .map_err(|_| "Typst editor path cannot be represented as a file URL")?
             .to_string();
         let settings = settings(&root);
+        #[cfg(windows)]
+        let job = crate::addons::job::Job::new(2 * 1024 * 1024 * 1024)
+            .map_err(|error| format!("Could not create Tinymist Job Object: {error}"))?;
         let (proxy_url, proxy_alive, proxy_thread) = local_proxy_sink()?;
 
         let mut command = Command::new(binary);
@@ -420,7 +425,19 @@ impl Client {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         )
-        .map_err(|error| format!("Could not start Tinymist {TINYMIST_VERSION}: {error}"))?;
+        .map_err(|error| {
+            proxy_alive.store(false, Ordering::Relaxed);
+            format!("Could not start Tinymist {TINYMIST_VERSION}: {error}")
+        })?;
+        #[cfg(windows)]
+        if let Err(error) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            proxy_alive.store(false, Ordering::Relaxed);
+            return Err(format!(
+                "Could not assign Tinymist to its Job Object: {error}"
+            ));
+        }
 
         let input = Arc::new(Mutex::new(
             child.stdin.take().ok_or("Tinymist stdin is unavailable")?,
@@ -461,6 +478,8 @@ impl Client {
             semantic_modifiers: Vec::new(),
             diagnostics,
             watchdog: Watchdog::new(child, deadline),
+            #[cfg(windows)]
+            job: Some(job),
             deadline,
             input,
             pending,
@@ -633,6 +652,9 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.proxy_alive.store(false, Ordering::Relaxed);
+        // Close the job before joining readers because descendants can inherit their pipes.
+        #[cfg(windows)]
+        drop(self.job.take());
         // Never write during teardown: even shutdown can fill an unread pipe.
         let _ = self.watchdog.child.lock().unwrap().kill();
         let _ = self.watchdog.child.lock().unwrap().wait();
@@ -1142,6 +1164,8 @@ mod tests {
             semantic_modifiers: vec![],
             diagnostics,
             watchdog,
+            #[cfg(windows)]
+            job: None,
             deadline: Instant::now() + REQUEST_TIMEOUT,
             input,
             pending,
@@ -1384,6 +1408,28 @@ mod tests {
                 .any(|diagnostic| diagnostic.severity == "error" && diagnostic.from < diagnostic.to)
         );
         assert!(!root.join(EDITOR_FILE).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_job_kills_tinymist() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/typst")
+            .canonicalize()
+            .unwrap();
+        let mut client = Client::start(root, Instant::now() + REQUEST_TIMEOUT).unwrap();
+        client.watchdog.arm(None);
+        let mut child = client.watchdog.child.lock().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(client.job.take().expect("Tinymist should own a Job Object"));
+        // SAFETY: the locked Child owns a valid process handle.
+        let result = unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) };
+        assert_eq!(result, WAIT_OBJECT_0);
     }
 
     #[test]
