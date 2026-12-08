@@ -36,16 +36,16 @@ impl<'a> FileSet<'a> {
             (layout::MANIFEST, MAX_JSON_BYTES),
             (reference.path.as_str(), MAX_JSON_BYTES),
         ];
-        files.extend(
-            referenced_paths(&snapshot.manifest, &snapshot.page, SourceRole::Block)
-                .into_iter()
-                .map(|path| (path, SourceRole::Block.max_bytes())),
-        );
-        files.extend(
-            referenced_paths(&snapshot.manifest, &snapshot.page, SourceRole::Calculation)
-                .into_iter()
-                .map(|path| (path, SourceRole::Calculation.max_bytes())),
-        );
+        for role in SourceRole::ALL
+            .into_iter()
+            .filter(|role| role.is_fingerprinted())
+        {
+            files.extend(
+                referenced_paths(&snapshot.manifest, &snapshot.page, role)
+                    .into_iter()
+                    .map(|path| (path, role.max_bytes())),
+            );
+        }
         files.extend(
             snapshot
                 .page
@@ -799,6 +799,39 @@ pub fn install_reviewed_typst_style(
 mod tests {
     use crate::storage::{fixtures::*, *};
     use std::fs;
+
+    #[test]
+    fn fingerprint_file_set_includes_blocks_and_calculations_but_skips_originals() {
+        let mut snapshot = snapshot();
+        snapshot.manifest.shared_style_path = Some("blocks/style.typ".into());
+        snapshot.page.calculation = Some(crate::calculation::CalculationReference {
+            id: "calculation-001".into(),
+            source_path: "calculations/formula.ipynb".into(),
+            part_id: "part-001".into(),
+        });
+        snapshot.page.objects.push(crate::PageObject::PdfMaterial {
+            fields: fields("pdf-001", 2),
+            source_path: "references/original.pdf".into(),
+            page: 0,
+            source_width_pt: 595.0,
+            source_height_pt: 842.0,
+        });
+
+        assert_eq!(
+            super::FileSet::of(&snapshot)
+                .unwrap()
+                .paths()
+                .collect::<Vec<_>>(),
+            [
+                "blocks/equation.typ",
+                "blocks/style.typ",
+                "calculations/formula.ipynb",
+                "goodtype.json",
+                "ink/page-001-layer-001.ink",
+                "pages/page-001.json",
+            ]
+        );
+    }
 
     /// P7: one stray file or one bad preset must not empty the list.
     #[test]
