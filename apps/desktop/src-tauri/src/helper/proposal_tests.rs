@@ -518,3 +518,19 @@ async fn proposed_block_appends_above_ink() {
         101
     );
 }
+
+#[test]
+fn proposal_diagnostics_are_relative_to_the_block_body() {
+    let root = tempfile::tempdir().unwrap();
+    let error = compile(
+        root.path(),
+        "#undefined()",
+        100.0,
+        &goodtype_typst::GrantedFiles::new(),
+        "// style\n// style\n// style",
+        false,
+    )
+    .unwrap_err();
+    let diagnostics: Value = serde_json::from_str(&error).unwrap();
+    assert_eq!(diagnostics[0]["line"], 1);
+}

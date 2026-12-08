@@ -164,7 +164,7 @@ pub fn emit(app: Option<&tauri::AppHandle>, p: &Proposal) {
         let _ = app.emit_to("main", "helper://proposal", p);
     }
 }
-fn compile(
+pub(super) fn compile(
     root: &std::path::Path,
     source: &str,
     width: f64,
@@ -172,7 +172,7 @@ fn compile(
     style: &str,
     remote: bool,
 ) -> Result<(String, f64, f64), String> {
-    let result = goodtype_typst::compile_block_granted(
+    let mut result = goodtype_typst::compile_block_granted(
         root,
         &CompileRequest {
             source: if style.is_empty() {
@@ -187,6 +187,8 @@ fn compile(
         files,
     )
     .map_err(|e| e.to_string())?;
+    let prefix = if style.is_empty() { 0 } else { style.len() + 1 };
+    goodtype_typst::remap_diagnostics(&mut result, source, prefix, 0, source.len());
     let svg = result
         .svg
         .ok_or_else(|| serde_json::to_string(&result.diagnostics).unwrap_or_default())?;
