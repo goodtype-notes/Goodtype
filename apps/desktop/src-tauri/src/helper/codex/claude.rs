@@ -428,15 +428,7 @@ fn launch(
     grant: &CapturedRequestGrant,
 ) -> Result<Client, UiProblem> {
     let token = random_hex(32).map_err(|e| problem("codex_crashed", e))?;
-    let relay = {
-        let s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.settings.enabled {
-            return Err(problem("helper_unavailable", "helper disabled"));
-        }
-        s.relay_path
-            .clone()
-            .ok_or_else(|| problem("confinement_failed", "relay unavailable"))?
-    };
+    let relay = relay_path(h)?;
     let path = PathBuf::from(
         status
             .path
@@ -447,27 +439,16 @@ fn launch(
     if !version_supported(&version) {
         return Err(problem("claude_version_unsupported", version));
     }
-    {
-        // Claude connects its MCP servers at startup, so the one-minute token must exist first.
-        let mut s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let current = s
-            .requests
-            .get(&grant.request_id)
-            .cloned()
-            .filter(|_| s.settings.enabled && !cancelled.load(std::sync::atomic::Ordering::SeqCst))
-            .ok_or_else(|| problem("stale_request", "request revoked"))?;
-        s.pending_launches.insert(
-            token.clone(),
-            Launch {
-                grant: Some(current),
-                cancelled: cancelled.clone(),
-                created: Instant::now(),
-                conversation: id.into(),
-                share: share.clone(),
-                info: info.clone(),
-            },
-        );
-    }
+    // Claude connects its MCP servers at startup, so the one-minute token must exist first.
+    issue_launch(
+        h,
+        token.clone(),
+        id,
+        share,
+        info,
+        &grant.request_id,
+        cancelled,
+    )?;
     let mut c = start(&path, model, web, &mcp_config(Some((&relay, &token))))
         .map_err(|e| problem("confinement_failed", e))?;
     c.cancelled = cancelled.clone();

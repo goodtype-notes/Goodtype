@@ -446,3 +446,41 @@ fn preset_tools_advance_panel_state() {
         assert_eq!(tool_activity(tool), Some(activity), "{tool}");
     }
 }
+
+#[test]
+fn issue_launch_refuses_a_revoked_request() {
+    let helper = Helper::default();
+    helper.inner.lock().unwrap().settings.enabled = true;
+    let share = SharePayload {
+        root: "test".into(),
+        page_id: "page".into(),
+        object_ids: vec![],
+        stroke_ids: vec![],
+        crop_pt: Rect {
+            x: 0.,
+            y: 0.,
+            width: 1.,
+            height: 1.,
+        },
+        session_ids: None,
+    };
+    let info = ShareInfo {
+        page_id: share.page_id.clone(),
+        page_number: 1,
+        object_count: 0,
+        crop_pt: share.crop_pt,
+        session_ids: vec![],
+        shared_at: 0,
+    };
+    let result = issue_launch(
+        &helper,
+        "test-token".into(),
+        "conversation",
+        &share,
+        &info,
+        "revoked",
+        &Arc::default(),
+    );
+    assert_eq!(result.unwrap_err().code, "stale_request");
+    assert!(helper.inner.lock().unwrap().pending_launches.is_empty());
+}

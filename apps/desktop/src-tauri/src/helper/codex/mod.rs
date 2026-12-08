@@ -544,6 +544,46 @@ pub fn helper_codex_close(
     helper.notify(&app);
     Ok(())
 }
+fn relay_path(h: &Helper) -> Result<String, UiProblem> {
+    let s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.settings.enabled {
+        return Err(problem("helper_unavailable", "helper disabled"));
+    }
+    s.relay_path
+        .clone()
+        .ok_or_else(|| problem("confinement_failed", "relay unavailable"))
+}
+
+fn issue_launch(
+    h: &Helper,
+    token: String,
+    id: &str,
+    share: &SharePayload,
+    info: &ShareInfo,
+    request_id: &str,
+    cancelled: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), UiProblem> {
+    let mut s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let current = s
+        .requests
+        .get(request_id)
+        .cloned()
+        .filter(|_| s.settings.enabled && !cancelled.load(std::sync::atomic::Ordering::SeqCst))
+        .ok_or_else(|| problem("stale_request", "request revoked"))?;
+    s.pending_launches.insert(
+        token,
+        Launch {
+            grant: Some(current),
+            cancelled: cancelled.clone(),
+            created: Instant::now(),
+            conversation: id.into(),
+            share: share.clone(),
+            info: info.clone(),
+        },
+    );
+    Ok(())
+}
+
 pub(super) fn bind(h: &Helper, id: &str, grant: CapturedRequestGrant) {
     let mut s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
     let Some(grant) = s.requests.get(&grant.request_id).cloned() else {
@@ -603,15 +643,7 @@ fn actor(
                 let result = (|| -> Result<(), UiProblem> {
                     if client.is_none() {
                         let token = random_hex(32).map_err(|e| problem("codex_crashed", e))?;
-                        let relay = {
-                            let s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            if !s.settings.enabled {
-                                return Err(problem("helper_unavailable", "helper disabled"));
-                            }
-                            s.relay_path
-                                .clone()
-                                .ok_or_else(|| problem("confinement_failed", "relay unavailable"))?
-                        };
+                        let relay = relay_path(h)?;
                         let names = status
                             .mcp_servers
                             .iter()
@@ -685,30 +717,8 @@ fn actor(
                                 "",
                             ));
                         }
-                        {
-                            // Issue the one-minute launch token only after connection retries finish.
-                            let mut s = h.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            let current_grant = s
-                                .requests
-                                .get(&grant.request_id)
-                                .cloned()
-                                .filter(|_| {
-                                    s.settings.enabled
-                                        && !cancelled.load(std::sync::atomic::Ordering::SeqCst)
-                                })
-                                .ok_or_else(|| problem("stale_request", "request revoked"))?;
-                            s.pending_launches.insert(
-                                token,
-                                Launch {
-                                    grant: Some(current_grant),
-                                    cancelled: cancelled.clone(),
-                                    created: Instant::now(),
-                                    conversation: id.into(),
-                                    share: (*share).clone(),
-                                    info: info.clone(),
-                                },
-                            );
-                        }
+                        // Issue the one-minute launch token only after connection retries finish.
+                        issue_launch(h, token, id, &share, &info, &grant.request_id, &cancelled)?;
                         state(app, &active, id, "checking", None);
                         let started=c.call("thread/start",json!({"cwd":c.cwd.path(),"approvalPolicy":"never","sandbox":"read-only","developerInstructions":config::instructions(),"model":model}),&mut |v|event(app,h,id,&active,v)).map_err(|e|problem("confinement_failed",e))?;
                         thread = started["thread"]["id"]
