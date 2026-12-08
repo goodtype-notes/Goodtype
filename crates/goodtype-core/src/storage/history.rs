@@ -51,8 +51,8 @@ impl NotebookHistory {
         self.current_fingerprint = Some(fingerprint);
     }
 
-    /// Land a new revision: `previous` becomes what undo returns to, and the redo stack goes,
-    /// because a fresh commit makes anything that was redoable unreachable.
+    /// Land a new revision: undo returns to `previous` if it fits, or stops at this commit.
+    /// A fresh commit makes anything that was redoable unreachable.
     ///
     /// Commit and recovery-restore both do exactly this, so they do it through one method rather
     /// than each reaching into the stacks.
@@ -116,6 +116,7 @@ pub struct HistoryResult {
     pub can_redo: bool,
 }
 
+/// Observe the first page for tests and the ink storage benchmark.
 pub fn observe_notebook(
     selected_root: &Path,
     history: &mut NotebookHistory,
@@ -462,6 +463,9 @@ fn push_history_bounded(
     // This is a bounded payload proxy, not a claim about allocator or `String` capacity. Counting
     // encoded ink avoids turning every retained sample into JSON merely to enforce the budget.
     let Some(bytes) = retainable_bytes(&snapshot, byte_limit) else {
+        // Replaying older entries would skip the snapshot that could not be retained.
+        stack.clear();
+        *total = 0;
         return;
     };
     while stack.len() == HISTORY_LIMIT || *total + bytes > byte_limit {
@@ -726,12 +730,53 @@ mod tests {
             before,
             super::canonical_fingerprint(&root, &open_notebook(&root).unwrap()).unwrap()
         );
-        // Without the requirement, an oversized snapshot is skipped by history, as before.
+        // Without the requirement, an oversized snapshot cannot be retained in history.
         // A small synthetic budget exercises this without violating canonical source limits.
         let mut stack = Vec::new();
         let mut bytes = 0;
         push_history_bounded(&mut stack, &mut bytes, current, 1);
         assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn undo_and_redo_stop_at_an_oversized_predecessor() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("notebook");
+        let a = snapshot();
+        let mut b = a.clone();
+        b.page.revision = 2;
+        let mut c = b.clone();
+        c.page.revision = 3;
+        let mut d = b.clone();
+        d.page.revision = 4;
+        create_notebook(&root, &d).unwrap();
+        let mut history = NotebookHistory::default();
+        let d = observe_notebook(&root, &mut history).unwrap();
+
+        let a = a.without_assets();
+        let b = b.without_assets();
+        let byte_limit =
+            super::retained_payload_bytes(&a).unwrap() + super::retained_payload_bytes(&b).unwrap();
+        c.blocks[0].bytes.resize(byte_limit + 1, b' ');
+        for previous in [a, b, c.without_assets()] {
+            push_history_bounded(
+                &mut history.undo,
+                &mut history.undo_bytes,
+                previous,
+                byte_limit,
+            );
+        }
+
+        assert!(matches!(
+            undo_notebook(&root, &mut history),
+            Err(StorageError::InvalidNotebook(reason)) if reason == "nothing to undo or redo"
+        ));
+        assert!(matches!(
+            redo_notebook(&root, &mut history),
+            Err(StorageError::InvalidNotebook(reason)) if reason == "nothing to undo or redo"
+        ));
+        assert_eq!(history.undo_bytes, 0);
+        assert_eq!(open_notebook(&root).unwrap().page.revision, d.page.revision);
     }
 
     #[test]
