@@ -1129,6 +1129,7 @@ export const en = {
     "addedStroke": "Added {{tool}} stroke",
     "added": "Added {{kind}}",
     "shapeWasTooSmallToAdd": "Shape was too small to add",
+    "shapesRequireActivePage": "You can add shapes on the active page.",
     "erasedOneShape": "Erased one shape",
     "erasedOneCompleteStroke": "Erased one complete stroke",
     "deletedSelectedInk": "Deleted selected ink",

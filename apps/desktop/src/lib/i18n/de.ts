@@ -1130,6 +1130,7 @@ export const de = {
     "addedStroke": "{{tool}}-Strich hinzugefügt",
     "added": "{{kind}} hinzugefügt",
     "shapeWasTooSmallToAdd": "Die Form war zu klein zum Hinzufügen",
+    "shapesRequireActivePage": "Formen können auf der aktiven Seite hinzugefügt werden.",
     "erasedOneShape": "Eine Form radiert",
     "erasedOneCompleteStroke": "Einen vollständigen Strich radiert",
     "deletedSelectedInk": "Ausgewählte Striche gelöscht",

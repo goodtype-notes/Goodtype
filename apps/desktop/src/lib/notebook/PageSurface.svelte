@@ -394,8 +394,8 @@
     onEraseEnd={interactive ? () => onEraseEnd?.() : undefined}
     onEraserEngaged={interactive ? () => onEraserEngaged?.() : undefined}
     onStrokeFinalized={(stroke) => onStrokeFinalized?.(stroke)}
-    onShapeFinalized={(shape) => onShapeFinalized?.(shape)}
-    onInkShapeRecognized={(stroke, shape) => onInkShapeRecognized?.(stroke, shape)}
+    {onShapeFinalized}
+    {onInkShapeRecognized}
     onStrokesChange={(next, replaced) => onStrokesChange?.(next, replaced)}
     onSelectionChange={(next) => onSelectionChange?.(next)}
     onStrokeMetrics={(metrics) => onStrokeMetrics?.(metrics)}
