@@ -479,7 +479,7 @@ fn validate_page(
             .map_err(|message| ExportError::InvalidPage(message.to_owned()))?;
         shape
             .style
-            .validate()
+            .validate_for(&shape.geometry)
             .map_err(|message| ExportError::InvalidPage(message.to_owned()))?;
     }
     Ok(())
@@ -1534,7 +1534,46 @@ fn transformed_point(point: ExportPoint, transform: ExportTransform) -> ExportPo
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::fs;
+
+    #[test]
+    fn export_rejects_arrow_end_cap_on_rectangle() {
+        let root = tempfile::tempdir().unwrap();
+        let mut page = page();
+        let geometry = ShapeGeometry::Rectangle {
+            width_pt: 80.0,
+            height_pt: 44.0,
+            corner_radius_pt: 0.0,
+        };
+        let style = ShapeStyle {
+            stroke_color: "#16212b".into(),
+            stroke_width_pt: 1.6,
+            fill_color: None,
+            opacity: 1.0,
+            pattern: StrokePattern::Solid,
+            pattern_spacing: 1.0,
+            pattern_offset_pt: 0.0,
+            start_cap: ShapeCap::None,
+            end_cap: ShapeCap::Arrow,
+        };
+        let reason = style.validate_for(&geometry).unwrap_err();
+        page.shapes.push(ExportShape {
+            geometry,
+            style,
+            x: 40.0,
+            y: 50.0,
+            rotation_degrees: 0.0,
+            scale: 1.0,
+            z_index: 0,
+            order: 0,
+        });
+
+        assert!(matches!(
+            export_pages(root.path(), "page.pdf", &[page], false),
+            Err(ExportError::InvalidPage(message)) if message == reason
+        ));
+    }
 
     #[test]
     fn exports_solid_caps_and_trimmed_shafts_from_shared_fixture() {
@@ -1589,8 +1628,6 @@ mod tests {
             }
         }
     }
-
-    use super::*;
 
     fn page() -> ExportPage {
         ExportPage {
