@@ -164,26 +164,29 @@ pub fn emit(app: Option<&tauri::AppHandle>, p: &Proposal) {
         let _ = app.emit_to("main", "helper://proposal", p);
     }
 }
+pub(super) fn block_compile_request(source: &str, width: f64, style: &str) -> CompileRequest {
+    CompileRequest {
+        source: if style.is_empty() {
+            source.into()
+        } else {
+            format!("{style}\n{source}")
+        },
+        width_pt: width,
+        generation: 0,
+        allow_remote_packages: false,
+    }
+}
+
 pub(super) fn compile(
     root: &std::path::Path,
     source: &str,
     width: f64,
     files: &GrantedFiles,
     style: &str,
-    remote: bool,
 ) -> Result<(String, f64, f64), String> {
     let mut result = goodtype_typst::compile_block_granted(
         root,
-        &CompileRequest {
-            source: if style.is_empty() {
-                source.into()
-            } else {
-                format!("{style}\n{source}")
-            },
-            width_pt: width,
-            generation: 0,
-            allow_remote_packages: remote,
-        },
+        &block_compile_request(source, width, style),
         files,
     )
     .map_err(|e| e.to_string())?;
@@ -534,10 +537,6 @@ impl bridge::Bridge {
             None
         };
         let id = random_hex(16)?;
-        let remote = self
-            .app
-            .as_ref()
-            .is_some_and(|app| app.state::<crate::settings::RemotePackages>().allowed());
         let root_string = share.root.clone();
         let p = tauri::async_runtime::spawn_blocking(move || {
             let _permits = (own, global);
@@ -546,11 +545,11 @@ impl bridge::Bridge {
                 let source = input["source"].as_str().filter(|s| s.len() <= 65536).ok_or("invalid source")?.to_owned();
                 let width = target.as_ref().and_then(|o| if let PageObject::Typst {layout_width_pt,..}=o {Some(*layout_width_pt)}else{None}).unwrap_or(input["widthPt"].as_f64().unwrap_or(share.crop_pt.width.clamp(120.0_f64.min(b.page.geometry.width_pt),b.page.geometry.width_pt.min(230.0))));
                 if !width.is_finite() || width <= 0.0 || width > b.page.geometry.width_pt { return Err("invalid widthPt".into()); }
-                let (svg, w, h) = compile(&root, &source, width, &files, &style, remote)?;
+                let (svg, w, h) = compile(&root, &source, width, &files, &style)?;
                 let (object, before_source, before_svg) = if let Some(target) = &target {
                     let path = target.searchable_source().ok_or("missing source")?;
                     let before = String::from_utf8(b.blocks.iter().find(|f| f.path == path).ok_or("missing source")?.bytes.clone()).map_err(|e| e.to_string())?;
-                    let preview = compile(&root, &before, width, &files, &style, remote).ok().map(|v|v.0);
+                    let preview = compile(&root, &before, width, &files, &style).ok().map(|v|v.0);
                     (target.clone(), Some(before), preview)
                 } else {
                     let object_id = format!("helper-{id}-{i}");
@@ -788,8 +787,16 @@ pub async fn helper_edit_proposal(
     proposal_version: u64,
     sources: Vec<String>,
 ) -> Result<Proposal, String> {
-    let remote = app.state::<crate::settings::RemotePackages>().allowed();
-    edit(&helper, Some(&app), &id, proposal_version, sources, remote).await
+    edit(
+        &helper,
+        Some(&app),
+        &id,
+        proposal_version,
+        sources,
+        #[cfg(test)]
+        false,
+    )
+    .await
 }
 
 /// Recompile reviewed sources and advance the version. A failed compile leaves the stored
@@ -800,7 +807,7 @@ pub async fn edit(
     id: &str,
     proposal_version: u64,
     sources: Vec<String>,
-    remote: bool,
+    #[cfg(test)] _remote: bool,
 ) -> Result<Proposal, String> {
     let mut p = {
         let mut s = helper.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -890,7 +897,6 @@ pub async fn edit(
                 width,
                 &p.files,
                 &p.style,
-                remote,
             )?;
             if !p.edit
                 && (item.object.fields().x + w > p.geometry.width_pt
