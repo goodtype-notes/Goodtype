@@ -17,6 +17,10 @@ use super::{
 
 const MAGIC: &[u8; 8] = b"GTREC\0\r\n";
 const FORMAT_VERSION: u32 = 2;
+/// Version 2 plus a table of ink blobs that both snapshots reference by index, so a layer the
+/// transaction leaves byte-identical is stored once. Written only when a blob is shared; a reader
+/// that knows only version 2 refuses it and leaves the notebook closed.
+const SHARED_INK_VERSION: u32 = 3;
 const HEADER_BYTES: usize = 16;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -31,6 +35,23 @@ struct BinaryMetadata {
 struct StoredSnapshot {
     snapshot: NotebookSnapshot,
     ink_layer_lengths: Vec<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SharedMetadata {
+    previous: SharedSnapshot,
+    candidate: SharedSnapshot,
+    /// Byte length of each blob, in payload order.
+    ink_blob_lengths: Vec<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SharedSnapshot {
+    snapshot: NotebookSnapshot,
+    /// The blob holding each `page.inkLayers` entry, in order.
+    ink_layer_blobs: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -56,20 +77,22 @@ struct RecoveryIntent {
 
 /// Record both states before a transactional write touches canonical files. `previous_ink` and
 /// `candidate_ink` are the codec bytes of each snapshot's `ink_layers`, in order: bytes the caller
-/// encoded, or loaded bytes it decoded the layer from.
+/// encoded, or loaded bytes it decoded the layer from. `shared[j]`, when set, names the previous
+/// layer whose bytes candidate layer `j` is, so the intent stores them once.
 pub(crate) fn stage_transaction(
     root: &Path,
     previous: &NotebookSnapshot,
     previous_ink: &[&[u8]],
     candidate: &NotebookSnapshot,
     candidate_ink: &[&[u8]],
+    shared: &[Option<usize>],
 ) -> Result<(), StorageError> {
     if root.join(layout::PENDING_TRANSACTION).exists()
         || root.join(layout::LEGACY_PENDING_TRANSACTION).exists()
     {
         return invalid("a pending recovery transaction already exists");
     }
-    let bytes = encode_intent(previous, previous_ink, candidate, candidate_ink)?;
+    let bytes = encode_intent(previous, previous_ink, candidate, candidate_ink, shared)?;
     write_atomic(root, layout::PENDING_TRANSACTION, &bytes)
 }
 
@@ -78,10 +101,25 @@ fn encode_intent(
     previous_ink: &[&[u8]],
     candidate: &NotebookSnapshot,
     candidate_ink: &[&[u8]],
+    shared: &[Option<usize>],
 ) -> Result<Vec<u8>, StorageError> {
+    // The budget counts every snapshot's ink in full, shared or not, so sharing can never let an
+    // intent describe more than the unshared format could.
     let mut payload_bytes = 0usize;
     let previous_stored = store_snapshot(previous, previous_ink, &mut payload_bytes)?;
     let candidate_stored = store_snapshot(candidate, candidate_ink, &mut payload_bytes)?;
+    if shared.len() != candidate_ink.len() {
+        return invalid("recovery staging needs a sharing decision for every candidate layer");
+    }
+    if shared.iter().any(Option::is_some) {
+        return encode_shared(
+            previous_stored.snapshot,
+            previous_ink,
+            candidate_stored.snapshot,
+            candidate_ink,
+            shared,
+        );
+    }
     let metadata = serde_json::to_vec(&BinaryMetadata {
         previous: previous_stored,
         candidate: candidate_stored,
@@ -108,6 +146,167 @@ fn encode_intent(
     }
     debug_assert_eq!(bytes.len(), total_len);
     Ok(bytes)
+}
+
+/// The version-3 envelope: every previous layer is a blob, and a candidate layer is either one
+/// of those, proven byte-identical, or a blob of its own.
+fn encode_shared(
+    previous: NotebookSnapshot,
+    previous_ink: &[&[u8]],
+    candidate: NotebookSnapshot,
+    candidate_ink: &[&[u8]],
+    shared: &[Option<usize>],
+) -> Result<Vec<u8>, StorageError> {
+    let mut blobs = previous_ink.to_vec();
+    let mut candidate_blobs = Vec::with_capacity(candidate_ink.len());
+    let mut used = vec![false; previous_ink.len()];
+    for (bytes, shared) in candidate_ink.iter().zip(shared) {
+        let index = match *shared {
+            Some(index) => {
+                if previous_ink.get(index) != Some(bytes)
+                    || std::mem::replace(&mut used[index], true)
+                {
+                    return invalid("a shared recovery ink layer is not one identical blob");
+                }
+                index
+            }
+            None => {
+                blobs.push(bytes);
+                blobs.len() - 1
+            }
+        };
+        candidate_blobs.push(blob_index(index)?);
+    }
+    let metadata = serde_json::to_vec(&SharedMetadata {
+        previous: SharedSnapshot {
+            snapshot: previous,
+            ink_layer_blobs: (0..previous_ink.len())
+                .map(blob_index)
+                .collect::<Result<_, _>>()?,
+        },
+        candidate: SharedSnapshot {
+            snapshot: candidate,
+            ink_layer_blobs: candidate_blobs,
+        },
+        ink_blob_lengths: blobs
+            .iter()
+            .map(|blob| {
+                u32::try_from(blob.len())
+                    .map_err(|_| invalid_error("recovery ink layer length exceeds u32"))
+            })
+            .collect::<Result<_, _>>()?,
+    })?;
+    let metadata_len = u32::try_from(metadata.len())
+        .map_err(|_| invalid_error("recovery metadata length exceeds u32"))?;
+    let total_len = blobs
+        .iter()
+        .try_fold(HEADER_BYTES + metadata.len(), |total, blob| {
+            total.checked_add(blob.len())
+        })
+        .filter(|total| *total <= MAX_RECOVERY_BYTES)
+        .ok_or_else(|| invalid_error("recovery data exceeds its maximum"))?;
+    let mut bytes = Vec::with_capacity(total_len);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&SHARED_INK_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&metadata_len.to_le_bytes());
+    bytes.extend_from_slice(&metadata);
+    for blob in blobs {
+        bytes.extend_from_slice(blob);
+    }
+    debug_assert_eq!(bytes.len(), total_len);
+    Ok(bytes)
+}
+
+fn blob_index(index: usize) -> Result<u32, StorageError> {
+    u32::try_from(index).map_err(|_| invalid_error("recovery ink blob index exceeds u32"))
+}
+
+/// Decode a version-3 envelope. Every index, length and the aggregate expanded size are checked
+/// before the codec allocates anything, each blob is decoded once, and the layer it holds must be
+/// the one the referencing page names at that position.
+fn decode_shared(bytes: &[u8], metadata_end: usize) -> Result<RecoveryIntent, StorageError> {
+    let metadata: SharedMetadata = serde_json::from_slice(&bytes[HEADER_BYTES..metadata_end])?;
+    let lengths = metadata
+        .ink_blob_lengths
+        .iter()
+        .map(|length| {
+            usize::try_from(*length)
+                .ok()
+                .filter(|length| *length <= super::MAX_INK_BYTES)
+                .ok_or_else(|| invalid_error("recovery ink blob length is unsupported"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut offsets = Vec::with_capacity(lengths.len());
+    let end = lengths.iter().try_fold(metadata_end, |offset, length| {
+        offsets.push(offset);
+        offset
+            .checked_add(*length)
+            .ok_or_else(|| invalid_error("recovery ink blob offset overflow"))
+    })?;
+    if end != bytes.len() {
+        return Err(StorageError::InvalidNotebook(format!(
+            "recovery data is {} bytes; metadata requires {end}",
+            bytes.len()
+        )));
+    }
+    let mut referenced = vec![false; lengths.len()];
+    let mut expanded = 0usize;
+    for side in [&metadata.previous, &metadata.candidate] {
+        if !side.snapshot.ink_layers.is_empty() || !side.snapshot.assets.is_empty() {
+            return invalid("recovery metadata must not embed ink layers or asset bytes");
+        }
+        if side.ink_layer_blobs.len() != side.snapshot.page.ink_layers.len() {
+            return invalid("recovery ink blobs do not match page references");
+        }
+        let mut seen = vec![false; lengths.len()];
+        for blob in &side.ink_layer_blobs {
+            let index = usize::try_from(*blob)
+                .ok()
+                .filter(|index| *index < lengths.len())
+                .ok_or_else(|| invalid_error("recovery ink blob reference is out of range"))?;
+            if std::mem::replace(&mut seen[index], true) {
+                return invalid("one snapshot references a recovery ink blob twice");
+            }
+            referenced[index] = true;
+            expanded = expanded
+                .checked_add(lengths[index])
+                .filter(|total| *total <= MAX_RECOVERY_BYTES)
+                .ok_or_else(|| invalid_error("recovery ink expands beyond its maximum"))?;
+        }
+    }
+    if referenced.contains(&false) {
+        return invalid("recovery data holds an unreferenced ink blob");
+    }
+    let mut decoded: Vec<Option<crate::InkLayer>> = vec![None; lengths.len()];
+    let mut sides = Vec::with_capacity(2);
+    for side in [metadata.previous, metadata.candidate] {
+        let mut snapshot = side.snapshot;
+        let mut payloads = Vec::with_capacity(side.ink_layer_blobs.len());
+        for (position, blob) in side.ink_layer_blobs.into_iter().enumerate() {
+            let index = blob as usize;
+            let blob_bytes = &bytes[offsets[index]..offsets[index] + lengths[index]];
+            let layer = match &decoded[index] {
+                Some(layer) => layer.clone(),
+                None => ink_codec::decode(blob_bytes)?,
+            };
+            if layer.id != snapshot.page.ink_layers[position].id
+                || layer.page_id != snapshot.page.id
+            {
+                return invalid("a recovery ink blob belongs to another layer or page");
+            }
+            decoded[index].get_or_insert_with(|| layer.clone());
+            snapshot.ink_layers.push(layer);
+            payloads.push(blob_bytes.to_vec());
+        }
+        sides.push((snapshot, payloads));
+    }
+    let (candidate, candidate_ink) = sides.pop().expect("two sides");
+    let (previous, previous_ink) = sides.pop().expect("two sides");
+    Ok(RecoveryIntent {
+        previous,
+        candidate,
+        ink: Some([previous_ink, candidate_ink]),
+    })
 }
 
 fn store_snapshot(
@@ -162,6 +361,7 @@ pub(crate) fn stage_encoded(
         &previous_ink.iter().map(Vec::as_slice).collect::<Vec<_>>(),
         candidate,
         &candidate_ink.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        &vec![None; candidate_ink.len()],
     )
 }
 
@@ -188,7 +388,7 @@ fn decode_binary(bytes: &[u8]) -> Result<RecoveryIntent, StorageError> {
         return invalid("recovery magic is invalid");
     }
     let version = read_u32(bytes, 8)?;
-    if version != FORMAT_VERSION {
+    if version != FORMAT_VERSION && version != SHARED_INK_VERSION {
         return Err(StorageError::InvalidNotebook(format!(
             "unsupported recovery format version {version}"
         )));
@@ -201,6 +401,9 @@ fn decode_binary(bytes: &[u8]) -> Result<RecoveryIntent, StorageError> {
     let metadata_slice = bytes
         .get(HEADER_BYTES..metadata_end)
         .ok_or_else(|| invalid_error("recovery metadata is truncated"))?;
+    if version == SHARED_INK_VERSION {
+        return decode_shared(bytes, metadata_end);
+    }
     let metadata: BinaryMetadata = serde_json::from_slice(metadata_slice)?;
 
     // Prove every declared blob fits and the envelope has no trailing bytes before the codec
@@ -767,7 +970,14 @@ mod tests {
         let (before, after) = (encode_layers(previous), encode_layers(candidate));
         let before_slices = before.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let after_slices = after.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let envelope = encode_intent(previous, &before_slices, candidate, &after_slices).unwrap();
+        let envelope = encode_intent(
+            previous,
+            &before_slices,
+            candidate,
+            &after_slices,
+            &vec![None; after.len()],
+        )
+        .unwrap();
         (envelope, after)
     }
 
@@ -1171,5 +1381,186 @@ mod tests {
             saved
         );
         assert_eq!(list_recovery_candidates(root).unwrap().len(), 1);
+    }
+
+    /// A source-only change: the candidate's ink is byte-identical to the previous state's.
+    fn source_edit(previous: &NotebookSnapshot) -> NotebookSnapshot {
+        let mut next = previous.clone().without_assets();
+        next.page.revision = previous.page.revision + 1;
+        next.blocks[0].bytes = b"$ shared = true $".to_vec();
+        next
+    }
+
+    fn shared_envelope(previous: &NotebookSnapshot, candidate: &NotebookSnapshot) -> Vec<u8> {
+        let ink = ink_codec::encode(&previous.ink_layers[0]).unwrap();
+        encode_intent(previous, &[&ink], candidate, &[&ink], &[Some(0)]).unwrap()
+    }
+
+    /// Rebuild a version-3 envelope around edited metadata and payload.
+    fn reassemble(metadata: &SharedMetadata, payload: &[u8]) -> Vec<u8> {
+        let metadata = serde_json::to_vec(metadata).unwrap();
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&SHARED_INK_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(metadata.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&metadata);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn split(envelope: &[u8]) -> (SharedMetadata, Vec<u8>) {
+        let end = HEADER_BYTES + read_u32(envelope, 12).unwrap() as usize;
+        (
+            serde_json::from_slice(&envelope[HEADER_BYTES..end]).unwrap(),
+            envelope[end..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn an_unchanged_layer_is_stored_once_and_both_sides_decode_exactly() {
+        let previous = snapshot().without_assets();
+        let candidate = source_edit(&previous);
+        let ink = ink_codec::encode(&previous.ink_layers[0]).unwrap();
+        let shared = shared_envelope(&previous, &candidate);
+        let (unshared, _) = encode_all(&previous, &candidate);
+        assert_eq!(read_u32(&shared, 8).unwrap(), SHARED_INK_VERSION);
+        assert_eq!(read_u32(&unshared, 8).unwrap(), FORMAT_VERSION);
+        let (metadata, payload) = split(&shared);
+        assert_eq!(payload, ink, "one complete payload");
+        assert_eq!(metadata.ink_blob_lengths.len(), 1);
+
+        let decoded = decode_binary(&shared).unwrap();
+        let [before, after] = decoded.ink.unwrap();
+        assert_eq!(
+            (before[0].as_slice(), after[0].as_slice()),
+            (&ink[..], &ink[..])
+        );
+        for side in [&decoded.previous, &decoded.candidate] {
+            assert_eq!(ink_codec::encode(&side.ink_layers[0]).unwrap(), ink);
+        }
+        assert_eq!(decoded.candidate.blocks[0].bytes, b"$ shared = true $");
+
+        // Sharing is only for bytes proven identical.
+        let mut other = previous.ink_layers[0].clone();
+        other.strokes[0].points[0].x = 1.0;
+        let other = ink_codec::encode(&other).unwrap();
+        assert!(encode_intent(&previous, &[&ink], &candidate, &[&other], &[Some(0)]).is_err());
+    }
+
+    #[test]
+    fn malformed_shared_tables_are_rejected_before_decoding() {
+        let previous = snapshot().without_assets();
+        let candidate = source_edit(&previous);
+        let (metadata, payload) = split(&shared_envelope(&previous, &candidate));
+        type Edit = fn(&mut SharedMetadata, &mut Vec<u8>);
+        let edits: [(&str, Edit); 7] = [
+            ("out of range", |metadata, _| {
+                metadata.candidate.ink_layer_blobs[0] = 1
+            }),
+            ("referenced twice by one side", |metadata, _| {
+                metadata.candidate.ink_layer_blobs.push(0);
+                metadata
+                    .candidate
+                    .snapshot
+                    .page
+                    .ink_layers
+                    .push(metadata.candidate.snapshot.page.ink_layers[0].clone());
+            }),
+            ("unreferenced blob", |metadata, payload| {
+                metadata.ink_blob_lengths.push(4);
+                payload.extend_from_slice(b"junk");
+            }),
+            ("length beyond the payload", |metadata, _| {
+                metadata.ink_blob_lengths[0] += 1
+            }),
+            ("trailing bytes", |_, payload| payload.push(0)),
+            ("blob of another layer", |metadata, _| {
+                metadata.candidate.snapshot.page.ink_layers[0].id = "other-layer".into()
+            }),
+            ("embedded ink", |metadata, _| {
+                metadata.previous.snapshot.ink_layers = vec![handwriting_layer(1, 1)]
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut metadata =
+                serde_json::from_slice::<SharedMetadata>(&serde_json::to_vec(&metadata).unwrap())
+                    .unwrap();
+            let mut payload = payload.clone();
+            edit(&mut metadata, &mut payload);
+            assert!(
+                decode_binary(&reassemble(&metadata, &payload)).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A reader that knows only version 2 refuses version 3 by its version check, as it refuses
+    /// any newer version: the intent stays pending and nothing canonical is written.
+    #[test]
+    fn a_newer_pending_envelope_keeps_the_notebook_closed_and_untouched() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("notebook");
+        create_notebook(&root, &snapshot()).unwrap();
+        let previous = open_notebook(&root).unwrap();
+        let mut envelope = shared_envelope(&previous, &source_edit(&previous));
+        envelope[8..12].copy_from_slice(&(SHARED_INK_VERSION + 1).to_le_bytes());
+        fs::create_dir_all(root.join(layout::INTERNAL_DIR)).unwrap();
+        fs::write(root.join(layout::PENDING_TRANSACTION), &envelope).unwrap();
+        let before = tree_bytes(&root);
+        assert!(
+            open_notebook(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported recovery format version")
+        );
+        assert_eq!(tree_bytes(&root), before);
+    }
+
+    /// The shared intent is self-contained: when an outside writer removes the live ink layer
+    /// after the intent was synced, the previous bytes are still in the archived candidate, which
+    /// can be restored or discarded explicitly.
+    #[test]
+    fn a_shared_intent_survives_removal_of_the_live_ink() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("notebook");
+        create_notebook(&root, &snapshot()).unwrap();
+        let canonical = canonical_root(&root).unwrap();
+        let previous = open_notebook(&root).unwrap();
+        let ink_path = root.join(&previous.page.ink_layers[0].path);
+        let original = fs::read(&ink_path).unwrap();
+        let candidate = source_edit(&previous);
+        fs::create_dir_all(root.join(layout::INTERNAL_DIR)).unwrap();
+        write_atomic(
+            &canonical,
+            layout::PENDING_TRANSACTION,
+            &shared_envelope(&previous, &candidate),
+        )
+        .unwrap();
+        fs::remove_file(&ink_path).unwrap();
+
+        assert!(open_notebook(&root).is_err(), "the live layer is missing");
+        assert!(
+            !ink_path.exists(),
+            "recovery never recreates over an outside removal"
+        );
+        let archived = list_recovery_candidates(&root).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert!(archived[0].error.is_none());
+        let kept = read_candidate(&canonical, &archived[0].file_name).unwrap();
+        let [before, after] = kept.ink.unwrap();
+        assert_eq!(before[0], original);
+        assert_eq!(after[0], original);
+
+        // Once the layer is back, the candidate restores explicitly; a copy can be discarded.
+        fs::write(&ink_path, &original).unwrap();
+        let copy = layout::interrupted_candidate(candidate.page.revision, 1, 0);
+        let recovery = root.join(layout::RECOVERY_DIR);
+        fs::copy(recovery.join(&archived[0].file_name), recovery.join(&copy)).unwrap();
+        let mut history = NotebookHistory::default();
+        let restored =
+            restore_recovery_candidate(&root, &mut history, &archived[0].file_name).unwrap();
+        assert_eq!(restored.snapshot.blocks[0].bytes, b"$ shared = true $");
+        assert_eq!(fs::read(&ink_path).unwrap(), original);
+        discard_recovery_candidate(&root, &copy).unwrap();
+        assert!(list_recovery_candidates(&root).unwrap().is_empty());
     }
 }

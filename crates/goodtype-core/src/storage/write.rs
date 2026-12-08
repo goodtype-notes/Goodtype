@@ -482,6 +482,7 @@ fn commit_transaction(
         &ink.previous_slices(),
         candidate,
         &ink.candidate_slices(),
+        &ink.shared,
     )?;
     reach("intent-synced")?;
     // Nothing canonical has been replaced yet, so a conflict leaves only the intent to remove.
@@ -530,6 +531,8 @@ struct TransactionInk<'a> {
     candidate: Vec<Cow<'a, [u8]>>,
     /// Candidate layers that are the loaded bytes of an untouched layer.
     reused: HashSet<&'a str>,
+    /// For each candidate layer, the previous layer whose exact bytes it reuses.
+    shared: Vec<Option<usize>>,
     previous_lengths: Vec<usize>,
 }
 
@@ -575,6 +578,7 @@ impl<'a> TransactionInk<'a> {
             }
         }
         let mut reused = HashSet::new();
+        let mut shared = Vec::with_capacity(candidate.ink_layers.len());
         let mut candidate_bytes = Vec::with_capacity(candidate.ink_layers.len());
         for layer in &candidate.ink_layers {
             let untouched = base.untouched_ink.contains(&layer.id)
@@ -590,15 +594,25 @@ impl<'a> TransactionInk<'a> {
             match canonical.get(layer.id.as_str()).filter(|_| untouched) {
                 Some(bytes) => {
                     reused.insert(layer.id.as_str());
+                    shared.push(
+                        previous
+                            .ink_layers
+                            .iter()
+                            .position(|old| old.id == layer.id),
+                    );
                     candidate_bytes.push(Cow::Borrowed(*bytes));
                 }
-                None => candidate_bytes.push(Cow::Owned(crate::ink_codec::encode(layer)?)),
+                None => {
+                    shared.push(None);
+                    candidate_bytes.push(Cow::Owned(crate::ink_codec::encode(layer)?));
+                }
             }
         }
         Ok(Self {
             previous: previous_bytes,
             candidate: candidate_bytes,
             reused,
+            shared,
             previous_lengths,
         })
     }

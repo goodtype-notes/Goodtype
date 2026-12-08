@@ -447,3 +447,49 @@ fn reused_and_encoded_ink_are_the_codec_bytes_of_the_confirmed_state() {
     assert_eq!(reopened.ink_layers[0].strokes.len(), 2);
     commit_page_delta(&root, &mut history, source_edit(&reopened)).unwrap();
 }
+
+/// A save that leaves ink untouched stages that layer once (envelope version 3), while a save
+/// that changes ink stages both images (version 2). Either interrupted intent rolls back exactly.
+#[test]
+fn untouched_ink_is_staged_once_and_still_recovers() {
+    for (save, version) in [(typst_edit as fn(&_) -> _, 3_u32), (stroke_move, 2)] {
+        let (_temporary, root) = notebook();
+        let mut history = NotebookHistory::default();
+        let observed = observe_notebook(&root, &mut history).unwrap();
+        let ink = fs::read(root.join(INK)).unwrap();
+        let before = super::fixtures::tree_bytes(&root);
+        let pending = root.join(layout::PENDING_TRANSACTION);
+        let staged = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = staged.clone();
+        let _hook = Hooked::set(move |reached| {
+            if reached == "intent-synced" {
+                *seen.borrow_mut() = fs::read(&pending).unwrap();
+                return Err(crash());
+            }
+            Ok(())
+        });
+        assert!(commit_page_delta(&root, &mut history, save(&observed)).is_err());
+        checkpoint::clear();
+        let staged = staged.borrow();
+        assert_eq!(
+            u32::from_le_bytes(staged[8..12].try_into().unwrap()),
+            version
+        );
+        let ink_copies = staged
+            .windows(ink.len())
+            .filter(|window| *window == ink)
+            .count();
+        assert_eq!(ink_copies, 1, "the previous image is staged exactly once");
+        // Version 3 ends with that one image, shared by both sides; version 2 ends with the
+        // candidate's changed image.
+        assert_eq!(staged.ends_with(&ink), version == 3);
+
+        let reopened = observe_notebook(&root, &mut NotebookHistory::default()).unwrap();
+        assert_eq!(reopened.page.revision, observed.page.revision);
+        let after = super::fixtures::tree_bytes(&root);
+        for relative in [BLOCK, INK, PAGE] {
+            let key = relative.replace('/', std::path::MAIN_SEPARATOR_STR);
+            assert_eq!(after[&key], before[&key], "{relative}");
+        }
+    }
+}
