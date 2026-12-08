@@ -50,42 +50,41 @@ enum IntentFormat {
 struct RecoveryIntent {
     previous: NotebookSnapshot,
     candidate: NotebookSnapshot,
+    /// The exact codec bytes of each side's ink layers; a legacy JSON intent has none.
+    ink: Option<[Vec<Vec<u8>>; 2]>,
 }
 
-/// The binary codec bytes of each ink layer exactly as they were placed in the recovery
-/// envelope, in `ink_layers` order. A `.ink` canonical file is the same codec output, so the
-/// transaction writes these bytes instead of encoding every candidate layer a second time.
-pub(crate) struct StagedInk {
-    pub(crate) previous: Vec<Vec<u8>>,
-    pub(crate) candidate: Vec<Vec<u8>>,
-}
-
-/// Record both states before a transactional write touches canonical files.
+/// Record both states before a transactional write touches canonical files. `previous_ink` and
+/// `candidate_ink` are the codec bytes of each snapshot's `ink_layers`, in order: bytes the caller
+/// encoded, or loaded bytes it decoded the layer from.
 pub(crate) fn stage_transaction(
     root: &Path,
     previous: &NotebookSnapshot,
+    previous_ink: &[&[u8]],
     candidate: &NotebookSnapshot,
-) -> Result<StagedInk, StorageError> {
+    candidate_ink: &[&[u8]],
+) -> Result<(), StorageError> {
     if root.join(layout::PENDING_TRANSACTION).exists()
         || root.join(layout::LEGACY_PENDING_TRANSACTION).exists()
     {
         return invalid("a pending recovery transaction already exists");
     }
-    let (bytes, staged) = encode_intent(previous, candidate)?;
-    write_atomic(root, layout::PENDING_TRANSACTION, &bytes)?;
-    Ok(staged)
+    let bytes = encode_intent(previous, previous_ink, candidate, candidate_ink)?;
+    write_atomic(root, layout::PENDING_TRANSACTION, &bytes)
 }
 
 fn encode_intent(
     previous: &NotebookSnapshot,
+    previous_ink: &[&[u8]],
     candidate: &NotebookSnapshot,
-) -> Result<(Vec<u8>, StagedInk), StorageError> {
+    candidate_ink: &[&[u8]],
+) -> Result<Vec<u8>, StorageError> {
     let mut payload_bytes = 0usize;
-    let (previous, previous_layers) = store_snapshot(previous, &mut payload_bytes)?;
-    let (candidate, candidate_layers) = store_snapshot(candidate, &mut payload_bytes)?;
+    let previous_stored = store_snapshot(previous, previous_ink, &mut payload_bytes)?;
+    let candidate_stored = store_snapshot(candidate, candidate_ink, &mut payload_bytes)?;
     let metadata = serde_json::to_vec(&BinaryMetadata {
-        previous,
-        candidate,
+        previous: previous_stored,
+        candidate: candidate_stored,
     })?;
     let metadata_len = u32::try_from(metadata.len())
         .map_err(|_| invalid_error("recovery metadata length exceeds u32"))?;
@@ -104,23 +103,21 @@ fn encode_intent(
     bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes.extend_from_slice(&metadata_len.to_le_bytes());
     bytes.extend_from_slice(&metadata);
-    for layer in previous_layers.iter().chain(&candidate_layers) {
+    for layer in previous_ink.iter().chain(candidate_ink) {
         bytes.extend_from_slice(layer);
     }
     debug_assert_eq!(bytes.len(), total_len);
-    Ok((
-        bytes,
-        StagedInk {
-            previous: previous_layers,
-            candidate: candidate_layers,
-        },
-    ))
+    Ok(bytes)
 }
 
 fn store_snapshot(
     snapshot: &NotebookSnapshot,
+    ink: &[&[u8]],
     payload_bytes: &mut usize,
-) -> Result<(StoredSnapshot, Vec<Vec<u8>>), StorageError> {
+) -> Result<StoredSnapshot, StorageError> {
+    if ink.len() != snapshot.ink_layers.len() {
+        return invalid("recovery staging needs the bytes of every ink layer");
+    }
     let metadata_snapshot = NotebookSnapshot {
         calculations: snapshot.calculations.clone(),
         manifest: snapshot.manifest.clone(),
@@ -129,36 +126,52 @@ fn store_snapshot(
         assets: Vec::new(),
         ink_layers: Vec::new(),
     };
-    let mut layers = Vec::with_capacity(snapshot.ink_layers.len());
-    let mut lengths = Vec::with_capacity(snapshot.ink_layers.len());
-    for layer in &snapshot.ink_layers {
-        let encoded_len = ink_codec::encoded_len(layer)?;
+    let mut lengths = Vec::with_capacity(ink.len());
+    for layer in ink {
         let next_payload = payload_bytes
-            .checked_add(encoded_len)
+            .checked_add(layer.len())
             .ok_or_else(|| invalid_error("recovery payload length overflow"))?;
         if next_payload > MAX_RECOVERY_BYTES {
             return Err(StorageError::InvalidNotebook(format!(
                 "recovery ink payload is {next_payload} bytes; maximum is {MAX_RECOVERY_BYTES}"
             )));
         }
-        let encoded = ink_codec::encode(layer)?;
-        if encoded.len() != encoded_len {
-            return invalid("binary ink encoded length changed during recovery staging");
-        }
         *payload_bytes = next_payload;
         lengths.push(
-            u32::try_from(encoded.len())
+            u32::try_from(layer.len())
                 .map_err(|_| invalid_error("recovery ink layer length exceeds u32"))?,
         );
-        layers.push(encoded);
     }
-    Ok((
-        StoredSnapshot {
-            snapshot: metadata_snapshot,
-            ink_layer_lengths: lengths,
-        },
-        layers,
-    ))
+    Ok(StoredSnapshot {
+        snapshot: metadata_snapshot,
+        ink_layer_lengths: lengths,
+    })
+}
+
+/// Stage with every layer encoded, as a writer that loaded nothing would.
+#[cfg(test)]
+pub(crate) fn stage_encoded(
+    root: &Path,
+    previous: &NotebookSnapshot,
+    candidate: &NotebookSnapshot,
+) -> Result<(), StorageError> {
+    let (previous_ink, candidate_ink) = (encode_layers(previous), encode_layers(candidate));
+    stage_transaction(
+        root,
+        previous,
+        &previous_ink.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        candidate,
+        &candidate_ink.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )
+}
+
+#[cfg(test)]
+fn encode_layers(snapshot: &NotebookSnapshot) -> Vec<Vec<u8>> {
+    snapshot
+        .ink_layers
+        .iter()
+        .map(|layer| ink_codec::encode(layer).unwrap())
+        .collect()
 }
 
 fn decode_binary(bytes: &[u8]) -> Result<RecoveryIntent, StorageError> {
@@ -212,12 +225,13 @@ fn decode_binary(bytes: &[u8]) -> Result<RecoveryIntent, StorageError> {
     }
 
     let mut offset = metadata_end;
-    let previous = load_snapshot(metadata.previous, bytes, &mut offset)?;
-    let candidate = load_snapshot(metadata.candidate, bytes, &mut offset)?;
+    let (previous, previous_ink) = load_snapshot(metadata.previous, bytes, &mut offset)?;
+    let (candidate, candidate_ink) = load_snapshot(metadata.candidate, bytes, &mut offset)?;
     debug_assert_eq!(offset, bytes.len());
     Ok(RecoveryIntent {
         previous,
         candidate,
+        ink: Some([previous_ink, candidate_ink]),
     })
 }
 
@@ -225,7 +239,7 @@ fn load_snapshot(
     mut stored: StoredSnapshot,
     bytes: &[u8],
     offset: &mut usize,
-) -> Result<NotebookSnapshot, StorageError> {
+) -> Result<(NotebookSnapshot, Vec<Vec<u8>>), StorageError> {
     if !stored.snapshot.ink_layers.is_empty() || !stored.snapshot.assets.is_empty() {
         return invalid("recovery metadata must not embed ink layers or asset bytes");
     }
@@ -233,6 +247,7 @@ fn load_snapshot(
         return invalid("recovery ink layer lengths do not match page references");
     }
     let mut layers = Vec::with_capacity(stored.ink_layer_lengths.len());
+    let mut payloads = Vec::with_capacity(stored.ink_layer_lengths.len());
     for length in stored.ink_layer_lengths {
         let length = usize::try_from(length)
             .map_err(|_| invalid_error("recovery ink layer length is unsupported"))?;
@@ -243,10 +258,11 @@ fn load_snapshot(
             .get(*offset..end)
             .ok_or_else(|| invalid_error("recovery ink layer is truncated"))?;
         layers.push(ink_codec::decode(encoded)?);
+        payloads.push(encoded.to_vec());
         *offset = end;
     }
     stored.snapshot.ink_layers = layers;
-    Ok(stored.snapshot)
+    Ok((stored.snapshot, payloads))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, StorageError> {
@@ -266,6 +282,7 @@ fn decode_legacy(bytes: &[u8]) -> Result<RecoveryIntent, StorageError> {
     Ok(RecoveryIntent {
         previous: intent.previous,
         candidate: intent.candidate,
+        ink: None,
     })
 }
 
@@ -336,13 +353,203 @@ pub(crate) fn recover_interrupted_transaction(root: &Path) -> Result<(), Storage
     let current_revision = read_json::<Page>(root, &candidate_reference.path)
         .map(|page| page.revision)
         .ok();
-    if current_revision == Some(intent.candidate.page.revision) {
+    let committed = current_revision == Some(intent.candidate.page.revision);
+    let touched = touched_files(root, &intent)?;
+    if touched.iter().any(|file| file.state == FileState::Outside) {
+        // Something other than this transaction wrote a file it touches. Resolve only the
+        // transaction's own writes toward the commit point, keep the outside bytes, and keep
+        // the intent as a recovery candidate for an explicit decision.
+        for file in &touched {
+            let (target, holds) = if committed {
+                (&file.candidate, file.state == FileState::Candidate)
+            } else {
+                (&file.previous, file.state == FileState::Previous)
+            };
+            if let (false, FileState::Previous | FileState::Candidate, Some(target)) =
+                (holds, file.state, target)
+            {
+                write_atomic(root, &file.path, &target.bytes)?;
+            }
+        }
+        return archive_pending(root, pending, format, intent.candidate.page.revision);
+    }
+    if committed {
         save_to_root(root, &intent.candidate)?;
         return remove_pending(root, pending);
     }
 
     restore_previous_to_root(root, &intent.previous, &intent.candidate)?;
     archive_pending(root, pending, format, intent.candidate.page.revision)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileState {
+    Previous,
+    Candidate,
+    /// Bytes neither side of the intent would have written, a missing file one side needs, or a
+    /// file that cannot be read.
+    Outside,
+}
+
+/// One canonical file a recovery could write, and what each side of the intent puts there.
+struct TouchedFile {
+    path: String,
+    previous: Option<Expected>,
+    candidate: Option<Expected>,
+    state: FileState,
+}
+
+/// The bytes one side writes to a file. A JSON file another writer formatted differently still
+/// holds that side when it parses to the same value.
+struct Expected {
+    bytes: Vec<u8>,
+    json: Option<serde_json::Value>,
+}
+
+impl Expected {
+    fn holds(&self, on_disk: &[u8]) -> bool {
+        on_disk == self.bytes
+            || self.json.as_ref().is_some_and(|expected| {
+                serde_json::from_slice::<serde_json::Value>(on_disk)
+                    .is_ok_and(|found| normalized_json(found) == *expected)
+            })
+    }
+}
+
+/// Numbers compare as values, so `72` and `72.0` written by different serializers agree.
+fn normalized_json(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Number(number) => number
+            .as_f64()
+            .and_then(serde_json::Number::from_f64)
+            .map_or(Value::Number(number), Value::Number),
+        Value::Array(items) => Value::Array(items.into_iter().map(normalized_json).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, normalized_json(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// What each side of `intent` writes to every canonical file of either side, and which of them
+/// the file holds now. Ink compares against the exact bytes the envelope carries when it has
+/// them, so a layer loaded in a noncanonical encoding still counts as untouched.
+fn touched_files(root: &Path, intent: &RecoveryIntent) -> Result<Vec<TouchedFile>, StorageError> {
+    let mut files: Vec<(TouchedFile, usize)> = Vec::new();
+    for (side, snapshot) in [&intent.previous, &intent.candidate]
+        .into_iter()
+        .enumerate()
+    {
+        let ink = intent.ink.as_ref().map(|ink| &ink[side]);
+        for (path, maximum) in canonical_paths(snapshot)? {
+            let expected = expected_bytes(snapshot, ink, &path)?;
+            let index = files
+                .iter()
+                .position(|(file, _)| file.path == path)
+                .unwrap_or_else(|| {
+                    files.push((
+                        TouchedFile {
+                            path,
+                            previous: None,
+                            candidate: None,
+                            state: FileState::Outside,
+                        },
+                        maximum,
+                    ));
+                    files.len() - 1
+                });
+            let side = if side == 0 {
+                &mut files[index].0.previous
+            } else {
+                &mut files[index].0.candidate
+            };
+            *side = Some(expected);
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|(mut file, maximum)| {
+            // An unreadable file is never assumed to be either side.
+            let on_disk = root.join(&file.path).exists().then(|| {
+                resolve_existing(root, &file.path).and_then(|path| read_limited(path, maximum))
+            });
+            let holds =
+                |expected: &Expected| matches!(&on_disk, Some(Ok(bytes)) if expected.holds(bytes));
+            // A file only the candidate references did not exist before the transaction; one
+            // only the previous state references is never written by the candidate.
+            let previous = match &file.previous {
+                Some(expected) => holds(expected),
+                None => on_disk.is_none(),
+            };
+            let candidate = file.candidate.as_ref().is_some_and(holds);
+            file.state = if previous {
+                FileState::Previous
+            } else if candidate {
+                FileState::Candidate
+            } else {
+                FileState::Outside
+            };
+            file
+        })
+        .collect())
+}
+
+fn expected_bytes(
+    snapshot: &NotebookSnapshot,
+    ink: Option<&Vec<Vec<u8>>>,
+    path: &str,
+) -> Result<Expected, StorageError> {
+    let json = |bytes: Vec<u8>, value: serde_json::Value| Expected {
+        bytes,
+        json: Some(normalized_json(value)),
+    };
+    if path == layout::MANIFEST {
+        return Ok(json(
+            json_bytes(&snapshot.manifest, true, super::MAX_JSON_BYTES)?,
+            serde_json::to_value(&snapshot.manifest)?,
+        ));
+    }
+    if page_reference(&snapshot.manifest, &snapshot.page.id)?.path == path {
+        return Ok(json(
+            json_bytes(&snapshot.page, true, super::MAX_JSON_BYTES)?,
+            serde_json::to_value(&snapshot.page)?,
+        ));
+    }
+    if let Some(reference) = snapshot
+        .page
+        .ink_layers
+        .iter()
+        .find(|reference| reference.path == path)
+    {
+        let index = snapshot
+            .ink_layers
+            .iter()
+            .position(|layer| layer.id == reference.id)
+            .ok_or_else(|| invalid_error("recovery ink reference has no layer"))?;
+        let layer = &snapshot.ink_layers[index];
+        if path.ends_with(".json") {
+            return Ok(json(ink_bytes(path, layer)?, serde_json::to_value(layer)?));
+        }
+        let bytes = match ink.and_then(|ink| ink.get(index)) {
+            Some(bytes) => bytes.clone(),
+            None => ink_bytes(path, layer)?,
+        };
+        return Ok(Expected { bytes, json: None });
+    }
+    snapshot
+        .blocks
+        .iter()
+        .chain(&snapshot.calculations)
+        .find(|file| file.path == path)
+        .map(|file| Expected {
+            bytes: file.bytes.clone(),
+            json: None,
+        })
+        .ok_or_else(|| invalid_error("recovery snapshot does not carry a referenced file"))
 }
 
 pub(crate) fn remove_pending_transaction(root: &Path) -> Result<(), StorageError> {
@@ -466,7 +673,7 @@ pub fn restore_recovery_candidate(
     let root = canonical_root(selected_root)?;
     let intent = read_candidate(&root, file_name)?;
     let mut candidate = intent.candidate;
-    let current = observe_page(&root, &candidate.page.id, history)?;
+    let (current, loaded) = observe_page_loaded(&root, &candidate.page.id, history)?;
 
     if let Some(reference) = &candidate.page.calculation {
         let current_reference = current
@@ -513,10 +720,19 @@ pub fn restore_recovery_candidate(
         .checked_add(1)
         .ok_or_else(|| invalid_error("recovery restore revision overflow"))?;
 
-    let (restored, fingerprint) = save_and_return(&root, &current, candidate)?;
-    history.advance(current, &restored, fingerprint);
+    let restored = saved_or_forget(
+        history,
+        save_and_return(
+            &root,
+            &current,
+            &loaded,
+            &std::collections::HashSet::new(),
+            candidate,
+        ),
+    )?;
+    history.advance(current, &restored);
     discard_recovery_candidate(&root, file_name)?;
-    Ok(history_result(restored, history))
+    Ok(history_result(restored.snapshot, history))
 }
 
 pub fn discard_recovery_candidate(
@@ -543,6 +759,18 @@ mod tests {
         storage::{fixtures::*, *},
     };
 
+    /// The envelope with every layer encoded, and the candidate's encodings.
+    fn encode_all(
+        previous: &NotebookSnapshot,
+        candidate: &NotebookSnapshot,
+    ) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (before, after) = (encode_layers(previous), encode_layers(candidate));
+        let before_slices = before.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let after_slices = after.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let envelope = encode_intent(previous, &before_slices, candidate, &after_slices).unwrap();
+        (envelope, after)
+    }
+
     fn changed(previous: &NotebookSnapshot) -> NotebookSnapshot {
         let mut next = previous.clone().without_assets();
         next.page.revision = previous.page.revision + 1;
@@ -560,7 +788,7 @@ mod tests {
     fn binary_envelope_round_trips_and_rejects_bad_bounds() {
         let previous = snapshot().without_assets();
         let candidate = changed(&previous);
-        let (encoded, _) = encode_intent(&previous, &candidate).unwrap();
+        let (encoded, _) = encode_all(&previous, &candidate);
         let decoded = decode_binary(&encoded).unwrap();
         assert_eq!(
             decoded.candidate.ink_layers[0].strokes[0].points[0].x,
@@ -588,19 +816,19 @@ mod tests {
         let previous = open_notebook(&root).unwrap();
         let candidate = changed(&previous);
 
-        let (envelope, staged) = encode_intent(&previous, &candidate).unwrap();
-        assert_eq!(staged.candidate.len(), candidate.ink_layers.len());
-        assert!(envelope.ends_with(&staged.candidate.concat()));
+        let (envelope, staged) = encode_all(&previous, &candidate);
+        assert_eq!(staged.len(), candidate.ink_layers.len());
+        assert!(envelope.ends_with(&staged.concat()));
         let decoded = decode_binary(&envelope).unwrap();
         assert_eq!(
             ink_codec::encode(&decoded.candidate.ink_layers[0]).unwrap(),
-            staged.candidate[0]
+            staged[0]
         );
 
         save_transactional(&canonical, &previous, &candidate).unwrap();
         assert_eq!(
             fs::read(root.join(&candidate.page.ink_layers[0].path)).unwrap(),
-            staged.candidate[0]
+            staged[0]
         );
         assert_eq!(
             open_notebook(&root).unwrap().ink_layers[0].strokes[0].points[0].x,
@@ -617,7 +845,7 @@ mod tests {
             let canonical = canonical_root(&root).unwrap();
             let previous = open_notebook(&root).unwrap();
             let candidate = changed(&previous);
-            stage_transaction(&canonical, &previous, &candidate).unwrap();
+            stage_encoded(&canonical, &previous, &candidate).unwrap();
             if completed >= 1 {
                 write_atomic(
                     &canonical,
@@ -705,7 +933,7 @@ mod tests {
         candidate.page.schema_version = BINARY_INK_SCHEMA_VERSION;
         candidate.ink_layers[0].schema_version = BINARY_INK_SCHEMA_VERSION;
         candidate.page.ink_layers[0].path = layout::ink_layer_path("page-001", 1);
-        stage_transaction(&canonical, &previous, &candidate).unwrap();
+        stage_encoded(&canonical, &previous, &candidate).unwrap();
         write_ink_new(
             &canonical,
             &candidate.page.ink_layers[0].path,
@@ -812,7 +1040,7 @@ mod tests {
         let mut extra = candidate.ink_layers[0].strokes[0].clone();
         extra.id = "stroke-recovered".into();
         candidate.ink_layers[0].strokes.push(extra);
-        stage_transaction(&canonical, &previous, &candidate).unwrap();
+        stage_encoded(&canonical, &previous, &candidate).unwrap();
         open_notebook(&root).unwrap();
         let candidates = list_recovery_candidates(&root).unwrap();
         assert_eq!(candidates.len(), 1);
@@ -824,7 +1052,7 @@ mod tests {
         assert!(restored.can_undo);
 
         let previous = open_notebook(&root).unwrap();
-        stage_transaction(&canonical, &previous, &changed(&previous)).unwrap();
+        stage_encoded(&canonical, &previous, &changed(&previous)).unwrap();
         open_notebook(&root).unwrap();
         let candidates = list_recovery_candidates(&root).unwrap();
         discard_recovery_candidate(&root, &candidates[0].file_name).unwrap();
@@ -902,7 +1130,7 @@ mod tests {
         candidate.calculations[0].bytes = document.bytes().unwrap();
         candidate.page.revision += 1;
         let canonical = canonical_root(root).unwrap();
-        stage_transaction(&canonical, &previous, &candidate).unwrap();
+        stage_encoded(&canonical, &previous, &candidate).unwrap();
         fs::write(
             root.join(&candidate.calculations[0].path),
             &candidate.calculations[0].bytes,

@@ -73,6 +73,12 @@ fn stroke_move_and_typst_edit(snapshot: &NotebookSnapshot) -> PageDelta {
     change
 }
 
+fn other_ink(observed: &NotebookSnapshot) -> Vec<u8> {
+    let mut layer = observed.ink_layers[0].clone();
+    layer.strokes[0].points[0].x = 5.0;
+    crate::ink_codec::encode(&layer).unwrap()
+}
+
 fn replace_atomically(path: &Path, bytes: &[u8]) {
     let temporary = path.with_extension("outside");
     fs::write(&temporary, bytes).unwrap();
@@ -90,6 +96,101 @@ fn notebook() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = temporary.path().join("notebook");
     create_notebook(&root, &snapshot()).unwrap();
     (temporary, root)
+}
+
+type Save = fn(&NotebookSnapshot) -> PageDelta;
+type Outside = fn(&Path, &NotebookSnapshot);
+
+/// An outside writer that changes a file the save reads — the target it rewrites or a dependency
+/// it leaves alone — after the page was loaded or after the intent was synced. The save must
+/// refuse, keep the outside bytes, publish nothing and leave the edit available for a retry.
+#[test]
+fn outside_edits_during_a_save_are_conflicts_and_survive() {
+    let cases: [(&str, Save, &str, Outside); 5] = [
+        ("changed target", typst_edit, BLOCK, |path, _| {
+            fs::write(path, "$ outside $").unwrap()
+        }),
+        (
+            "unchanged ink, same-size binary edit",
+            typst_edit,
+            INK,
+            |path, observed| fs::write(path, other_ink(observed)).unwrap(),
+        ),
+        (
+            "unchanged ink, atomic replacement",
+            typst_edit,
+            INK,
+            |path, observed| replace_atomically(path, &other_ink(observed)),
+        ),
+        ("unchanged Typst source", stroke_move, BLOCK, |path, _| {
+            fs::write(path, "$ outside $").unwrap()
+        }),
+        (
+            "manifest",
+            typst_edit,
+            layout::MANIFEST,
+            |path, observed| {
+                let mut manifest = observed.manifest.clone();
+                manifest.title = "Renamed outside".into();
+                fs::write(path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap()
+            },
+        ),
+    ];
+    for stage in ["loaded", "intent-synced"] {
+        for (name, save, relative, outside) in cases {
+            let label = format!("{name} after {stage}");
+            let (_temporary, root) = notebook();
+            let mut history = NotebookHistory::default();
+            let initial = observe_notebook(&root, &mut history).unwrap();
+            // An undo step exists, so the test can prove it is not replayed over the outside edit.
+            let observed = commit_page_delta(&root, &mut history, stroke_move(&initial))
+                .unwrap()
+                .snapshot;
+            let path = root.join(relative);
+            let edited = observed.clone();
+            let target = path.clone();
+            let _hook = Hooked::set(move |reached| {
+                if reached == stage {
+                    outside(&target, &edited);
+                }
+                Ok(())
+            });
+            let result = commit_page_delta(&root, &mut history, save(&observed));
+            checkpoint::clear();
+            let outside_bytes = fs::read(&path).unwrap();
+
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("{label}: acknowledged"));
+            assert!(
+                error.to_string().contains("external change"),
+                "{label}: {error}"
+            );
+            assert_eq!(page_revision(&root), observed.page.revision, "{label}");
+            assert!(
+                !root.join(layout::PENDING_TRANSACTION).exists(),
+                "{label}: intent left behind"
+            );
+            assert!(
+                !root.join(layout::RECOVERY_DIR).exists(),
+                "{label}: nothing was published, so nothing needs recovering"
+            );
+            // The stacks describe a page that is no longer on disk.
+            assert!(undo_notebook(&root, &mut history).is_err(), "{label}");
+
+            // A fresh session sees the outside bytes, and the edit can be retried on them.
+            let mut fresh = NotebookHistory::default();
+            let reopened = observe_notebook(&root, &mut fresh).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), outside_bytes, "{label}");
+            assert_eq!(reopened.page.revision, observed.page.revision, "{label}");
+            let retried = commit_page_delta(&root, &mut fresh, save(&reopened)).unwrap();
+            assert_eq!(
+                retried.snapshot.page.revision,
+                observed.page.revision + 1,
+                "{label}"
+            );
+        }
+    }
 }
 
 /// Replacing a file with the bytes it already holds is not a change: content decides, not file
@@ -195,6 +296,60 @@ fn interrupted_saves_reopen_at_the_commit_point() {
     }
 }
 
+/// A save stopped after its intent was synced, followed by an outside edit to a file it touches,
+/// must not let the next open replay or roll back over that edit. The outside bytes stay, the
+/// save's own writes are resolved, and the intent stays available as a recovery candidate.
+#[test]
+fn recovery_never_replays_over_an_outside_edit() {
+    let stages = [
+        ("intent-synced", false),
+        ("published:ink/page-001-layer-001.ink", false),
+        ("published:pages/page-001.json", true),
+    ];
+    for (stage, committed) in stages {
+        let (_temporary, root) = notebook();
+        let mut history = NotebookHistory::default();
+        let observed = observe_notebook(&root, &mut history).unwrap();
+        let block = root.join(BLOCK);
+        let _hook = Hooked::set(move |reached| {
+            if reached == stage {
+                fs::write(&block, "$ outside $").unwrap();
+                return Err(crash());
+            }
+            Ok(())
+        });
+        let result = commit_page_delta(&root, &mut history, stroke_move_and_typst_edit(&observed));
+        checkpoint::clear();
+        assert!(result.is_err(), "{stage}");
+
+        let mut fresh = NotebookHistory::default();
+        let reopened = observe_notebook(&root, &mut fresh);
+        assert_eq!(
+            fs::read(root.join(BLOCK)).unwrap(),
+            b"$ outside $",
+            "{stage}: the outside edit was replaced"
+        );
+        assert!(!root.join(layout::PENDING_TRANSACTION).exists(), "{stage}");
+        let archived = list_recovery_candidates(&root).unwrap();
+        assert_eq!(archived.len(), 1, "{stage}: the intent must stay available");
+        assert!(archived[0].error.is_none(), "{stage}");
+        let reopened = reopened.unwrap();
+        let expected = if committed {
+            observed.page.revision + 1
+        } else {
+            observed.page.revision
+        };
+        assert_eq!(reopened.page.revision, expected, "{stage}");
+        let moved = observed.ink_layers[0].strokes[0].transform.translate_x + 12.0;
+        let x = reopened.ink_layers[0].strokes[0].transform.translate_x;
+        assert_eq!(
+            x == moved,
+            committed,
+            "{stage}: ink follows the commit point"
+        );
+    }
+}
+
 /// A valid binary layer whose bytes the current codec would not reproduce exactly (here, a
 /// higher codec version than its strokes need) is left to the existing fallback: an unchanged
 /// layer is rewritten in the canonical encoding, and the next save is not a false conflict.
@@ -216,4 +371,79 @@ fn a_noncanonical_unchanged_layer_takes_the_encoding_fallback() {
     let undone = undo_notebook(&root, &mut history).unwrap();
     assert_eq!(undone.snapshot.blocks[0].bytes, b"$ E = m c^2 $");
     assert_eq!(fs::read(&ink).unwrap(), canonical);
+}
+
+/// Whether a save reuses loaded ink bytes or encodes the layer, the file on disk is the codec's
+/// exact output for the confirmed snapshot, binary64 bits included, and the confirmed fingerprint
+/// is what the next save finds on disk.
+#[test]
+fn reused_and_encoded_ink_are_the_codec_bytes_of_the_confirmed_state() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("notebook");
+    let mut fixture = snapshot();
+    let point = &mut fixture.ink_layers[0].strokes[0].points[0];
+    point.x = -0.0;
+    point.time_ms = f64::from_bits(1);
+    point.pressure = f64::from_bits(0x3fe0_0000_0000_0001);
+    create_notebook(&root, &fixture).unwrap();
+    let mut history = NotebookHistory::default();
+    let mut current = observe_notebook(&root, &mut history).unwrap();
+    let appended = |snapshot: &NotebookSnapshot| {
+        let mut stroke = snapshot.ink_layers[0].strokes[0].clone();
+        stroke.id = format!("added-{}", snapshot.page.revision);
+        let mut strokes = snapshot.ink_layers[0]
+            .strokes
+            .iter()
+            .map(|stroke| serde_json::json!({ "kind": "reuse", "id": stroke.id }))
+            .collect::<Vec<_>>();
+        strokes.push(serde_json::json!({ "kind": "put", "stroke": stroke }));
+        delta(snapshot, serde_json::json!(strokes), serde_json::json!([]))
+    };
+    let source_edit = |snapshot: &NotebookSnapshot| {
+        let strokes = snapshot.ink_layers[0]
+            .strokes
+            .iter()
+            .map(|stroke| serde_json::json!({ "kind": "reuse", "id": stroke.id }))
+            .collect::<Vec<_>>();
+        let source = format!("$ x = {} $", snapshot.page.revision);
+        delta(
+            snapshot,
+            serde_json::json!(strokes),
+            serde_json::json!([{ "path": BLOCK, "bytes": source.as_bytes() }]),
+        )
+    };
+    let steps: [&dyn Fn(&NotebookSnapshot) -> PageDelta; 4] =
+        [&source_edit, &stroke_move, &appended, &source_edit];
+    for step in steps {
+        current = commit_page_delta(&root, &mut history, step(&current))
+            .unwrap()
+            .snapshot;
+        let on_disk = fs::read(root.join(INK)).unwrap();
+        assert_eq!(
+            on_disk,
+            crate::ink_codec::encode(&current.ink_layers[0]).unwrap()
+        );
+        assert_eq!(
+            current.ink_layers[0].strokes[0].points[0].time_ms.to_bits(),
+            1
+        );
+        assert!(
+            current.ink_layers[0].strokes[0].points[0]
+                .x
+                .is_sign_negative()
+        );
+    }
+    for _ in 0..4 {
+        undo_notebook(&root, &mut history).unwrap();
+    }
+    assert_eq!(
+        fs::read(root.join(INK)).unwrap(),
+        crate::ink_codec::encode(&fixture.ink_layers[0]).unwrap()
+    );
+    for _ in 0..4 {
+        redo_notebook(&root, &mut history).unwrap();
+    }
+    let reopened = open_notebook(&root).unwrap();
+    assert_eq!(reopened.ink_layers[0].strokes.len(), 2);
+    commit_page_delta(&root, &mut history, source_edit(&reopened)).unwrap();
 }

@@ -17,8 +17,8 @@ use crate::{
 };
 
 use super::{
-    HISTORY_LIMIT, MAX_IMAGE_BYTES, MAX_JSON_BYTES, NotebookSnapshot, StorageError, StoredFile,
-    files::*, invalid, invalid_error, paths::*, recovery::*, validate::*, write::*,
+    HISTORY_LIMIT, MAX_IMAGE_BYTES, MAX_INK_BYTES, MAX_JSON_BYTES, NotebookSnapshot, StorageError,
+    StoredFile, files::*, invalid, invalid_error, paths::*, recovery::*, validate::*, write::*,
 };
 
 pub fn create_notebook(
@@ -48,27 +48,38 @@ pub fn save_notebook(
 }
 
 pub fn open_notebook(selected_root: &Path) -> Result<NotebookSnapshot, StorageError> {
-    let root = canonical_root(selected_root)?;
-    recover_interrupted_transaction(&root)?;
-    let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
-    validate_manifest(&manifest)?;
-    validate_manifest_files(&root, &manifest)?;
-    let page_id = manifest
-        .pages
-        .first()
-        .expect("validated non-empty page list")
-        .id
-        .clone();
-    load_page(&root, manifest, &page_id)
+    open_loaded(selected_root, None).map(|(snapshot, _)| snapshot)
 }
 
 pub fn open_page(selected_root: &Path, page_id: &str) -> Result<NotebookSnapshot, StorageError> {
+    open_loaded(selected_root, Some(page_id)).map(|(snapshot, _)| snapshot)
+}
+
+/// Open a page together with the exact bytes of its canonical files, which a following write
+/// fingerprints and protects instead of reading them again. `None` opens the first page.
+pub(crate) fn open_loaded(
+    selected_root: &Path,
+    page_id: Option<&str>,
+) -> Result<(NotebookSnapshot, LoadedFiles), StorageError> {
     let root = canonical_root(selected_root)?;
     recover_interrupted_transaction(&root)?;
-    let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
+    let manifest_bytes = read_limited(resolve_existing(&root, layout::MANIFEST)?, MAX_JSON_BYTES)?;
+    let manifest: NotebookManifest = serde_json::from_slice(&manifest_bytes)?;
     validate_manifest(&manifest)?;
     validate_manifest_files(&root, &manifest)?;
-    load_page(&root, manifest, page_id)
+    let page_id = match page_id {
+        Some(page_id) => page_id.to_owned(),
+        None => manifest
+            .pages
+            .first()
+            .expect("validated non-empty page list")
+            .id
+            .clone(),
+    };
+    let (snapshot, mut loaded) = read_page(&root, manifest, &page_id)?;
+    loaded.insert(layout::MANIFEST.to_owned(), manifest_bytes);
+    let loaded = LoadedFiles::capture(&snapshot, loaded)?;
+    Ok((snapshot, loaded))
 }
 
 /// A calculation owns cell order. Only parts still referenced by the manifest participate.
@@ -143,13 +154,26 @@ fn load_page(
     manifest: NotebookManifest,
     page_id: &str,
 ) -> Result<NotebookSnapshot, StorageError> {
+    read_page(root, manifest, page_id).map(|(snapshot, _)| snapshot)
+}
+
+/// Load and validate one page, returning the exact bytes of every page file it decoded.
+fn read_page(
+    root: &Path,
+    manifest: NotebookManifest,
+    page_id: &str,
+) -> Result<(NotebookSnapshot, HashMap<String, Vec<u8>>), StorageError> {
+    let mut loaded = HashMap::new();
     let reference = page_reference(&manifest, page_id)?;
-    let page: Page = read_json(root, &reference.path)?;
-    let ink_layers = page
-        .ink_layers
-        .iter()
-        .map(|reference| read_ink(root, &reference.path))
-        .collect::<Result<Vec<_>, _>>()?;
+    let page_bytes = read_limited(resolve_existing(root, &reference.path)?, MAX_JSON_BYTES)?;
+    let page: Page = serde_json::from_slice(&page_bytes)?;
+    loaded.insert(reference.path.clone(), page_bytes);
+    let mut ink_layers = Vec::with_capacity(page.ink_layers.len());
+    for reference in &page.ink_layers {
+        let bytes = read_limited(resolve_existing(root, &reference.path)?, MAX_INK_BYTES)?;
+        ink_layers.push(decode_ink(&reference.path, &bytes)?);
+        loaded.insert(reference.path.clone(), bytes);
+    }
 
     let block_paths = referenced_paths(&manifest, &page, SourceRole::Block);
     let asset_paths = referenced_paths(&manifest, &page, SourceRole::Asset);
@@ -160,6 +184,9 @@ fn load_page(
         &referenced_paths(&manifest, &page, SourceRole::Calculation),
         SourceRole::Calculation.max_bytes(),
     )?;
+    for file in blocks.iter().chain(&calculations) {
+        loaded.insert(file.path.clone(), file.bytes.clone());
+    }
     let snapshot = NotebookSnapshot {
         calculations,
         manifest,
@@ -169,7 +196,7 @@ fn load_page(
         ink_layers,
     };
     validate_snapshot(root, &snapshot)?;
-    Ok(snapshot)
+    Ok((snapshot, loaded))
 }
 
 /// Where a new page lands in the manifest.

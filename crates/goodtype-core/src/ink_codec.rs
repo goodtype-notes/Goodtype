@@ -249,8 +249,42 @@ pub fn decode(bytes: &[u8]) -> Result<InkLayer, StorageError> {
     Ok(layer)
 }
 
+/// Whether `bytes`, which [`decode`] turned into `layer`, are exactly what [`encode`] writes for
+/// it. Decoding consumes the samples in encoding order and keeps every bit, so the header and
+/// metadata decide: a valid file can still differ there (a higher codec version than its strokes
+/// need, or metadata JSON formatted by another writer). Validation already ran in `decode`.
+pub(crate) fn is_canonical_encoding(layer: &InkLayer, bytes: &[u8]) -> bool {
+    let Ok((metadata, point_count)) = metadata_json(layer) else {
+        return false;
+    };
+    let (Ok(metadata_len), Ok(points)) =
+        (u32::try_from(metadata.len()), u32::try_from(point_count))
+    else {
+        return false;
+    };
+    let mut header = [0_u8; HEADER_BYTES];
+    header[..MAGIC.len()].copy_from_slice(MAGIC);
+    header[8..12].copy_from_slice(&codec_version(layer).to_le_bytes());
+    header[12..16].copy_from_slice(&metadata_len.to_le_bytes());
+    header[16..20].copy_from_slice(&points.to_le_bytes());
+    wire_len(metadata.len(), point_count).is_ok_and(|length| length == bytes.len())
+        && bytes[..HEADER_BYTES] == header
+        && bytes[HEADER_BYTES..HEADER_BYTES + metadata.len()] == metadata[..]
+}
+
 fn metadata_bytes(layer: &InkLayer) -> Result<(Vec<u8>, usize), StorageError> {
     validate_codec_layer(layer)?;
+    let (bytes, point_count) = metadata_json(layer)?;
+    if bytes.len() > MAX_METADATA_BYTES {
+        return invalid(format!(
+            "binary ink metadata is {} bytes; maximum is {MAX_METADATA_BYTES}",
+            bytes.len()
+        ));
+    }
+    Ok((bytes, point_count))
+}
+
+fn metadata_json(layer: &InkLayer) -> Result<(Vec<u8>, usize), StorageError> {
     let point_count = layer.strokes.iter().try_fold(0usize, |total, stroke| {
         total
             .checked_add(stroke.points.len())
@@ -291,14 +325,7 @@ fn metadata_bytes(layer: &InkLayer) -> Result<(Vec<u8>, usize), StorageError> {
             })
             .collect::<Result<_, StorageError>>()?,
     };
-    let bytes = serde_json::to_vec(&metadata)?;
-    if bytes.len() > MAX_METADATA_BYTES {
-        return invalid(format!(
-            "binary ink metadata is {} bytes; maximum is {MAX_METADATA_BYTES}",
-            bytes.len()
-        ));
-    }
-    Ok((bytes, point_count))
+    Ok((serde_json::to_vec(&metadata)?, point_count))
 }
 
 fn wire_len(metadata_len: usize, point_count: usize) -> Result<usize, StorageError> {
@@ -728,5 +755,37 @@ mod tests {
         let mut invalid_pressure = layer();
         invalid_pressure.strokes[0].points[0].pressure = 1.01;
         assert!(encode(&invalid_pressure).is_err());
+    }
+
+    #[test]
+    fn canonical_proof_accepts_only_the_exact_encoder_output() {
+        let original = layer();
+        let encoded = encode(&original).unwrap();
+        let decoded = decode(&encoded).unwrap();
+        assert!(is_canonical_encoding(&decoded, &encoded));
+
+        // Valid, decodes to the same layer, but not what the encoder writes.
+        let mut higher_version = encoded.clone();
+        higher_version[8..12].copy_from_slice(&CODEC_VERSION_TRIM.to_le_bytes());
+        let decoded = decode(&higher_version).unwrap();
+        assert!(!is_canonical_encoding(&decoded, &higher_version));
+
+        let metadata_len = u32::from_le_bytes(encoded[12..16].try_into().unwrap()) as usize;
+        let metadata = &encoded[HEADER_BYTES..HEADER_BYTES + metadata_len];
+        let spaced = [b" ", metadata].concat();
+        let mut reformatted = encoded[..HEADER_BYTES].to_vec();
+        reformatted[12..16].copy_from_slice(&u32::try_from(spaced.len()).unwrap().to_le_bytes());
+        reformatted.extend_from_slice(&spaced);
+        reformatted.extend_from_slice(&encoded[HEADER_BYTES + metadata_len..]);
+        let decoded = decode(&reformatted).unwrap();
+        assert!(!is_canonical_encoding(&decoded, &reformatted));
+
+        // Bytes of another layer are never the canonical encoding of this one.
+        let mut other = original.clone();
+        other.strokes[0].points[0].x = 1.0;
+        assert!(!is_canonical_encoding(
+            &other,
+            &encoded[..encoded.len() - 1]
+        ));
     }
 }
