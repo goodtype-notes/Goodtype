@@ -463,6 +463,7 @@ pub async fn pick_pdf_reference(
     app: tauri::AppHandle,
     roots: tauri::State<'_, AllowedRoots>,
     histories: tauri::State<'_, NotebookHistories>,
+    locked: tauri::State<'_, crate::pdf_unlock::LockedPick>,
     root: String,
     ui_language: Option<String>,
 ) -> Result<Option<String>, NotebookError> {
@@ -487,9 +488,58 @@ pub async fn pick_pdf_reference(
     let bytes = storage::files::read_bounded(&picked, storage::MAX_PDF_BYTES)
         .map_err(|error| NotebookError::other(format!("PDF: {error}")))?;
     let filename = safe_pdf_filename(&picked);
+    let (bytes, needs_password) = tauri::async_runtime::spawn_blocking(move || {
+        let needs_password = crate::pdf_unlock::needs_password(&bytes);
+        (bytes, needs_password)
+    })
+    .await
+    .map_err(NotebookError::other)?;
+    if needs_password {
+        *locked.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::pdf_unlock::Pick {
+            root,
+            filename,
+            bytes,
+        });
+        return Err(NotebookError::other(crate::pdf_unlock::PASSWORD_REQUIRED));
+    }
     store_imported_pdf(&roots, &histories, root, filename, bytes)
         .await
         .map(Some)
+}
+
+/// Store an unlocked copy of the picked PDF. A wrong password keeps the pick for another try;
+/// no password gives it up.
+#[tauri::command]
+pub async fn unlock_pdf_reference(
+    roots: tauri::State<'_, AllowedRoots>,
+    histories: tauri::State<'_, NotebookHistories>,
+    locked: tauri::State<'_, crate::pdf_unlock::LockedPick>,
+    root: String,
+    password: Option<String>,
+) -> Result<Option<String>, NotebookError> {
+    ensure_allowed(&roots, &root)?;
+    let pick = locked.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(password) = password else {
+        return Ok(None);
+    };
+    let pick = pick
+        .filter(|pick| pick.root == root)
+        .ok_or_else(|| NotebookError::other(crate::pdf_unlock::UNLOCK_FAILED))?;
+    let (pick, unlocked) = tauri::async_runtime::spawn_blocking(move || {
+        let unlocked = crate::pdf_unlock::unlock(&pick.bytes, &password);
+        (pick, unlocked)
+    })
+    .await
+    .map_err(NotebookError::other)?;
+    match unlocked {
+        Ok(bytes) => store_imported_pdf(&roots, &histories, root, pick.filename, bytes)
+            .await
+            .map(Some),
+        Err(error) => {
+            *locked.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(pick);
+            Err(NotebookError::other(error))
+        }
+    }
 }
 
 pub(crate) async fn store_imported_pdf(

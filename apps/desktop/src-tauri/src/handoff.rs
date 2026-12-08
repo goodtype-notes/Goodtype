@@ -450,6 +450,43 @@ pub fn handoff_dismiss(state: tauri::State<'_, Intake>, proposal_id: String) {
     proposals.remove(&proposal_id);
     displays.remove(&proposal_id);
 }
+/// Decrypt a waiting proposal in memory, before any notebook is created or touched. The download
+/// itself stays as it is.
+#[tauri::command]
+pub async fn handoff_unlock(
+    app: tauri::AppHandle,
+    proposal_id: String,
+    password: Option<String>,
+) -> Result<bool, String> {
+    app.state::<Intake>().sweep();
+    let bytes = app
+        .state::<Intake>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&proposal_id)
+        .map(|p| p.bytes.clone())
+        .ok_or("handoff.expired")?;
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        if !crate::pdf_unlock::needs_password(&bytes) {
+            return Ok(None);
+        }
+        let password = password.ok_or(crate::pdf_unlock::PASSWORD_REQUIRED)?;
+        crate::pdf_unlock::unlock(&bytes, &password).map(Some)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if let Some(bytes) = unlocked {
+        app.state::<Intake>()
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&proposal_id)
+            .ok_or("handoff.expired")?
+            .bytes = bytes;
+    }
+    Ok(true)
+}
 #[tauri::command]
 pub async fn handoff_accept(
     app: tauri::AppHandle,

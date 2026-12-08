@@ -117,6 +117,11 @@ export function createPage(
 }
 
 /** Choose a PDF and preserve its original bytes under `references/`. */
+/** `null` gives up the pick that is waiting for its password. */
+export function unlockPdfReference(root: string, password: string | null): Promise<string | null> {
+  return invoke<string | null>("unlock_pdf_reference", { root, password });
+}
+
 export function pickPdfReference(root: string): Promise<string | null> {
   return invoke<string | null>("pick_pdf_reference", { root, uiLanguage: get(locale) });
 }

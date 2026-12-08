@@ -6,10 +6,10 @@
   import { libraryRoot, listLibrary } from "../ipc/library";
   import { breadcrumb, type LibraryNotebook } from "../library/library";
   import { onMount } from "svelte";
+  import { pdfPrompt, withPdfPassword } from "../pdf/password.svelte";
   import { t, locale, formatNumber, notice, renderMessage, type UiText } from "../i18n";
-  import { handoffRetry, handoffDisplayTitle, sourceText, handoffDismiss, handoffProposals, handoffError, handoffDestination, listenHandoffProposal, listenHandoffError, relativeHandoffPath, suggestedNotebookName, type HandoffDestination, type HandoffLookup, type HandoffProposal } from "../ipc/handoff";
+  import { handoffRetry, handoffDisplayTitle, sourceText, handoffDismiss, handoffUnlock, handoffProposals, handoffError, handoffDestination, listenHandoffProposal, listenHandoffError, relativeHandoffPath, suggestedNotebookName, type HandoffDestination, type HandoffLookup, type HandoffProposal } from "../ipc/handoff";
   let { current, currentTitle, onInsert }: {current:string;currentTitle:string;onInsert:(id:string,target:HandoffDestination,linkFolder:string|null)=>Promise<void>} = $props();
-
   let proposal = $state<HandoffProposal>();
   let error = $state<UiText>();
   let library = $state<string|null>(null);
@@ -59,7 +59,8 @@
 
   function failed(raw:unknown) {
     const [key,where] = errorReason(raw).split("|");
-    const known = ["outsideLibrary","pdfUnreadable","openFailed","importFailed","rememberFailed","noLibrary","invalid","version","noOwner","missing","timeout","pdf","large","expired","foreign","busy"] as const;
+    if (key === "pdf.unlockFailed") { error = notice("handoff.unlockFailed"); return; }
+    const known = ["outsideLibrary","pdfUnreadable","openFailed","importFailed","unlockFailed","rememberFailed","noLibrary","invalid","version","noOwner","missing","timeout","pdf","large","expired","foreign","busy"] as const;
     const found = known.find(name => key === `handoff.${name}`);
     error = found ? notice(`handoff.${found}`,{folder:where ?? proposal?.folder ?? ""}) : notice("handoff.error",{error:errorReason(raw)});
   }
@@ -105,12 +106,15 @@
     busy = true; error = undefined;
     try {
       const destination:HandoffDestination = mode === "new" ? {kind:"new",parent:folder,name:name.trim()} : {kind:"existing",path:existing};
-      await onInsert(proposal.id,destination,link && folder !== linked ? folder : null);
+      const id = proposal.id;
+      // Asked first, so cancelling the password leaves no empty notebook behind.
+      if (!await withPdfPassword(() => handoffUnlock(id,null), password => handoffUnlock(id,password))) return;
+      await onInsert(id,destination,link && folder !== linked ? folder : null);
       await handoffDismiss(proposal.id); proposal = undefined; await nextProposal();
     } catch (raw) { failed(raw); } finally { busy = false; }
   }
   function keydown(event:KeyboardEvent) {
-    if (!proposal && !error) return;
+    if ((!proposal && !error) || pdfPrompt.current) return;
     if (event.key === "Escape") { event.preventDefault(); if (step === "browse") step = "destination"; else void dismiss(); }
     else if (step === "destination" && isSheetCommitKey(event)) { event.preventDefault(); void insert(); }
   }
@@ -122,7 +126,8 @@
   });
 </script>
 <svelte:window onkeydown={keydown} />
-{#if proposal || error}
+<!-- Hidden under the password prompt: this sheet uses a modal dialog and window keys. -->
+{#if (proposal || error) && !pdfPrompt.current}
 <!-- Backdrop and Escape are handled here, not by the dialog: a stray click must never discard the PDF. -->
 <Dialog title={proposal ? title : $t("handoff.label")} lead={meta || undefined} size="lg" dismissible={false} closeButton closeTitle={$t("handoff.cancel")} onClose={()=>void dismiss()}>
   {#if proposal}

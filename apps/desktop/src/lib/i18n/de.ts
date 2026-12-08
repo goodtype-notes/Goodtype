@@ -43,6 +43,15 @@ export const de = {
     "cli": "Lokale CLI-Addons können nicht geladen werden. Verwende eine AppContainer-Sitzung oder WebAssembly.",
     "required": "Aktiviere den Entwicklermodus, um lokale Addons zu laden."
   },
+  pdfPassword: {
+    "title": "PDF-Passwort",
+    "lead": "Dieses PDF ist geschützt.",
+    "copy": "Goodtype speichert eine entsperrte Kopie in diesem Notizbuch. Wer das Notizbuch öffnen kann, kann sie lesen. Das Passwort wird nicht gespeichert.",
+    "password": "Passwort",
+    "wrong": "Dieses Passwort passt nicht.",
+    "unlock": "Entsperren und importieren",
+    "unlockFailed": "Der Schutz dieses PDFs konnte nicht entfernt werden."
+  },
   handoff: {
     "openSourceFailed": "Der Browser konnte nicht geöffnet werden. Bitte versuche es erneut.",
     "notebookName": "Notebookname",
@@ -50,7 +59,8 @@ export const de = {
     "libraryFailed": "Der Bibliotheksordner konnte nicht geöffnet werden.",
     "outsideLibrary": "Wähle ein Notebook innerhalb der aktuellen Bibliothek.",
 
-    "pdfUnreadable": "Diese PDF ist passwortgeschützt oder beschädigt und kann nicht importiert werden.",
+    "pdfUnreadable": "Dieses PDF ist beschädigt und kann nicht importiert werden.",
+    "unlockFailed": "Der Schutz dieses PDFs konnte nicht entfernt werden.",
     "openFailed": "Das Notebook konnte nicht geöffnet werden.",
     "importFailed": "Die PDF-Seiten konnten nicht importiert werden.",
 
