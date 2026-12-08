@@ -282,15 +282,23 @@ fn decode_shared(bytes: &[u8], metadata_end: usize) -> Result<RecoveryIntent, St
     for side in [metadata.previous, metadata.candidate] {
         let mut snapshot = side.snapshot;
         let mut payloads = Vec::with_capacity(side.ink_layer_blobs.len());
-        for (position, blob) in side.ink_layer_blobs.into_iter().enumerate() {
+        // Blobs follow the snapshot's layer order, which need not match the page's reference
+        // order, so each layer is matched to its reference by id.
+        let mut layer_ids = std::collections::HashSet::new();
+        for blob in side.ink_layer_blobs {
             let index = blob as usize;
             let blob_bytes = &bytes[offsets[index]..offsets[index] + lengths[index]];
             let layer = match &decoded[index] {
                 Some(layer) => layer.clone(),
                 None => ink_codec::decode(blob_bytes)?,
             };
-            if layer.id != snapshot.page.ink_layers[position].id
-                || layer.page_id != snapshot.page.id
+            if layer.page_id != snapshot.page.id
+                || !snapshot
+                    .page
+                    .ink_layers
+                    .iter()
+                    .any(|reference| reference.id == layer.id)
+                || !layer_ids.insert(layer.id.clone())
             {
                 return invalid("a recovery ink blob belongs to another layer or page");
             }
@@ -620,13 +628,16 @@ impl Expected {
 }
 
 /// Numbers compare as values, so `72` and `72.0` written by different serializers agree.
+/// Integers stay exact: a float only becomes an integer when it holds one exactly.
 fn normalized_json(value: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
+    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
     match value {
-        Value::Number(number) => number
-            .as_f64()
-            .and_then(serde_json::Number::from_f64)
-            .map_or(Value::Number(number), Value::Number),
+        Value::Number(number) if number.is_i64() || number.is_u64() => Value::Number(number),
+        Value::Number(number) => match number.as_f64() {
+            Some(float) if float.fract() == 0.0 && float.abs() < EXACT => Value::from(float as i64),
+            _ => Value::Number(number),
+        },
         Value::Array(items) => Value::Array(items.into_iter().map(normalized_json).collect()),
         Value::Object(fields) => Value::Object(
             fields
@@ -1444,6 +1455,45 @@ mod tests {
         other.strokes[0].points[0].x = 1.0;
         let other = ink_codec::encode(&other).unwrap();
         assert!(encode_intent(&previous, &[&ink], &candidate, &[&other], &[Some(0)]).is_err());
+    }
+
+    #[test]
+    fn json_numbers_match_as_values_and_large_integers_stay_exact() {
+        let normalized = |text: &str| normalized_json(serde_json::from_str(text).unwrap());
+        assert_eq!(normalized("[72, 0.5]"), normalized("[72.0, 0.5]"));
+        assert_ne!(
+            normalized("9007199254740993"),
+            normalized("9007199254740992")
+        );
+    }
+
+    #[test]
+    fn shared_layers_in_another_order_than_the_page_references_decode() {
+        let mut previous = snapshot().without_assets();
+        let mut second = previous.ink_layers[0].clone();
+        second.id = "ink-layer-002".into();
+        previous.page.ink_layers.push(crate::InkLayerReference {
+            id: second.id.clone(),
+            path: "ink/page-001-layer-002.ink".into(),
+        });
+        previous.ink_layers.insert(0, second);
+        let candidate = source_edit(&previous);
+        let ink = encode_layers(&previous);
+        let slices = ink.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let shared =
+            encode_intent(&previous, &slices, &candidate, &slices, &[Some(0), Some(1)]).unwrap();
+        assert_eq!(read_u32(&shared, 8).unwrap(), SHARED_INK_VERSION);
+
+        let decoded = decode_binary(&shared).unwrap();
+        for side in [&decoded.previous, &decoded.candidate] {
+            let ids = side.ink_layers.iter().map(|layer| layer.id.as_str());
+            assert_eq!(ids.collect::<Vec<_>>(), ["ink-layer-002", "ink-layer-001"]);
+        }
+
+        // A blob whose layer the page does not reference is still refused.
+        let (mut metadata, payload) = split(&shared);
+        metadata.candidate.snapshot.page.ink_layers[0].id = "ink-layer-002".into();
+        assert!(decode_binary(&reassemble(&metadata, &payload)).is_err());
     }
 
     #[test]
