@@ -540,8 +540,6 @@ impl bridge::Bridge {
         let p = tauri::async_runtime::spawn_blocking(move || {
             let _permits = (own, global);
             let mut items = Vec::new();
-            let z = b.page.objects.iter().map(|o| o.fields().z_index).max().unwrap_or(0);
-            let order = b.page.reading_order.len() as u32;
             for (i, input) in inputs.iter().enumerate() {
                 let source = input["source"].as_str().filter(|s| s.len() <= 65536).ok_or("invalid source")?.to_owned();
                 let width = target.as_ref().and_then(|o| if let PageObject::Typst {layout_width_pt,..}=o {Some(*layout_width_pt)}else{None}).unwrap_or(input["widthPt"].as_f64().unwrap_or(share.crop_pt.width.clamp(120.0_f64.min(b.page.geometry.width_pt),b.page.geometry.width_pt.min(230.0))));
@@ -562,7 +560,7 @@ impl bridge::Bridge {
                     let x=placement["x"].as_f64().unwrap_or(if beside{share.crop_pt.x+share.crop_pt.width+6.0}else{below_x});
                     let y=placement["y"].as_f64().unwrap_or(if beside{share.crop_pt.y}else{below_y}+i as f64*(h+6.0));
                     if w > b.page.geometry.width_pt || h > b.page.geometry.height_pt { return Err("proposal does not fit page".into()); }
-                    let object = serde_json::from_value(json!({"type":"typst","id":object_id,"x":x.clamp(0.0,b.page.geometry.width_pt-w),"y":y.clamp(0.0,b.page.geometry.height_pt-h),"rotation":0,"scale":1,"zIndex":z+1+i as i32,"readingOrder":order+i as u32,"groupId":null,"createdAt":now().to_string(),"modifiedAt":now().to_string(),"sourcePath":format!("blocks/{object_id}.typ"),"layoutWidthPt":width,"measuredWidthPt":w,"measuredHeightPt":h})).map_err(|e|format!("{e}"))?;
+                    let object = serde_json::from_value(json!({"type":"typst","id":object_id,"x":x.clamp(0.0,b.page.geometry.width_pt-w),"y":y.clamp(0.0,b.page.geometry.height_pt-h),"rotation":0,"scale":1,"zIndex":0,"readingOrder":0,"groupId":null,"createdAt":now().to_string(),"modifiedAt":now().to_string(),"sourcePath":format!("blocks/{object_id}.typ"),"layoutWidthPt":width,"measuredWidthPt":w,"measuredHeightPt":h})).map_err(|e|format!("{e}"))?;
                     (object, None, None)
                 };
                 items.push(ProposalItem { object, hash: format!("{:x}",Sha256::digest(source.as_bytes())), source, svg, before_source, before_svg, width_pt:w, height_pt:h, placement:input["placement"].clone() });
@@ -591,6 +589,42 @@ impl bridge::Bridge {
         drop(s);
         Ok(json!({"id":p.id,"status":p.status,"version":p.version}))
     }
+}
+
+pub(crate) fn page_max_z(snapshot: &NotebookSnapshot) -> i32 {
+    snapshot
+        .page
+        .objects
+        .iter()
+        .map(|object| object.fields().z_index)
+        .chain(
+            snapshot
+                .ink_layers
+                .iter()
+                .flat_map(|layer| layer.strokes.iter().map(|stroke| stroke.z_index)),
+        )
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn append_page_object(
+    objects: &mut Vec<PageObject>,
+    order: &mut Vec<String>,
+    mut object: PageObject,
+    z: &mut i32,
+) -> Result<(), &'static str> {
+    let fields = object.fields_mut();
+    *z = z.checked_add(1).ok_or("page z-index overflow")?;
+    fields.z_index = *z;
+    if fields.group_id.is_none() {
+        fields.reading_order = order
+            .len()
+            .try_into()
+            .map_err(|_| "page reading order overflow")?;
+        order.push(fields.id.clone());
+    }
+    objects.push(object);
+    Ok(())
 }
 
 pub fn apply(p: &Proposal, snapshot: &mut NotebookSnapshot) -> Result<(), String> {
@@ -631,6 +665,7 @@ pub fn apply(p: &Proposal, snapshot: &mut NotebookSnapshot) -> Result<(), String
     if snapshot.page.id != p.page_id {
         return Err("wrong destination page".into());
     }
+    let mut z = if p.edit { 0 } else { page_max_z(snapshot) };
     for item in &p.items {
         let path = item
             .object
@@ -660,11 +695,12 @@ pub fn apply(p: &Proposal, snapshot: &mut NotebookSnapshot) -> Result<(), String
             {
                 return Err("duplicate proposal object".into());
             }
-            snapshot
-                .page
-                .reading_order
-                .push(item.object.fields().id.clone());
-            snapshot.page.objects.push(item.object.clone());
+            append_page_object(
+                &mut snapshot.page.objects,
+                &mut snapshot.page.reading_order,
+                item.object.clone(),
+                &mut z,
+            )?;
             snapshot.blocks.push(storage::StoredFile {
                 path,
                 bytes: item.source.as_bytes().to_vec(),
