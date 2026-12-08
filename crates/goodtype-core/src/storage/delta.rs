@@ -1,7 +1,7 @@
 //! Compact transport only. Reconstruction still passes the complete canonical validator/save path.
 use super::{
     HistoryResult, MAX_INK_STROKES_PER_LAYER, NotebookHistory, StorageError, StoredFile,
-    invalid_error, open_page, paths::canonical_root,
+    invalid_error, paths::canonical_root,
 };
 use crate::{InkLayer, Page, Stroke, Transform};
 use serde::Deserialize;
@@ -58,8 +58,9 @@ pub fn commit_page_delta_with_precondition(
     precondition: Option<super::ProposalPrecondition>,
 ) -> Result<HistoryResult, StorageError> {
     let root = canonical_root(root)?;
-    let current = open_page(&root, &delta.page.id)?;
-    super::history::ensure_current(&root, history, &current, delta.page.revision)?;
+    let (current, loaded) = super::pages::open_loaded(&root, Some(&delta.page.id))?;
+    super::history::ensure_current(history, &current, &loaded, delta.page.revision)?;
+    let untouched_ink = untouched_layers(&current, &delta.ink_layers);
     let mut candidate = super::NotebookSnapshot {
         calculations: current.calculations.clone(),
         manifest: current.manifest.clone(),
@@ -137,11 +138,35 @@ pub fn commit_page_delta_with_precondition(
     super::history::commit_current_with_precondition(
         &root,
         history,
-        current,
+        (current, &loaded),
+        &untouched_ink,
         candidate,
         precondition,
         false,
     )
+}
+
+/// Layers the delta keeps exactly: every stroke reused in its stored order, none replaced or
+/// transformed, and the layer's own identity unchanged. Only these may keep their loaded bytes.
+fn untouched_layers(
+    current: &super::NotebookSnapshot,
+    layers: &[InkLayerDelta],
+) -> HashSet<String> {
+    layers
+        .iter()
+        .filter(|layer| {
+            current.ink_layers.iter().any(|stored| {
+                stored.id == layer.id
+                    && stored.page_id == layer.page_id
+                    && stored.schema_version == layer.schema_version
+                    && stored.strokes.len() == layer.strokes.len()
+                    && stored.strokes.iter().zip(&layer.strokes).all(|(stroke, change)| {
+                        matches!(change, StrokeDelta::Reuse { id, transform: None } if *id == stroke.id)
+                    })
+            })
+        })
+        .map(|layer| layer.id.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -269,5 +294,50 @@ mod tests {
         let saved = commit_page_delta(&root, &mut history, change).unwrap();
         assert!(saved.snapshot.blocks.is_empty());
         assert!(root.join(&before.blocks[0].path).exists());
+    }
+
+    #[test]
+    fn only_layers_reused_in_order_without_changes_are_untouched() {
+        let mut current = snapshot();
+        let mut second = current.ink_layers[0].strokes[0].clone();
+        second.id = "stroke-002".into();
+        current.ink_layers[0].strokes.push(second.clone());
+        let layer = &current.ink_layers[0];
+        let untouched = |strokes: serde_json::Value, schema: u32| {
+            let change = delta(&current, strokes);
+            let mut layers = change.ink_layers;
+            layers[0].schema_version = schema;
+            !untouched_layers(&current, &layers).is_empty()
+        };
+        let schema = layer.schema_version;
+        let reuse = json!([{ "kind": "reuse", "id": "stroke-001" }, { "kind": "reuse", "id": "stroke-002" }]);
+        assert!(untouched(reuse.clone(), schema));
+        assert!(!untouched(reuse, schema + 1), "schema change");
+        assert!(
+            !untouched(
+                json!([{ "kind": "reuse", "id": "stroke-002" }, { "kind": "reuse", "id": "stroke-001" }]),
+                schema
+            ),
+            "reordered"
+        );
+        assert!(
+            !untouched(json!([{ "kind": "reuse", "id": "stroke-001" }]), schema),
+            "deleted"
+        );
+        assert!(
+            !untouched(
+                json!([{ "kind": "reuse", "id": "stroke-001" }, { "kind": "put", "stroke": second }]),
+                schema
+            ),
+            "replaced"
+        );
+        assert!(
+            !untouched(
+                json!([{ "kind": "reuse", "id": "stroke-001" }, { "kind": "reuse", "id": "stroke-002",
+                "transform": layer.strokes[1].transform }]),
+                schema
+            ),
+            "an explicit transform, even an identical one"
+        );
     }
 }

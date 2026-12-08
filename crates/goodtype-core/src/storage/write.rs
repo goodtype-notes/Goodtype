@@ -62,32 +62,22 @@ impl<'a> FileSet<'a> {
         self.files.iter().map(|(path, _)| *path)
     }
 
-    /// Hash the set as it currently sits on disk.
-    fn fingerprint_on_disk(&self, root: &Path) -> Result<u64, StorageError> {
-        let bytes = self
+    /// Read the set as it currently sits on disk.
+    fn read(&self, root: &Path) -> Result<LoadedFiles, StorageError> {
+        let files = self
             .files
             .iter()
             .map(|(relative, maximum)| {
-                Ok((
-                    *relative,
-                    fingerprint_file(
-                        relative,
-                        read_limited(resolve_existing(root, relative)?, *maximum)?,
-                    )?,
-                ))
+                let bytes = read_limited(resolve_existing(root, relative)?, *maximum)?;
+                Ok(((*relative).to_owned(), *maximum, bytes))
             })
-            .collect::<Result<Vec<(&str, Vec<u8>)>, StorageError>>()?;
-        Ok(fingerprint_files(
-            &bytes
-                .iter()
-                .map(|(path, value)| (*path, value.as_slice()))
-                .collect::<Vec<_>>(),
-        ))
+            .collect::<Result<_, StorageError>>()?;
+        Ok(LoadedFiles { files })
     }
 
     /// Hash the set from bytes just persisted, saving a full read-back per commit. Every path in
     /// the set must be present in `written`, which is what makes this equal to
-    /// [`Self::fingerprint_on_disk`] rather than merely intended to be.
+    /// [`LoadedFiles::fingerprint`] of the same files read back rather than merely intended to be.
     fn fingerprint_written(&self, written: &HashMap<&str, Cow<[u8]>>) -> Result<u64, StorageError> {
         let manifest = written
             .get(layout::MANIFEST)
@@ -131,11 +121,148 @@ pub(crate) fn manifest_fingerprint_bytes(
     Ok(serde_json::to_vec(&manifest)?)
 }
 
+/// Test-only interruption points on the write path. A test uses them to change a file, or to
+/// stop the save as a crash would, exactly between two steps of a transaction.
+#[cfg(test)]
+pub(crate) mod checkpoint {
+    use super::StorageError;
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&str) -> Result<(), StorageError>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    pub(crate) fn set(hook: impl FnMut(&str) -> Result<(), StorageError> + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn clear() {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    pub(crate) fn reach(stage: &str) -> Result<(), StorageError> {
+        let Some(mut hook) = HOOK.with(|slot| slot.borrow_mut().take()) else {
+            return Ok(());
+        };
+        let result = hook(stage);
+        HOOK.with(|slot| {
+            slot.borrow_mut().get_or_insert(hook);
+        });
+        result
+    }
+
+    pub(crate) fn published(path: &str) -> Result<(), StorageError> {
+        reach(&format!("published:{path}"))
+    }
+}
+
+#[cfg(test)]
+use checkpoint::{published, reach};
+
+#[cfg(not(test))]
+#[inline(always)]
+fn reach(_stage: &str) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn published(_path: &str) -> Result<(), StorageError> {
+    Ok(())
+}
+
+/// The exact bytes of one page's canonical file set, read once.
+///
+/// A save decodes its base from these bytes, fingerprints them against the observed revision and
+/// checks them against the disk again after the recovery intent is synced, so the state it
+/// replaces is the state it proved. They live only as long as one operation.
+pub(crate) struct LoadedFiles {
+    /// Path, read ceiling and bytes, in [`FileSet`] order.
+    files: Vec<(String, usize, Vec<u8>)>,
+}
+
+impl LoadedFiles {
+    /// Keep the bytes `snapshot` was just decoded from. `read` must hold every path of its set.
+    pub(crate) fn capture(
+        snapshot: &NotebookSnapshot,
+        mut read: HashMap<String, Vec<u8>>,
+    ) -> Result<Self, StorageError> {
+        let files = FileSet::of(snapshot)?
+            .files
+            .into_iter()
+            .map(|(path, maximum)| {
+                let bytes = read
+                    .remove(path)
+                    .ok_or_else(|| invalid_error("a fingerprinted file was not loaded"))?;
+                Ok((path.to_owned(), maximum, bytes))
+            })
+            .collect::<Result<_, StorageError>>()?;
+        Ok(Self { files })
+    }
+
+    /// The set as it sits on disk now, for a caller that did not load it.
+    pub(crate) fn read(root: &Path, snapshot: &NotebookSnapshot) -> Result<Self, StorageError> {
+        FileSet::of(snapshot)?.read(root)
+    }
+
+    pub(crate) fn fingerprint(&self) -> Result<u64, StorageError> {
+        let manifest = self
+            .get(layout::MANIFEST)
+            .map(|bytes| fingerprint_file(layout::MANIFEST, bytes.to_vec()))
+            .transpose()?;
+        let entries = self
+            .files
+            .iter()
+            .map(|(path, _, bytes)| match (&manifest, path.as_str()) {
+                (Some(manifest), layout::MANIFEST) => (path.as_str(), manifest.as_slice()),
+                _ => (path.as_str(), bytes.as_slice()),
+            })
+            .collect::<Vec<_>>();
+        Ok(fingerprint_files(&entries))
+    }
+
+    fn get(&self, path: &str) -> Option<&[u8]> {
+        self.files
+            .iter()
+            .find(|(candidate, _, _)| candidate == path)
+            .map(|(_, _, bytes)| bytes.as_slice())
+    }
+
+    /// The late guard: every file still holds exactly the bytes it was loaded with. Anything
+    /// else, including an unreadable or missing file, is an outside change to surface.
+    fn ensure_unchanged(&self, root: &Path) -> Result<(), StorageError> {
+        for (path, maximum, bytes) in &self.files {
+            let current =
+                resolve_existing(root, path).and_then(|file| read_limited(file, *maximum));
+            if !current.is_ok_and(|current| current == *bytes) {
+                return Err(StorageError::ExternalChange(format!(
+                    "{path} changed during the save; nothing was replaced, reopen the page before saving"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every canonical file of `snapshot` with its read ceiling.
+pub(crate) fn canonical_paths(
+    snapshot: &NotebookSnapshot,
+) -> Result<Vec<(String, usize)>, StorageError> {
+    Ok(FileSet::of(snapshot)?
+        .files
+        .into_iter()
+        .map(|(path, maximum)| (path.to_owned(), maximum))
+        .collect())
+}
+
+#[cfg(test)]
 pub(crate) fn canonical_fingerprint(
     root: &Path,
     snapshot: &NotebookSnapshot,
 ) -> Result<u64, StorageError> {
-    FileSet::of(snapshot)?.fingerprint_on_disk(root)
+    LoadedFiles::read(root, snapshot)?.fingerprint()
 }
 
 /// Writes `candidate` transactionally and returns it as the frontend will see it — the written
@@ -145,11 +272,18 @@ pub(crate) fn canonical_fingerprint(
 /// and checked first, so once the new revision is durable the command can only succeed. A read
 /// after the commit could fail while the revision is already on disk, leaving history a step
 /// behind and turning the retry into a conflict.
+///
+/// `base` holds the exact bytes `previous` was decoded from. `untouched_ink` names layers the
+/// change reused stroke for stroke, in order, with no replacement or transform; only those may
+/// reuse their loaded bytes instead of being encoded again.
 pub(crate) fn save_and_return(
     root: &Path,
     previous: &NotebookSnapshot,
+    base: &LoadedFiles,
+    untouched_ink: &HashSet<String>,
     mut candidate: NotebookSnapshot,
-) -> Result<(NotebookSnapshot, u64), StorageError> {
+) -> Result<Saved, StorageError> {
+    reach("loaded")?;
     let missing_blocks = referenced_paths(&candidate.manifest, &candidate.page, SourceRole::Block)
         .into_iter()
         .filter(|path| !candidate.blocks.iter().any(|file| file.path == *path))
@@ -199,7 +333,16 @@ pub(crate) fn save_and_return(
     .map(|file| (file.path, file.bytes))
     .collect::<HashMap<_, _>>();
 
-    let fingerprint = commit_transaction(root, previous, &candidate)?;
+    let committed = commit_transaction(
+        root,
+        previous,
+        &candidate,
+        Base {
+            files: base,
+            decoded: true,
+            untouched_ink,
+        },
+    )?;
 
     let mut carried = std::mem::take(&mut candidate.assets)
         .into_iter()
@@ -212,11 +355,35 @@ pub(crate) fn save_and_return(
             Some(StoredFile { path, bytes })
         })
         .collect();
-    let saved = NotebookSnapshot {
-        assets,
-        ..candidate
-    };
-    Ok((saved, fingerprint))
+    Ok(Saved {
+        snapshot: NotebookSnapshot {
+            assets,
+            ..candidate
+        },
+        fingerprint: committed.fingerprint,
+        previous_ink_bytes: committed.previous_ink_bytes,
+    })
+}
+
+/// A confirmed write: the snapshot as the frontend sees it, the fingerprint of what was written,
+/// and the validated encoded length of each previous ink layer for undo accounting.
+pub(crate) struct Saved {
+    pub(crate) snapshot: NotebookSnapshot,
+    pub(crate) fingerprint: u64,
+    pub(crate) previous_ink_bytes: Vec<usize>,
+}
+
+/// What a transaction builds on: the bytes it found and what is proven about them.
+struct Base<'a> {
+    files: &'a LoadedFiles,
+    /// `previous` was decoded from `files`, so their ink bytes are its ink.
+    decoded: bool,
+    untouched_ink: &'a HashSet<String>,
+}
+
+struct Committed {
+    fingerprint: u64,
+    previous_ink_bytes: Vec<usize>,
 }
 
 /// Upgrade only the page bundle being confirmed. Existing binary references are retained; a
@@ -283,7 +450,15 @@ pub(super) fn save_transactional(
     candidate: &NotebookSnapshot,
 ) -> Result<u64, StorageError> {
     validate_snapshot(root, candidate)?;
-    commit_transaction(root, previous, candidate)
+    // These callers loaded `previous` themselves. The files read here are the base the late
+    // guard protects; nothing proves they decode to `previous`, so every layer is encoded.
+    let files = LoadedFiles::read(root, previous)?;
+    let base = Base {
+        files: &files,
+        decoded: false,
+        untouched_ink: &HashSet::new(),
+    };
+    Ok(commit_transaction(root, previous, candidate, base)?.fingerprint)
 }
 
 /// The transaction proper. `candidate` has passed [`validate_snapshot`] in this call chain and is
@@ -293,13 +468,29 @@ fn commit_transaction(
     root: &Path,
     previous: &NotebookSnapshot,
     candidate: &NotebookSnapshot,
-) -> Result<u64, StorageError> {
+    base: Base,
+) -> Result<Committed, StorageError> {
     ensure_recovery_capacity(root)?;
     for asset in &candidate.assets {
         write_once(root, &asset.path, &asset.bytes)?;
     }
 
-    let staged = stage_transaction(root, previous, candidate)?;
+    let ink = TransactionInk::prepare(previous, candidate, &base)?;
+    stage_transaction(
+        root,
+        previous,
+        &ink.previous_slices(),
+        candidate,
+        &ink.candidate_slices(),
+        &ink.shared,
+    )?;
+    reach("intent-synced")?;
+    // Nothing canonical has been replaced yet, so a conflict leaves only the intent to remove.
+    if let Err(conflict) = base.files.ensure_unchanged(root) {
+        remove_pending_transaction(root)?;
+        return Err(conflict);
+    }
+
     let previous_paths = previous
         .page
         .ink_layers
@@ -313,76 +504,153 @@ fn commit_transaction(
         .filter(|reference| !previous_paths.contains(reference.path.as_str()))
         .map(|reference| reference.path.clone())
         .collect::<HashSet<_>>();
-    let unchanged = unchanged_paths(previous, candidate, &staged);
-    // The previous state's encodings were needed only for that comparison.
-    let StagedInk {
-        previous: prior,
-        candidate: encoded_ink,
-    } = staged;
-    drop(prior);
+    let unchanged = unchanged_paths(candidate, &base, &ink);
     let fingerprint = save_to_root_inner(
         root,
         candidate,
         WriteOptions {
             content_validated: true,
             protected_new_ink: Some(&new_ink_paths),
-            encoded_ink: Some(&encoded_ink),
+            encoded_ink: Some(&ink.candidate_slices()),
             unchanged: Some(&unchanged),
             ..WriteOptions::default()
         },
     )?;
     remove_pending_transaction(root)?;
-    Ok(fingerprint)
+    reach("intent-removed")?;
+    Ok(Committed {
+        fingerprint,
+        previous_ink_bytes: ink.previous_lengths,
+    })
 }
 
-fn encoded_layer<'a>(
-    layers: &[crate::InkLayer],
-    bytes: &'a [Vec<u8>],
-    id: &str,
-) -> Option<&'a [u8]> {
-    layers
-        .iter()
-        .position(|layer| layer.id == id)
-        .and_then(|index| bytes.get(index))
-        .map(Vec::as_slice)
+/// The codec bytes of every ink layer on both sides of one transaction, in `ink_layers` order.
+/// The recovery intent carries them and the canonical write publishes the candidate's.
+struct TransactionInk<'a> {
+    previous: Vec<Cow<'a, [u8]>>,
+    candidate: Vec<Cow<'a, [u8]>>,
+    /// Candidate layers that are the loaded bytes of an untouched layer.
+    reused: HashSet<&'a str>,
+    /// For each candidate layer, the previous layer whose exact bytes it reuses.
+    shared: Vec<Option<usize>>,
+    previous_lengths: Vec<usize>,
 }
 
-/// Mutable files whose candidate bytes equal the previous state's at the same path. Only a
-/// candidate for skipping: the write is skipped when the file on disk also holds exactly those
-/// bytes at the moment of writing, so an external change made after loading is still replaced
-/// as before.
+impl<'a> TransactionInk<'a> {
+    fn prepare(
+        previous: &'a NotebookSnapshot,
+        candidate: &'a NotebookSnapshot,
+        base: &Base<'a>,
+    ) -> Result<Self, StorageError> {
+        let path_of = |snapshot: &'a NotebookSnapshot, id: &str| {
+            snapshot
+                .page
+                .ink_layers
+                .iter()
+                .find(|reference| reference.id == id)
+                .map(|reference| reference.path.as_str())
+        };
+        let mut previous_bytes = Vec::with_capacity(previous.ink_layers.len());
+        let mut previous_lengths = Vec::with_capacity(previous.ink_layers.len());
+        // Loaded bytes that are also exactly what the codec writes for their layer.
+        let mut canonical = HashMap::new();
+        for layer in &previous.ink_layers {
+            let loaded = path_of(previous, &layer.id)
+                .filter(|path| base.decoded && path.ends_with(".ink"))
+                .and_then(|path| base.files.get(path));
+            match loaded {
+                // The previous state is what these bytes decode to, so recovery may carry them
+                // as they are, noncanonical or not.
+                Some(bytes) => {
+                    if crate::ink_codec::is_canonical_encoding(layer, bytes) {
+                        canonical.insert(layer.id.as_str(), bytes);
+                        previous_lengths.push(bytes.len());
+                    } else {
+                        previous_lengths.push(crate::ink_codec::encoded_len(layer)?);
+                    }
+                    previous_bytes.push(Cow::Borrowed(bytes));
+                }
+                None => {
+                    let encoded = crate::ink_codec::encode(layer)?;
+                    previous_lengths.push(encoded.len());
+                    previous_bytes.push(Cow::Owned(encoded));
+                }
+            }
+        }
+        let mut reused = HashSet::new();
+        let mut shared = Vec::with_capacity(candidate.ink_layers.len());
+        let mut candidate_bytes = Vec::with_capacity(candidate.ink_layers.len());
+        for layer in &candidate.ink_layers {
+            let untouched = base.untouched_ink.contains(&layer.id)
+                && path_of(candidate, &layer.id).is_some_and(|path| {
+                    path.ends_with(".ink") && path_of(previous, &layer.id) == Some(path)
+                })
+                && previous.ink_layers.iter().any(|old| {
+                    old.id == layer.id
+                        && old.page_id == layer.page_id
+                        && old.schema_version == layer.schema_version
+                        && old.strokes.len() == layer.strokes.len()
+                });
+            match canonical.get(layer.id.as_str()).filter(|_| untouched) {
+                Some(bytes) => {
+                    reused.insert(layer.id.as_str());
+                    shared.push(
+                        previous
+                            .ink_layers
+                            .iter()
+                            .position(|old| old.id == layer.id),
+                    );
+                    candidate_bytes.push(Cow::Borrowed(*bytes));
+                }
+                None => {
+                    shared.push(None);
+                    candidate_bytes.push(Cow::Owned(crate::ink_codec::encode(layer)?));
+                }
+            }
+        }
+        Ok(Self {
+            previous: previous_bytes,
+            candidate: candidate_bytes,
+            reused,
+            shared,
+            previous_lengths,
+        })
+    }
+
+    fn previous_slices(&self) -> Vec<&[u8]> {
+        self.previous.iter().map(AsRef::as_ref).collect()
+    }
+
+    fn candidate_slices(&self) -> Vec<&[u8]> {
+        self.candidate.iter().map(AsRef::as_ref).collect()
+    }
+}
+
+/// Mutable files whose candidate bytes equal the bytes the late guard has just found on disk.
+/// Writing them would replace a file with itself, so the write is skipped.
 fn unchanged_paths(
-    previous: &NotebookSnapshot,
     candidate: &NotebookSnapshot,
-    staged: &StagedInk,
+    base: &Base,
+    ink: &TransactionInk,
 ) -> HashSet<String> {
-    let same_file = |earlier: &[StoredFile], file: &StoredFile| {
-        earlier
-            .iter()
-            .any(|old| old.path == file.path && old.bytes == file.bytes)
-    };
+    let on_disk = |path: &str, bytes: &[u8]| base.files.get(path) == Some(bytes);
     let mut unchanged = candidate
         .blocks
         .iter()
-        .filter(|file| same_file(&previous.blocks, file))
-        .chain(
-            candidate
-                .calculations
-                .iter()
-                .filter(|file| same_file(&previous.calculations, file)),
-        )
+        .chain(&candidate.calculations)
+        .filter(|file| on_disk(&file.path, &file.bytes))
         .map(|file| file.path.clone())
         .collect::<HashSet<_>>();
-    for reference in &candidate.page.ink_layers {
-        let same_reference = previous
+    for (layer, bytes) in candidate.ink_layers.iter().zip(&ink.candidate) {
+        let Some(reference) = candidate
             .page
             .ink_layers
             .iter()
-            .any(|old| old.id == reference.id && old.path == reference.path);
-        let before = encoded_layer(&previous.ink_layers, &staged.previous, &reference.id);
-        let after = encoded_layer(&candidate.ink_layers, &staged.candidate, &reference.id);
-        if same_reference && reference.path.ends_with(".ink") && before.is_some() && before == after
-        {
+            .find(|reference| reference.id == layer.id && reference.path.ends_with(".ink"))
+        else {
+            continue;
+        };
+        if ink.reused.contains(layer.id.as_str()) || on_disk(&reference.path, bytes) {
             unchanged.insert(reference.path.clone());
         }
     }
@@ -647,18 +915,11 @@ struct WriteOptions<'a> {
     preserved_ink: Option<&'a HashSet<String>>,
     /// Ink paths new to this transaction, created without replacing anything already there.
     protected_new_ink: Option<&'a HashSet<String>>,
-    /// Codec bytes for each `snapshot.ink_layers` entry, encoded once for the recovery intent.
-    encoded_ink: Option<&'a [Vec<u8>]>,
-    /// Mutable files equal to the previous state; see [`unchanged_paths`].
+    /// Codec bytes for each `snapshot.ink_layers` entry, prepared once for the recovery intent.
+    encoded_ink: Option<&'a [&'a [u8]]>,
+    /// Mutable files the late guard found already holding their candidate bytes; see
+    /// [`unchanged_paths`].
     unchanged: Option<&'a HashSet<String>>,
-}
-
-/// Whether `relative` already holds exactly `bytes`. Any read failure answers no, so the caller
-/// falls back to the ordinary atomic write.
-fn already_on_disk(root: &Path, relative: &str, bytes: &[u8], maximum: usize) -> bool {
-    resolve_existing(root, relative)
-        .and_then(|path| read_limited(path, maximum))
-        .is_ok_and(|current| current == bytes)
 }
 
 fn save_to_root_inner<'a>(
@@ -704,19 +965,10 @@ fn save_to_root_inner<'a>(
             );
         }
     }
-    for (file, maximum) in snapshot
-        .blocks
-        .iter()
-        .map(|file| (file, SourceRole::Block.max_bytes()))
-        .chain(
-            snapshot
-                .calculations
-                .iter()
-                .map(|file| (file, SourceRole::Calculation.max_bytes())),
-        )
-    {
-        if !(unchanged(&file.path) && already_on_disk(root, &file.path, &file.bytes, maximum)) {
+    for file in snapshot.blocks.iter().chain(&snapshot.calculations) {
+        if !unchanged(&file.path) {
             write_atomic(root, &file.path, &file.bytes)?;
+            published(&file.path)?;
         }
         written.insert(&file.path, Cow::Borrowed(&file.bytes));
     }
@@ -740,7 +992,7 @@ fn save_to_root_inner<'a>(
             )?)
         } else {
             let bytes = match options.encoded_ink.and_then(|encoded| encoded.get(index)) {
-                Some(encoded) if reference.path.ends_with(".ink") => Cow::Borrowed(&encoded[..]),
+                Some(encoded) if reference.path.ends_with(".ink") => Cow::Borrowed(*encoded),
                 _ => Cow::Owned(ink_bytes(&reference.path, &snapshot.ink_layers[index])?),
             };
             if options
@@ -748,10 +1000,10 @@ fn save_to_root_inner<'a>(
                 .is_some_and(|paths| paths.contains(&reference.path))
             {
                 write_new(root, &reference.path, &bytes)?;
-            } else if !(unchanged(&reference.path)
-                && already_on_disk(root, &reference.path, &bytes, MAX_INK_BYTES))
-            {
+                published(&reference.path)?;
+            } else if !unchanged(&reference.path) {
                 write_atomic(root, &reference.path, &bytes)?;
+                published(&reference.path)?;
             }
             bytes
         };
@@ -761,10 +1013,12 @@ fn save_to_root_inner<'a>(
         page_path,
         Cow::Owned(write_json(root, page_path, &snapshot.page)?),
     );
+    published(page_path)?;
     written.insert(
         layout::MANIFEST,
         Cow::Owned(write_json(root, layout::MANIFEST, &snapshot.manifest)?),
     );
+    published(layout::MANIFEST)?;
 
     FileSet::of(snapshot)?.fingerprint_written(&written)
 }
@@ -1160,7 +1414,7 @@ mod tests {
         let canonical = super::canonical_root(&root).unwrap();
         let mut candidate = malformed(observed.clone()).without_assets();
         candidate.page.revision += 1;
-        super::super::recovery::stage_transaction(&canonical, &observed, &candidate).unwrap();
+        super::super::recovery::stage_encoded(&canonical, &observed, &candidate).unwrap();
         let staged = tree_bytes(&root);
         assert!(open_notebook(&root).is_err());
         assert_eq!(tree_bytes(&root), staged);

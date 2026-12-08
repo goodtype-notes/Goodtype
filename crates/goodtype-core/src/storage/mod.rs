@@ -30,6 +30,8 @@ mod write;
 mod addon_data_tests;
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+mod save_gate_tests;
 
 pub use crate::object::{MAX_IMAGE_BYTES, MAX_PDF_BYTES};
 pub use calculations::{
