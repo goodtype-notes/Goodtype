@@ -923,39 +923,6 @@ pub fn record_recent_page(app: &tauri::AppHandle, root: &str, page_id: &str) -> 
     write_config(app, "recents.json", &recents)
 }
 
-#[tauri::command]
-pub fn set_notebook_pinned(
-    app: tauri::AppHandle,
-    root: String,
-    pinned: bool,
-) -> Result<Vec<RecentNotebook>, String> {
-    let _recents_io = RECENTS_IO.lock().map_err(|error| error.to_string())?;
-    let mut recents = read_config::<RecentNotebooks>(&app, "recents.json")?;
-    for entry in &mut recents.entries {
-        if entry.root == root {
-            entry.pinned = pinned;
-        }
-    }
-    write_config(&app, "recents.json", &recents)?;
-    list_recent_notebooks(app)
-}
-
-#[tauri::command]
-pub fn remove_recent_notebook(
-    app: tauri::AppHandle,
-    root: String,
-) -> Result<Vec<RecentNotebook>, String> {
-    let _recents_io = RECENTS_IO.lock().map_err(|error| error.to_string())?;
-    let mut recents = read_config::<RecentNotebooks>(&app, "recents.json")?;
-    recents.entries.retain(|entry| entry.root != root);
-    recents.open_roots.retain(|known| known != &root);
-    if recents.active_root.as_deref() == Some(root.as_str()) {
-        recents.active_root = None;
-    }
-    write_config(&app, "recents.json", &recents)?;
-    list_recent_notebooks(app)
-}
-
 /// Whether an uncached Typst package may be downloaded, held in memory so the
 /// compile path never reads the settings file. Seeded at startup and updated whenever settings
 /// are saved.
