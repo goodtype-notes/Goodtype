@@ -131,6 +131,58 @@ pub(crate) fn manifest_fingerprint_bytes(
     Ok(serde_json::to_vec(&manifest)?)
 }
 
+/// Test-only interruption points on the write path. A test uses them to change a file, or to
+/// stop the save as a crash would, exactly between two steps of a transaction.
+#[cfg(test)]
+pub(crate) mod checkpoint {
+    use super::StorageError;
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&str) -> Result<(), StorageError>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    pub(crate) fn set(hook: impl FnMut(&str) -> Result<(), StorageError> + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn clear() {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    pub(crate) fn reach(stage: &str) -> Result<(), StorageError> {
+        let Some(mut hook) = HOOK.with(|slot| slot.borrow_mut().take()) else {
+            return Ok(());
+        };
+        let result = hook(stage);
+        HOOK.with(|slot| {
+            slot.borrow_mut().get_or_insert(hook);
+        });
+        result
+    }
+
+    pub(crate) fn published(path: &str) -> Result<(), StorageError> {
+        reach(&format!("published:{path}"))
+    }
+}
+
+#[cfg(test)]
+use checkpoint::{published, reach};
+
+#[cfg(not(test))]
+#[inline(always)]
+fn reach(_stage: &str) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn published(_path: &str) -> Result<(), StorageError> {
+    Ok(())
+}
+
 pub(crate) fn canonical_fingerprint(
     root: &Path,
     snapshot: &NotebookSnapshot,
@@ -150,6 +202,7 @@ pub(crate) fn save_and_return(
     previous: &NotebookSnapshot,
     mut candidate: NotebookSnapshot,
 ) -> Result<(NotebookSnapshot, u64), StorageError> {
+    reach("loaded")?;
     let missing_blocks = referenced_paths(&candidate.manifest, &candidate.page, SourceRole::Block)
         .into_iter()
         .filter(|path| !candidate.blocks.iter().any(|file| file.path == *path))
@@ -300,6 +353,7 @@ fn commit_transaction(
     }
 
     let staged = stage_transaction(root, previous, candidate)?;
+    reach("intent-synced")?;
     let previous_paths = previous
         .page
         .ink_layers
@@ -332,6 +386,7 @@ fn commit_transaction(
         },
     )?;
     remove_pending_transaction(root)?;
+    reach("intent-removed")?;
     Ok(fingerprint)
 }
 
@@ -717,6 +772,7 @@ fn save_to_root_inner<'a>(
     {
         if !(unchanged(&file.path) && already_on_disk(root, &file.path, &file.bytes, maximum)) {
             write_atomic(root, &file.path, &file.bytes)?;
+            published(&file.path)?;
         }
         written.insert(&file.path, Cow::Borrowed(&file.bytes));
     }
@@ -748,10 +804,12 @@ fn save_to_root_inner<'a>(
                 .is_some_and(|paths| paths.contains(&reference.path))
             {
                 write_new(root, &reference.path, &bytes)?;
+                published(&reference.path)?;
             } else if !(unchanged(&reference.path)
                 && already_on_disk(root, &reference.path, &bytes, MAX_INK_BYTES))
             {
                 write_atomic(root, &reference.path, &bytes)?;
+                published(&reference.path)?;
             }
             bytes
         };
@@ -761,10 +819,12 @@ fn save_to_root_inner<'a>(
         page_path,
         Cow::Owned(write_json(root, page_path, &snapshot.page)?),
     );
+    published(page_path)?;
     written.insert(
         layout::MANIFEST,
         Cow::Owned(write_json(root, layout::MANIFEST, &snapshot.manifest)?),
     );
+    published(layout::MANIFEST)?;
 
     FileSet::of(snapshot)?.fingerprint_written(&written)
 }
