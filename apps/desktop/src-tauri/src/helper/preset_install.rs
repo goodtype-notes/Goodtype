@@ -431,10 +431,13 @@ pub fn install(
     }
     // Re-check after compile; compilation itself uses only captured bytes.
     validate_dependencies(root, reviewed)?;
-    let (path, wrote) =
-        storage::install_reviewed_typst_style(root, &reviewed.filename, &reviewed.source)
-            .map_err(|e| e.to_string())?;
+    // The review name was chosen against the grant, not the disk; pick the first name that is
+    // free (or already holds exactly these bytes). The write stays new-only.
+    let (path, wrote) = install_on_free_name(root, &reviewed.source)?;
     let stored = proposals::find_mut(&mut s, &p.id)?;
+    if let Some(preset) = stored.preset.as_mut() {
+        preset.filename = path.trim_start_matches("styles/").into();
+    }
     stored.status = if wrote {
         "installed"
     } else {
@@ -457,6 +460,19 @@ pub fn install(
         path,
         wrote,
     })
+}
+fn install_on_free_name(root: &Path, source: &str) -> Result<(String, bool), String> {
+    for i in 0..1000 {
+        match storage::install_reviewed_typst_style(
+            root,
+            &format!("helper-candidate-{i}.typ"),
+            source,
+        ) {
+            Err(storage::StorageError::AlreadyExists(_)) => {}
+            other => return other.map_err(|e| e.to_string()),
+        }
+    }
+    Err("limit: no free preset file name".into())
 }
 // Windows dependency handles deny writes/deletion through the new-file commit, closing the
 // external-editor precheck/write gap as well as serializing Goodtype writers with notebook lock.

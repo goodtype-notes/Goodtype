@@ -1773,7 +1773,12 @@ mod request_grants {
                 .join("styles")
                 .join(&p.preset.as_ref().unwrap().filename);
             std::fs::write(&target, "ORIGINAL_COLLISION").unwrap();
-            assert!(f.preset_install(&p).is_err());
+            let installed = f.preset_install(&p).unwrap();
+            assert!(installed.wrote);
+            assert_ne!(
+                installed.path,
+                format!("styles/{}", p.preset.as_ref().unwrap().filename)
+            );
             assert_eq!(
                 std::fs::read_to_string(&target).unwrap(),
                 "ORIGINAL_COLLISION"
@@ -1909,6 +1914,26 @@ mod request_grants {
         );
     }
     #[tokio::test]
+    async fn second_preset_installs_under_a_free_name_without_a_presets_grant() {
+        let f = Fixture::new(1);
+        f.install(&[0]);
+        let first = f.preset_proposal("#set text(size: 12pt)").await;
+        let second = f.preset_proposal("#set text(size: 13pt)").await;
+        let a = f.preset_install(&first).unwrap();
+        let b = f.preset_install(&second).unwrap();
+        assert!(a.wrote && b.wrote);
+        assert_ne!(a.path, b.path);
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(&a.path)).unwrap(),
+            "#set text(size: 12pt)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(&b.path)).unwrap(),
+            "#set text(size: 13pt)"
+        );
+        assert_eq!(f.preset_install(&second).unwrap().path, b.path);
+    }
+    #[tokio::test]
     async fn preset_install_refuses_wrong_hash_version_owner_and_changed_dependencies() {
         let f = Fixture::new(1);
         f.install(&[0]);
@@ -1953,15 +1978,17 @@ mod request_grants {
             };
             std::fs::write(&target, bytes).unwrap();
             let result = f.preset_install(&p);
+            let result = result.unwrap();
             if exact {
-                let result = result.unwrap();
                 assert!(!result.wrote);
                 assert_eq!(result.status, "already_installed");
             } else {
-                assert!(result.is_err());
+                // The unrelated file is kept; the preset goes to the next free name.
+                assert!(result.wrote);
+                assert_ne!(result.path, format!("styles/{}", preset.filename));
                 assert_eq!(
-                    f.bridge.helper.inner.lock().unwrap().sessions["app"].proposals[&p.id].status,
-                    "pending"
+                    std::fs::read_to_string(f.root.join(&result.path)).unwrap(),
+                    preset.source
                 );
             }
             assert_eq!(std::fs::read_to_string(target).unwrap(), bytes);
