@@ -33,7 +33,7 @@ export async function releasePdfDocuments(root: string): Promise<void> {
   for (const [key, opened] of documents) {
     if (!key.startsWith(`${root}\0`)) continue;
     documents.delete(key);
-    released.push(opened.then(pdf => pdf.destroy()).catch(() => {}));
+    released.push(opened.then(pdf => pdf.loadingTask.destroy()).catch(() => {}));
   }
   await Promise.all(released);
 }

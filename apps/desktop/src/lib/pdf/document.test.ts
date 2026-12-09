@@ -24,7 +24,7 @@ it("supplies the local decoder directory when opening a shared PDF reference", a
 
 it("destroys only the released notebook's PDF documents and reloads on revisit", async () => {
   const destroy = vi.fn(async () => {});
-  getDocument.mockReturnValue({ promise: Promise.resolve({ numPages: 15, destroy }) });
+  getDocument.mockReturnValue({ promise: Promise.resolve({ numPages: 15, loadingTask: { destroy } }) });
   await pdfDocument("released", "references/slides.pdf");
   const retained = await pdfDocument("retained", "references/slides.pdf");
   await releasePdfDocuments("released");
