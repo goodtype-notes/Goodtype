@@ -1914,6 +1914,37 @@ mod request_grants {
         );
     }
     #[tokio::test]
+    async fn ask_mode_refuses_propose_preset_after_a_preview() {
+        let f = Fixture::new(1);
+        f.install(&[0]);
+        let source = "#set text(size: 12pt)";
+        let preview = f
+            .call("preset_preview", json!({"source":source}))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(preview[0]["text"].as_str().unwrap()).unwrap();
+        let ask = |f: &Fixture| {
+            let mut s = f.bridge.helper.inner.lock().unwrap();
+            let request = s.sessions.get_mut("app").unwrap().request.as_mut().unwrap();
+            Arc::make_mut(request).mode = types::RequestMode::Ask;
+        };
+        ask(&f);
+        let args = json!({"source":source,"name":"Notes","candidateHash":preview["candidateHash"]});
+        let refused = f.call("propose_preset", args).await.unwrap_err();
+        assert!(refused.contains("Ask mode"), "{refused}");
+        assert!(
+            f.bridge.helper.inner.lock().unwrap().sessions["app"]
+                .proposals
+                .is_empty()
+        );
+        // Previews only read, so Ask mode keeps them.
+        assert!(
+            f.call("preset_preview", json!({"source":source}))
+                .await
+                .is_ok()
+        );
+    }
+    #[tokio::test]
     async fn second_preset_installs_under_a_free_name_without_a_presets_grant() {
         let f = Fixture::new(1);
         f.install(&[0]);

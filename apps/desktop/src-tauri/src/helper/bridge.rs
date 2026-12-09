@@ -374,6 +374,11 @@ impl Bridge {
         }
 
         if matches!(tool, "preset_preview" | "propose_preset") {
+            if tool == "propose_preset" {
+                let s = self.helper.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mode = request.as_ref().map(|r| r.mode).unwrap_or_default();
+                change_allowed(tool, &args, mode, &s.settings.permissions)?;
+            }
             let request = match request {
                 Some(request) => request,
                 None => {
@@ -1686,6 +1691,13 @@ fn change_allowed(
     } else {
         vec![tool]
     };
+    // Appending cells to an existing Python page is a Python-cell change, not a new page.
+    if tool == "propose_page"
+        && !args["targetPageId"].is_null()
+        && permissions.cells == Permission::Never
+    {
+        return Err("not allowed: the user turned off Python cell changes in Settings; describe the change in your answer instead".into());
+    }
     for tool in tools {
         let (permission, name) = match tool {
             "propose_blocks" | "propose_block_edit" => (permissions.blocks, "block"),
@@ -1931,6 +1943,27 @@ mod change_permission_tests {
             false
         );
         assert_eq!(allowed_changes_value(RequestMode::Ask, &p)["mode"], "ask");
+    }
+
+    #[test]
+    fn ask_mode_refuses_preset_proposals_but_not_previews() {
+        let p = HelperPermissions::default();
+        let none = json!({});
+        assert!(change_allowed("propose_preset", &none, RequestMode::Ask, &p).is_err());
+        assert!(change_allowed("propose_preset", &none, RequestMode::Propose, &p).is_ok());
+    }
+
+    #[test]
+    fn python_cells_never_also_covers_appending_to_an_existing_page() {
+        let mut p = HelperPermissions::default();
+        p.cells = Permission::Never;
+        let append = json!({"pageType":"python","targetPageId":"page-007"});
+        assert!(change_allowed("propose_page", &append, RequestMode::Propose, &p).is_err());
+        // A new page is still governed by the new-page category alone.
+        let new_page = json!({"pageType":"page_text"});
+        assert!(change_allowed("propose_page", &new_page, RequestMode::Propose, &p).is_ok());
+        p.cells = Permission::Ask;
+        assert!(change_allowed("propose_page", &append, RequestMode::Propose, &p).is_ok());
     }
 
     #[test]
