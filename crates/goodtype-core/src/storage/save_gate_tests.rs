@@ -551,3 +551,65 @@ fn undo_restores_a_removed_source_that_goodtype_itself_reused() {
     assert_eq!(restored.snapshot.blocks[0].bytes, b"$ F = m a $");
     assert_eq!(fs::read(root.join(BLOCK)).unwrap(), b"$ F = m a $");
 }
+
+/// A calculation write is built from the document it loaded. An outside replacement of the
+/// shared `.ipynb` after that load is a conflict, not the base the older candidate lands on.
+#[test]
+fn calculation_writes_refuse_an_outside_edit_made_after_their_load() {
+    type Write = fn(&Path, &NotebookSnapshot) -> Result<(), StorageError>;
+    let cases: [(&str, Write); 2] = [
+        ("cell edit", |root, page| {
+            edit_calculation(
+                root,
+                &page.page.id,
+                &mut CalculationHistory::default(),
+                CellOperation::Rename {
+                    title: "Renamed".into(),
+                },
+                "2026-12-09T10:01:00Z",
+            )
+            .map(|_| ())
+        }),
+        ("continuation", |root, page| {
+            create_calculation_page(
+                root,
+                "2026-12-09T10:01:00Z",
+                &PagePosition::Last,
+                "Part two",
+                Some(&page.page.id),
+            )
+            .map(|_| ())
+        }),
+    ];
+    for (name, write) in cases {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("notebook");
+        create_notebook(&root, &snapshot()).unwrap();
+        let page = create_calculation_page(
+            &root,
+            "2026-12-09T10:00:00Z",
+            &PagePosition::Last,
+            "Task",
+            None,
+        )
+        .unwrap();
+        let source = root.join(&page.calculations[0].path);
+        let mut outside = fs::read(&source).unwrap();
+        outside.extend_from_slice(b"\n");
+        let expected = outside.clone();
+        let target = source.clone();
+        let _hook = Hooked::set(move |stage| {
+            if stage == "loaded" {
+                fs::write(&target, &outside).unwrap();
+            }
+            Ok(())
+        });
+
+        let error = write(&root, &page).unwrap_err();
+        assert!(
+            matches!(error, StorageError::ExternalChange(_)),
+            "{name}: {error:?}"
+        );
+        assert_eq!(fs::read(&source).unwrap(), expected, "{name}");
+    }
+}

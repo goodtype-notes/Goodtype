@@ -1046,7 +1046,8 @@ mod tests {
             staged[0]
         );
 
-        save_transactional(&canonical, &previous, &candidate).unwrap();
+        let files = super::super::write::LoadedFiles::read(&canonical, &previous).unwrap();
+        save_transactional(&canonical, &previous, &files, &candidate).unwrap();
         assert_eq!(
             fs::read(root.join(&candidate.page.ink_layers[0].path)).unwrap(),
             staged[0]

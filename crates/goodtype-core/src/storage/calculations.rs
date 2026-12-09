@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    NotebookSnapshot, StorageError, StoredFile, invalid_error, open_page, paths::canonical_root,
-    write::save_transactional,
+    NotebookSnapshot, StorageError, StoredFile, invalid_error,
+    pages::open_loaded,
+    paths::canonical_root,
+    write::{LoadedFiles, save_transactional},
 };
 use crate::calculation::{
     Calculation, CalculationReference, Cell, MAX_CELL_SOURCE_BYTES, MAX_PROVENANCE_BYTES,
@@ -146,13 +148,15 @@ pub enum CellOperation {
 
 struct Loaded {
     snapshot: NotebookSnapshot,
+    /// The exact bytes `snapshot` was decoded from, which the write must find unchanged.
+    files: LoadedFiles,
     document: Calculation,
     bytes: Vec<u8>,
     part_id: String,
 }
 
 fn load(root: &Path, page_id: &str) -> Result<Loaded, StorageError> {
-    let snapshot = open_page(root, page_id)?;
+    let (snapshot, files) = open_loaded(root, Some(page_id))?;
     let reference = snapshot
         .page
         .calculation
@@ -174,6 +178,7 @@ fn load(root: &Path, page_id: &str) -> Result<Loaded, StorageError> {
     }
     Ok(Loaded {
         snapshot,
+        files,
         document,
         bytes,
         part_id,
@@ -241,7 +246,7 @@ fn push(stack: &mut Vec<Entry>, entry: Entry) {
 
 fn persist(
     root: &Path,
-    current: &NotebookSnapshot,
+    (current, files): (&NotebookSnapshot, &LoadedFiles),
     document: &Calculation,
     modified_at: &str,
 ) -> Result<Vec<u8>, StorageError> {
@@ -270,7 +275,7 @@ fn persist(
         .checked_add(1)
         .ok_or_else(|| invalid_error("page revision overflow"))?;
     candidate.manifest.modified_at = modified_at.to_owned();
-    save_transactional(root, current, &candidate)?;
+    save_transactional(root, current, files, &candidate)?;
     Ok(bytes)
 }
 
@@ -283,7 +288,12 @@ fn commit(
     modified_at: &str,
 ) -> Result<CalculationResult, StorageError> {
     document.set_revision_after(loaded.document.revision())?;
-    let bytes = persist(root, &loaded.snapshot, &document, modified_at)?;
+    let bytes = persist(
+        root,
+        (&loaded.snapshot, &loaded.files),
+        &document,
+        modified_at,
+    )?;
     push(
         &mut history.undo,
         Entry {
@@ -556,7 +566,12 @@ pub fn calculation_history(
     let mut written = document.clone();
     // Monotonic: the restored content receives a revision newer than the current one.
     written.set_revision_after(loaded.document.revision())?;
-    let bytes = persist(&root, &loaded.snapshot, &written, modified_at)?;
+    let bytes = persist(
+        &root,
+        (&loaded.snapshot, &loaded.files),
+        &written,
+        modified_at,
+    )?;
     let inverse = Entry {
         bytes: loaded.bytes,
         part_id: origin,
@@ -649,7 +664,7 @@ pub fn commit_calculation_outputs(
 mod tests {
     use super::*;
     use crate::storage::{
-        PagePosition, create_calculation_page, create_notebook, duplicate_page, fixtures,
+        PagePosition, create_calculation_page, create_notebook, duplicate_page, fixtures, open_page,
     };
     const TIME: &str = "2026-11-02T12:00:00Z";
 

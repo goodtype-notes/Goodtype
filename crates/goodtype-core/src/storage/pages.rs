@@ -504,9 +504,9 @@ fn create_calculation_page_inner(
     let fresh = fresh_page_identifiers(&root, &guard.manifest, crate::CALCULATION_SCHEMA_VERSION);
     let part_id = format!("part-{}", fresh.id);
     let previous = continue_page_id
-        .map(|page_id| open_page(&root, page_id))
+        .map(|page_id| open_loaded(&root, Some(page_id)))
         .transpose()?;
-    let (source_path, document) = if let Some(previous) = &previous {
+    let (source_path, document) = if let Some((previous, _)) = &previous {
         let reference = previous
             .page
             .calculation
@@ -606,7 +606,7 @@ fn create_calculation_page_inner(
     };
     validate_snapshot(&root, &snapshot)?;
     guard.ensure_unchanged("adding a computational page")?;
-    if let Some(previous) = previous {
+    if let Some((previous, files)) = previous {
         // The new view is unreferenced until the existing recovery transaction publishes the manifest.
         write_json(&root, &fresh.page_path, &snapshot.page)?;
         let mut candidate = previous.clone();
@@ -617,7 +617,7 @@ fn create_calculation_page_inner(
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid_error("page revision overflow"))?;
-        super::write::save_transactional(&root, &previous, &candidate)?;
+        super::write::save_transactional(&root, &previous, &files, &candidate)?;
     } else {
         guard.commit_snapshot(&snapshot, "adding a computational page")?;
     }
