@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { focusTrap, isSheetCommitKey } from "./focus";
   import type { Snippet } from "svelte";
   import { t, formatNumber, displayLocale } from "../i18n";
   import { dismissable } from "./dismiss";
@@ -210,28 +211,10 @@
     items[next].click();
   }
 
-  /// Enter commits from wherever the writer is, and Tab stays inside the panel so a keyboard
-  /// writer cannot land behind it on the page it is covering.
   function keydown(event: KeyboardEvent) {
-    if (event.key === "Enter" && !(event.target as HTMLElement).closest(".add, .generators")) {
-      event.preventDefault();
-      commit(event.shiftKey);
-      return;
-    }
-    if (event.key !== "Tab" || !panel) return;
-    const stops = [...panel.querySelectorAll<HTMLElement>("button:not(:disabled)")].filter(
-      (stop) => stop.tabIndex >= 0,
-    );
-    if (stops.length < 2) return;
-    const first = stops[0];
-    const last = stops[stops.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
+    if (!isSheetCommitKey(event)) return;
+    event.preventDefault();
+    commit(event.shiftKey);
   }
 
   /// Opens on the commit: the panel already carries a sensible page, so Enter is a complete
@@ -243,10 +226,11 @@
 
 <div
   bind:this={panel}
- 
+  use:focusTrap={trigger}
   use:dismissable={{ onClose, trigger }}
   class="add-page-panel"
   role="dialog"
+  aria-modal="true"
   tabindex="-1"
   aria-label={$t(editBackground ? "workspace.pageBackground" : "workspace.addPage")}
   onkeydown={keydown}
@@ -468,28 +452,30 @@
     </div>
 
     <!-- Column C. Not a swatch of the paper: the page, at the proportions it will have. -->
-    <div class="preview">
-      <div class="eyebrow">{$t("workspace.preview")}</div>
-      <div class="stage">
-        <div class="sheet-preview" class:pdf={behavior.pdf} style:aspect-ratio={behavior.calculation ? 1.45 : previewAspect} style:--ratio={behavior.calculation ? 1.45 : previewAspect}>
-          {#if behavior.pdf}
-            <span class="badge big">PDF</span>
-          {:else if behavior.calculation}
-            <div class="calculation-preview" aria-hidden="true"><span class="code-line"></span><span class="code-line short"></span><svg viewBox="0 0 100 45"><path d="M5 4v35h90" stroke="#aebac2" fill="none"/><path d="M8 28C24 2 35 1 47 23s28 24 45-10" stroke="#4e8297" stroke-width="2" fill="none"/></svg></div>
-          {:else if selected?.preview}
-            {@html selected.preview}
-          {/if}
-        </div>
-      </div>
-
-      <dl class="summary">
-        {#each summary as row (row.key)}
-          <div>
-            <dt>{row.label}</dt>
-            <dd>{row.value}</dd>
+    <div class="preview-column">
+      <div class="preview">
+        <div class="eyebrow">{$t("workspace.preview")}</div>
+        <div class="stage">
+          <div class="sheet-preview" class:pdf={behavior.pdf} style:aspect-ratio={behavior.calculation ? 1.45 : previewAspect} style:--ratio={behavior.calculation ? 1.45 : previewAspect}>
+            {#if behavior.pdf}
+              <span class="badge big">PDF</span>
+            {:else if behavior.calculation}
+              <div class="calculation-preview" aria-hidden="true"><span class="code-line"></span><span class="code-line short"></span><svg viewBox="0 0 100 45"><path d="M5 4v35h90" stroke="#aebac2" fill="none"/><path d="M8 28C24 2 35 1 47 23s28 24 45-10" stroke="#4e8297" stroke-width="2" fill="none"/></svg></div>
+            {:else if selected?.preview}
+              {@html selected.preview}
+            {/if}
           </div>
-        {/each}
-      </dl>
+        </div>
+
+        <dl class="summary">
+          {#each summary as row (row.key)}
+            <div>
+              <dt>{row.label}</dt>
+              <dd>{row.value}</dd>
+            </div>
+          {/each}
+        </dl>
+      </div>
 
       <div class="commit">
         <button
@@ -913,7 +899,9 @@
   }
 
   /* Column C. The page on the desk. */
-  .preview {
+  .preview { display: contents; }
+
+  .preview-column {
     --stage-w: 230px;
     --stage-h: 300px;
     display: flex;
@@ -1023,14 +1011,17 @@
      before it gives up the preview. */
   @media (max-width: 1120px) {
     .settings { width: 232px; padding: 12px; }
-    .preview { --stage-w: 192px; --stage-h: 250px; width: 224px; padding: 12px; }
+    .preview-column { --stage-w: 192px; --stage-h: 250px; width: 224px; padding: 12px; }
     .cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .body { height: min(480px, calc(100vh - 200px)); }
   }
 
   /* Below this there is no honest way to show a page and a library side by side. */
   @media (max-width: 880px) {
+    .body { display: grid; grid-template-columns: minmax(0, 232px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+    .settings { width: auto; }
     .preview { display: none; }
+    .preview-column { grid-column: 1 / -1; width: auto; }
     .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 

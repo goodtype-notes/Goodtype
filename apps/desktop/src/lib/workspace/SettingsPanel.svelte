@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { focusTrap } from "./focus";
   import AppUpdates from "./AppUpdates.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import AddonSettings from "./addons/AddonSettings.svelte";
@@ -118,7 +119,6 @@
   let groupId = $state(untrack(() => initialGroup));
   $effect(() => { if (!groups.some(group => group.id === groupId)) groupId = "appearance"; });
   let query = $state("");
-  let panel = $state<HTMLElement>();
   let field = $state<HTMLInputElement>();
 
   const group = $derived<SettingGroup>(
@@ -164,27 +164,13 @@
         query = "";
         void tick().then(() => field?.focus());
       } else onClose();
-      return;
-    }
-    if (event.key !== "Tab" || !panel) return;
-    const stops = [...panel.querySelectorAll<HTMLElement>("button, input, select, summary")].filter(
-      (stop) => !(stop as HTMLButtonElement).disabled && stop.tabIndex >= 0 && stop.getClientRects().length > 0,
-    );
-    if (stops.length < 2) return;
-    const first = stops[0];
-    const last = stops[stops.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
     }
   }
 
   /// Opens on the search field: with enough preferences, naming one is faster than finding it.
   $effect(() => {
-    field?.focus();
+    const search = field;
+    if (search) queueMicrotask(() => search.focus());
   });
 </script>
 
@@ -293,7 +279,7 @@
 <div class="panel-scrim" role="presentation" data-preserve-selection>
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    bind:this={panel}
+    use:focusTrap
     class="panel"
     role="dialog"
     aria-modal="true"
