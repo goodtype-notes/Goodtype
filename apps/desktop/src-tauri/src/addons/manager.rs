@@ -231,30 +231,61 @@ pub(crate) fn startup(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn discard_staging(dir: &InstallDir) -> Result<(), String> {
+/// Sweeps what an interrupted install or removal leaves: `staging-*`, `retired-*`,
+/// `download-*.part` and the sibling `<dir>.removed-*`. A same-version reinstall killed between
+/// its two renames leaves `active.json` naming a missing folder while the complete old copy sits
+/// in `retired-*`; the newest such copy is moved back. Startup verifies it like any install.
+pub(super) fn discard_staging(dir: &InstallDir) -> Result<(), String> {
+    fn leftover(name: &std::ffi::OsStr, prefix: &str, suffix: &str) -> Option<u128> {
+        let (pid, nonce) = name
+            .to_str()?
+            .strip_prefix(prefix)?
+            .strip_suffix(suffix)?
+            .split_once('-')?;
+        u32::from_str_radix(pid, 16).ok()?;
+        u128::from_str_radix(nonce, 16).ok()
+    }
+    let inside = |entry: &fs::DirEntry, parent: &Path, directory: bool| {
+        fs::symlink_metadata(entry.path())
+            .is_ok_and(|metadata| metadata.is_dir() == directory && !is_package_link(&metadata))
+            && fs::canonicalize(entry.path()).is_ok_and(|path| path.parent() == Some(parent))
+    };
     let root = fs::canonicalize(&dir.0).map_err(|error| error.to_string())?;
+    let mut retired = Vec::new();
     for entry in fs::read_dir(&root)
         .map_err(|error| error.to_string())?
         .flatten()
     {
         let name = entry.file_name();
-        let Some((pid, nonce)) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("staging-"))
-            .and_then(|suffix| suffix.split_once('-'))
-        else {
-            continue;
-        };
-        if u32::from_str_radix(pid, 16).is_err() || u128::from_str_radix(nonce, 16).is_err() {
-            continue;
-        }
-        if let Ok(metadata) = fs::symlink_metadata(entry.path())
-            && metadata.is_dir()
-            && !is_package_link(&metadata)
-            && let Ok(path) = fs::canonicalize(entry.path())
-            && path.parent() == Some(root.as_path())
+        if leftover(&name, "staging-", "").is_some() && inside(&entry, &root, true) {
+            fs::remove_dir_all(entry.path()).map_err(|error| error.to_string())?;
+        } else if let Some(nonce) = leftover(&name, "retired-", "")
+            && inside(&entry, &root, true)
         {
-            fs::remove_dir_all(path).map_err(|error| error.to_string())?;
+            retired.push((nonce, entry.path()));
+        } else if leftover(&name, "download-", ".part").is_some() && inside(&entry, &root, false) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    retired.sort();
+    if let Some(pointer) = dir.pointer()
+        && let Ok(target) = dir.version_dir(&pointer.version)
+        && fs::symlink_metadata(&target).is_err()
+        && let Some((_, newest)) = retired.last()
+        && fs::create_dir_all(dir.versions()).is_ok()
+        && fs::rename(newest, &target).is_ok()
+    {
+        retired.pop();
+    }
+    for (_, path) in retired {
+        let _ = fs::remove_dir_all(path);
+    }
+    if let (Some(parent), Some(own)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) {
+        let prefix = format!("{own}.removed-");
+        for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+            if leftover(&entry.file_name(), &prefix, "").is_some() && inside(&entry, parent, true) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
     Ok(())

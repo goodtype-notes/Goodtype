@@ -1433,3 +1433,51 @@ fn portable_wasm_install_checks_module_without_executable_and_keeps_previous_on_
     assert!(manager::installed(addon, &path, "1.2.3", true).is_ok());
     assert!(!path.join(addon.executable()).exists());
 }
+
+#[test]
+fn startup_restores_an_interrupted_reinstall_and_sweeps_leftovers() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().join("goodnotes-importer"), &GOODNOTES);
+    fs::create_dir(&dir.0).unwrap();
+    let good = package(&GOODNOTES, VERSION, false, None);
+    let archive = home.path().join("good.zip");
+    fs::write(&archive, &good).unwrap();
+    install_archive(&dir, &archive, &pin(&GOODNOTES, &good), &|_| {
+        good_probe(&GOODNOTES)
+    })
+    .unwrap();
+    // Killed between the two renames of a same-version reinstall, after an earlier interrupted
+    // download and removal.
+    let (_, installed) = dir.active().unwrap();
+    fs::rename(&installed, dir.scratch("retired-")).unwrap();
+    assert!(dir.active().is_none());
+    let part = dir.scratch("download-").with_extension("part");
+    fs::write(&part, b"partial").unwrap();
+    let removed = dir.0.with_extension(format!("removed-{}", unique_suffix()));
+    fs::create_dir(&removed).unwrap();
+    fs::write(removed.join("old.exe"), b"old").unwrap();
+    let unrelated = home.path().join("other-importer.removed-1-1");
+    fs::create_dir(&unrelated).unwrap();
+
+    manager::discard_staging(&dir).unwrap();
+
+    assert_eq!(dir.active().unwrap(), (VERSION.to_owned(), installed));
+    assert!(manager::installed(&GOODNOTES, &dir.active().unwrap().1, VERSION, true).is_ok());
+    let left: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        left.iter()
+            .all(|name| name == "versions" || name == "active.json"),
+        "{left:?}"
+    );
+    assert!(!removed.exists());
+    assert!(unrelated.exists());
+
+    // A complete install keeps its directory; a stale retired copy is only swept.
+    fs::create_dir(dir.scratch("retired-")).unwrap();
+    manager::discard_staging(&dir).unwrap();
+    assert_eq!(dir.active().unwrap().0, VERSION);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
