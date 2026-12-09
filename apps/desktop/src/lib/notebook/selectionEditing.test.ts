@@ -61,6 +61,26 @@ describe("selection asynchronous edits", () => {
     expect(env.strokes).toHaveLength(1); expect(env.queueCommit).not.toHaveBeenCalled();
   });
 
+  it("revokes the clipboard object URL when decoding fails", async () => {
+    const { env, selection } = workspace();
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { createObjectURL: () => "blob:paste", revokeObjectURL });
+    vi.stubGlobal("Element", class {});
+    vi.stubGlobal("Image", class {
+      onerror?: () => void;
+      set src(_url: string) { this.onerror?.(); }
+    });
+    const event = {
+      clipboardData: { files: [new Blob(["invalid"], { type: "image/png" })] },
+      preventDefault: vi.fn(),
+    } as unknown as ClipboardEvent;
+
+    await selection.handlePaste(event);
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith("blob:paste");
+    expect(env.images).toEqual([]);
+    expect(store).not.toHaveBeenCalled();
+  });
+
   it.each(["root", "activePageId"] as const)("ignores a delayed image paste after %s changes", async field => {
     const { env, selection } = workspace();
     const saved = deferred<string>(), started = deferred<void>();

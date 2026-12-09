@@ -1051,7 +1051,12 @@ export function createSelection(env: SelectionEnvironment) {
     }
     const context = env.editContext();
     const url = URL.createObjectURL(file);
-    const dimensions = await imageDimensions(url);
+    const dimensions = await imageDimensions(url).catch(() => {
+      URL.revokeObjectURL(url);
+      if (context.current()) env.status = notice("workspace.thePastedImageCouldNotBeDecoded");
+      return null;
+    });
+    if (!dimensions) return;
     const filename = `pasted-${crypto.randomUUID()}.${extensionForMime(file.type)}`;
 
     // Store the original once, here. Commits then reference the asset by path instead of

@@ -423,17 +423,17 @@
   /** What Windows can recognize here; null until asked, or outside the desktop app. */
   let recognition = $state<RecognitionCapabilities | null>(null);
   /** The ink under review, pinned to the page it came from (ADR 0040). */
-  let transcribing = $state<{ pageId: string; polylines: InkPolylines; bounds: Bounds } | null>(null);
+  let transcribing = $state<{ root: string; pageId: string; polylines: InkPolylines; bounds: Bounds } | null>(null);
   /** Installed addons' ink-selection commands (ADR 0045), refreshed when availability changes. */
   let addonCommands = $state<SelectionCommand[]>([]);
   /** One explicit addon run, pinned to the page and committed strokes it was started on. */
-  let addonRun = $state<{ key: number; pageId: string; strokeIds: string[]; command: SelectionCommand } | null>(null);
+  let addonRun = $state<{ key: number; root: string; pageId: string; strokeIds: string[]; command: SelectionCommand } | null>(null);
   let addonRuns = 0;
   let contributions = $state.raw<AddonContribution[]>([]);
   let moreTrigger = $state<HTMLButtonElement>();
   let formRun = $state<{ entries: ContributionEntry[]; position?: PagePosition; pageId: string; root: string }>();
   $effect(() => {
-    if (formRun && (formRun.pageId !== session.activePageId || formRun.root !== session.root)) formRun = undefined;
+    if (formRun && !session.isReviewOnActivePage(formRun)) formRun = undefined;
   });
   async function closeAddonForm() {
     const trigger = formRun?.position ? addPageTrigger : moreTrigger;
@@ -1562,6 +1562,9 @@
   }
 
   function resetWorkspaceEditors() {
+    transcribing = null;
+    addonRun = null;
+    formRun = undefined;
     templateEditor.reset();
     sideEditorStyle = false;
     sideEditorOpen = false;
@@ -2219,7 +2222,7 @@
     const polylines = transcriptionLines();
     const bounds = polylineBounds(polylines);
     if (!bounds) return;
-    transcribing = { pageId: session.activePageId, polylines, bounds };
+    transcribing = { root: session.root, pageId: session.activePageId, polylines, bounds };
   }
 
   let pathRequest = $state<{ id: string; pageId: string; objectId: string; root: string } | null>(null);
@@ -2386,25 +2389,24 @@
       label: addonText(command.label, $locale),
       onSelect: () => {
         transcribing = null;
-        addonRun = { key: ++addonRuns, pageId: session.activePageId, strokeIds: [...selection.selectedStrokeIds], command };
+        addonRun = { key: ++addonRuns, root: session.root, pageId: session.activePageId, strokeIds: [...selection.selectedStrokeIds], command };
       },
     }));
   }
 
   $effect(() => {
-    if (addonRun && addonRun.pageId !== session.activePageId) addonRun = null;
+    if (addonRun && !session.isReviewOnActivePage(addonRun)) addonRun = null;
   });
 
   function insertTranscription(source: string, label: UiText) {
     const review = transcribing;
     transcribing = null;
-    // The block belongs next to its ink. If the writer has moved to another page, nothing lands.
-    if (!review || review.pageId !== session.activePageId) return;
-    session.addTranscribedBlock(source, transcriptionPlacement(review.bounds, session.activeGeometry), label);
+    if (!review) return;
+    session.addTranscribedBlock(source, transcriptionPlacement(review.bounds, session.activeGeometry), label, review);
   }
 
   $effect(() => {
-    if (transcribing && transcribing.pageId !== session.activePageId) transcribing = null;
+    if (transcribing && !session.isReviewOnActivePage(transcribing)) transcribing = null;
   });
 
   function historyShortcut(event: KeyboardEvent) {
@@ -3652,11 +3654,11 @@
       onCancel={() => (session.conflictDetail = null)}
     />
   {/if}
-  {#if transcribing}
+  {#if transcribing && session.isReviewOnActivePage(transcribing)}
     <TranscriptionPanel
       polylines={transcribing.polylines}
       bounds={transcribing.bounds}
-      context={{ root: session.root, page: { widthPt: session.activeGeometry.widthPt, heightPt: session.activeGeometry.heightPt } }}
+      context={{ root: transcribing.root, page: { widthPt: session.activeGeometry.widthPt, heightPt: session.activeGeometry.heightPt } }}
       recognizers={recognition?.recognizers ?? []}
       math={recognition?.math ?? null}
       mathAddon={recognition?.mathAddon ?? null}
@@ -3664,17 +3666,17 @@
       onClose={() => (transcribing = null)}
     />
   {/if}
-  {#if formRun && formRun.pageId === session.activePageId && formRun.root === session.root}
+  {#if formRun && session.isReviewOnActivePage(formRun)}
     {@const run = formRun}
     <AddonForm entries={run.entries} root={run.root} pageId={run.pageId}
       geometry={run.position ? addPageGeometry : null} flush={session.persist}
       commit={(preview, direct) => session.commitAddonForm(preview.id, direct, run.position)}
       onClose={closeAddonForm} />
   {/if}
-  {#if addonRun && addonRun.pageId === session.activePageId}
+  {#if addonRun && session.isReviewOnActivePage(addonRun)}
     {#key addonRun.key}
       <AddonCommandPanel
-        root={session.root}
+        root={addonRun.root}
         pageId={addonRun.pageId}
         strokeIds={addonRun.strokeIds}
         command={addonRun.command}

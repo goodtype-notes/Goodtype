@@ -1926,8 +1926,13 @@ export function createSession(env: SessionEnvironment) {
     }
   }
 
-  function addTranscribedBlock(source: string, placement: { x: number; y: number; layoutWidthPt: number }, label: UiText) {
-    if (activeSnapshot?.page.calculation) return;
+  function isReviewOnActivePage(review: { root: string; pageId: string }): boolean {
+    return review.root === root && review.pageId === activePageId;
+  }
+
+  function addTranscribedBlock(source: string, placement: { x: number; y: number; layoutWidthPt: number }, label: UiText, review: { root: string; pageId: string }) {
+    // The block belongs next to its ink. If the writer has moved to another page or notebook, nothing lands.
+    if (!isReviewOnActivePage(review) || activeSnapshot?.page.calculation) return;
     insertTypstBlock(source, placement);
     env.selection.updateInkSelection([]);
     status = label;
@@ -2720,6 +2725,7 @@ export function createSession(env: SessionEnvironment) {
     updateTypstSource,
     updateSharedStyle,
     addTypstBlock,
+    isReviewOnActivePage,
     addTranscribedBlock,
     insertHelperProposal,
     insertAddonProposal,

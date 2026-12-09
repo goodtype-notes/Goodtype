@@ -137,13 +137,25 @@ describe("notebook session coordination", () => {
     expect(ipc.commit).toHaveBeenCalledTimes(1);
   });
 
+  it("rejects a transcription pinned to another notebook with the same page ID", async () => {
+    const { session } = workspace();
+    const review = { root: session.root, pageId: session.activePageId };
+    await session.openNotebookAt("other");
+    expect(session.root).toBe("other");
+    expect(session.activePageId).toBe(review.pageId);
+
+    session.addTranscribedBlock("hello", { x: 12, y: 12, layoutWidthPt: 120 }, notice("transcription.inserted"), review);
+    expect(session.typstBlocks).toEqual([]);
+  });
+
   it("rejects free-positioned block insertion on a calculation page", () => {
     const { session } = workspace();
     const value = snapshot();
     value.page.calculation = { id: "calc-001", sourcePath: "calculations/calc-001.ipynb", partId: "part-001" };
     session.applySnapshot(value);
     session.addTypstBlock();
-    session.addTranscribedBlock("hello", { x: 12, y: 12, layoutWidthPt: 120 }, notice("transcription.inserted"));
+    session.addTranscribedBlock("hello", { x: 12, y: 12, layoutWidthPt: 120 }, notice("transcription.inserted"),
+      { root: session.root, pageId: session.activePageId });
     expect(session.typstBlocks).toEqual([]);
     expect(ipc.commit).not.toHaveBeenCalled();
   });
