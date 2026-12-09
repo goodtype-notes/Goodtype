@@ -96,6 +96,15 @@ pub struct LibraryMoveResult {
     warning: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRenameResult {
+    path: String,
+    /// Set when the rename succeeded but its favourite could not be dropped from the shelf. The
+    /// entry has already moved, so this must not read as a failed rename.
+    warning: Option<String>,
+}
+
 struct ExecutedMove {
     paths: Vec<String>,
     directories: Vec<(PathBuf, PathBuf)>,
@@ -409,26 +418,38 @@ pub async fn rename_library_entry(
     roots: tauri::State<'_, AllowedRoots>,
     path: String,
     name: String,
-) -> Result<String, String> {
+) -> Result<LibraryRenameResult, String> {
     let roots = AllowedRoots(roots.0.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let root = current_root(&app, &roots)?;
-        let source = resolve(&root, &path)?;
-        reject_notebook_internals(&root, &source)?;
-        reject_open_notebooks(
+        rename_entry(
+            &root,
             &crate::settings::recent_session(&app)?.0,
-            &source,
-            "renaming",
-        )?;
-        let parent = parent_of(&path);
-        let target = free_child(&root, parent, &name)?;
-        fs::rename(&source, &target).map_err(|error| error.to_string())?;
-        forget_favourite(&root, &path)?;
-        Ok(relative_child(parent, &name))
+            &path,
+            &name,
+        )
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn rename_entry(
+    root: &Path,
+    open_roots: &[String],
+    path: &str,
+    name: &str,
+) -> Result<LibraryRenameResult, String> {
+    let source = resolve(root, path)?;
+    reject_notebook_internals(root, &source)?;
+    reject_open_notebooks(open_roots, &source, "renaming")?;
+    let parent = parent_of(path);
+    let target = free_child(root, parent, name)?;
+    fs::rename(&source, &target).map_err(|error| error.to_string())?;
+    Ok(LibraryRenameResult {
+        path: relative_child(parent, name),
+        warning: forget_favourite(root, path).err(),
+    })
 }
 
 /// Validate a shelf move completely before changing the filesystem, then roll back any completed
@@ -656,7 +677,7 @@ pub async fn delete_library_entry(
     app: tauri::AppHandle,
     roots: tauri::State<'_, AllowedRoots>,
     path: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let roots = AllowedRoots(roots.0.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
@@ -688,8 +709,9 @@ pub async fn delete_library_entry(
             return Err("a trash entry with that name already exists".to_owned());
         }
         fs::rename(&source, target).map_err(|error| error.to_string())?;
-        forget_favourite(&root, &path)?;
-        Ok(())
+        // The entry is in the trash now. A shelf that could not be updated is a warning, as for
+        // a rename, never a failure the frontend would retry.
+        Ok(forget_favourite(&root, &path).err())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1523,6 +1545,52 @@ mod tests {
             .collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(fs::read(internal.join(&kept[0])).unwrap(), b"{broken");
+    }
+
+    /// The rename has happened once the filesystem says so; a shelf that cannot be rewritten
+    /// afterwards is a warning, not a failure that leaves the tile pointing at nothing.
+    #[test]
+    fn a_rename_reports_success_when_only_the_shelf_write_fails() {
+        let root = library();
+        write_shelf(
+            root.path(),
+            &Shelf {
+                favourites: vec!["Semester 3/Altklausuren".to_owned()],
+            },
+        )
+        .unwrap();
+        let shelf = root.path().join(INTERNAL_DIR).join(SHELF_FILE);
+        let mut permissions = fs::metadata(&shelf).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&shelf, permissions.clone()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                root.path().join(INTERNAL_DIR),
+                fs::Permissions::from_mode(0o555),
+            )
+            .unwrap();
+        }
+
+        let renamed = rename_entry(root.path(), &[], "Semester 3/Altklausuren", "Klausuren");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                root.path().join(INTERNAL_DIR),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&shelf, permissions).unwrap();
+        let renamed = renamed.unwrap();
+        assert_eq!(renamed.path, "Semester 3/Klausuren");
+        assert!(renamed.warning.is_some());
+        assert!(root.path().join("Semester 3/Klausuren").is_dir());
     }
 
     /// Preferences must never be the reason a library will not open.

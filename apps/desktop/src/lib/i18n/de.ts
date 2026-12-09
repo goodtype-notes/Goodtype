@@ -958,6 +958,7 @@ export const de = {
     "createdFolder": "Ordner „{{name}}“ erstellt",
     "renamedTo": "In „{{name}}“ umbenannt",
     "movedToTheTrash": "In den Papierkorb verschoben",
+    "favouritesNotUpdated": "Erledigt, aber die Favoriten konnten nicht aktualisiert werden: {{details}}",
     "movedItemsToTheTrash": "{{length}} Elemente in den Papierkorb verschoben",
     "moved": "„{{value1}}“ verschoben",
     "movedItems": "{{length}} Elemente verschoben",

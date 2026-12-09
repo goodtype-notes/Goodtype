@@ -957,6 +957,7 @@ export const en = {
     "createdFolder": "Created folder “{{name}}”",
     "renamedTo": "Renamed to “{{name}}”",
     "movedToTheTrash": "Moved to the trash",
+    "favouritesNotUpdated": "Done, but the favourites could not be updated: {{details}}",
     "movedItemsToTheTrash": "Moved {{length}} items to the trash",
     "moved": "Moved “{{value1}}”",
     "movedItems": "Moved {{length}} items",
