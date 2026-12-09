@@ -1703,6 +1703,7 @@ export const en = {
     "snapToObjectsSearch": "snap align guides guide lines edges centre center ports connectors magnet",
     "inheritBlockFont": "Use notebook style",
     "fontListUnavailable": "Installed fonts could not be loaded. Bundled fonts are still available.",
+    "damagedFileSetAside": "Your settings file could not be read, so Goodtype kept it next to the original as settings.json.corrupt and started from defaults. Package downloads stay off until you turn them on again.",
     "fountain": "Fountain",
     "pressureVaryingHeavilySmoothed": "Pressure-varying, heavily smoothed",
     "ballpoint": "Ballpoint",

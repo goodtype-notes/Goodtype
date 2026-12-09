@@ -99,6 +99,10 @@ pub struct AppSettings {
     pub developer_mode: bool,
     #[serde(skip_deserializing, skip_serializing_if = "is_false")]
     pub developer_mode_forced: bool,
+    /// Response only: the settings file could not be read and was kept beside the original as
+    /// `settings.json.corrupt-<ms>`. Network preferences stay off until the user saves.
+    #[serde(skip_deserializing, skip_serializing_if = "is_false")]
+    pub settings_set_aside: bool,
     pub theme_id: String,
     pub ai_helper: crate::helper::HelperSettings,
     pub ui_language: String,
@@ -363,6 +367,7 @@ impl Default for AppSettings {
             ai_helper: Default::default(),
             developer_mode: false,
             developer_mode_forced: false,
+            settings_set_aside: false,
             theme_id: String::new(),
             remote_packages: true,
             include_beta_releases: false,
@@ -654,14 +659,54 @@ fn read_config<T: Default + serde::de::DeserializeOwned>(
     app: &tauri::AppHandle,
     name: &str,
 ) -> Result<T, String> {
-    let path = config_file(app, name)?;
+    read_config_at(&config_file(app, name)?)
+}
+
+fn read_config_at<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     if !path.is_file() {
         return Ok(T::default());
     }
-    let bytes = crate::store::read_bounded(&path, MAX_SETTINGS_BYTES)
+    let bytes = crate::store::read_bounded(path, MAX_SETTINGS_BYTES)
         .map_err(|error| format!("{name}: {error}"))?;
-    // A corrupt preferences file must not block the application; fall back to defaults.
-    Ok(serde_json::from_slice(&bytes).unwrap_or_default())
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            // A corrupt preferences file must not block the application, and the next write must
+            // not replace it: keep it beside the original and fall back to defaults.
+            let kept = crate::store::set_aside(path).map_err(|aside| {
+                format!("{name} is damaged ({error}) and could not be kept: {aside}")
+            })?;
+            eprintln!("{name} is damaged ({error}); kept as {}", kept.display());
+            Ok(T::default())
+        }
+    }
+}
+
+/// Settings as stored, or defaults with every network preference off while a damaged settings
+/// file has been set aside and the user has not saved settings since. Defaults would otherwise
+/// quietly turn package downloads back on (Pillar 8: the network stays optional).
+fn load_settings_at(path: &Path) -> Result<AppSettings, String> {
+    let mut settings = read_config_at::<AppSettings>(path)?;
+    if !path.is_file() && has_set_aside_copy(path) {
+        settings.remote_packages = false;
+        settings.python_package_downloads = false;
+        settings.auto_check_app_releases = false;
+        settings.settings_set_aside = true;
+    }
+    Ok(settings)
+}
+
+fn has_set_aside_copy(path: &Path) -> bool {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let prefix = format!("{}.corrupt-", name.to_string_lossy());
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+    })
 }
 
 fn write_config<T: Serialize>(app: &tauri::AppHandle, name: &str, value: &T) -> Result<(), String> {
@@ -672,9 +717,8 @@ fn write_config<T: Serialize>(app: &tauri::AppHandle, name: &str, value: &T) -> 
 
 #[tauri::command]
 pub fn load_app_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
-    Ok(settings_response(sanitize(read_config::<AppSettings>(
-        &app,
-        "settings.json",
+    Ok(settings_response(sanitize(load_settings_at(
+        &config_file(&app, "settings.json")?,
     )?)))
 }
 
@@ -720,6 +764,7 @@ fn persist_settings(
 ) -> Result<AppSettings, String> {
     let mut settings = sanitize(settings);
     settings.developer_mode_forced = false;
+    settings.settings_set_aside = false;
     crate::store::write_json(path, &settings, MAX_SETTINGS_BYTES)
         .map_err(|error| format!("settings.json: {error}"))?;
     packages.set(settings.remote_packages);
@@ -949,6 +994,51 @@ impl RemotePackages {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_damaged_settings_file_is_kept_and_downloads_stay_off_until_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        std::fs::write(&path, br#"{"remotePackages": false, "#).unwrap();
+
+        let loaded = super::load_settings_at(&path).unwrap();
+        assert!(!loaded.remote_packages);
+        assert!(!loaded.python_package_downloads);
+        assert!(loaded.settings_set_aside);
+        assert!(
+            !path.exists(),
+            "the next save must not overwrite the damaged file"
+        );
+        let kept: Vec<_> = std::fs::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].starts_with("settings.json.corrupt-"));
+        assert_eq!(
+            std::fs::read(folder.path().join(&kept[0])).unwrap(),
+            br#"{"remotePackages": false, "#
+        );
+
+        // A restart before the user saves keeps the network preferences off.
+        let again = super::load_settings_at(&path).unwrap();
+        assert!(!again.remote_packages && again.settings_set_aside);
+
+        // A save is the user's confirmation; it never writes the notice flag itself.
+        let saved = super::persist_settings(
+            &path,
+            &super::RemotePackages::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            again,
+        )
+        .unwrap();
+        assert!(!saved.settings_set_aside);
+        let after = super::load_settings_at(&path).unwrap();
+        assert!(!after.settings_set_aside && !after.remote_packages);
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.get("settingsSetAside").is_none());
+    }
+
     #[test]
     fn debug_forced_response_never_persists_the_developer_opt_in() {
         let folder = tempfile::tempdir().unwrap();

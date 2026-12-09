@@ -114,6 +114,8 @@ export type HelperPermissions = { pages: HelperPermission; presets: HelperPermis
 export type AppSettings = {
   developerMode: boolean;
   developerModeForced?: boolean;
+  /** Response only: a damaged settings file was set aside; network preferences stay off until saved. */
+  settingsSetAside?: boolean;
   themeId: string;
   aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; assistant: "codex" | "claude"; claudePath: string | null; claudeModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
   uiLanguage: "en" | "de";

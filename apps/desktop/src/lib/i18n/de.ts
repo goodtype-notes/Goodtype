@@ -1704,6 +1704,7 @@ export const de = {
     "snapToObjectsSearch": "Einrasten Ausrichten Hilfslinien Führungslinien Kanten Mitte Anschlüsse Konnektoren Magnet",
     "inheritBlockFont": "Notizbuchstil verwenden",
     "fontListUnavailable": "Installierte Schriften konnten nicht geladen werden. Mitgelieferte Schriften sind weiterhin verfügbar.",
+    "damagedFileSetAside": "Deine Einstellungsdatei konnte nicht gelesen werden. Goodtype hat sie als settings.json.corrupt neben dem Original aufbewahrt und mit den Standardwerten begonnen. Paket-Downloads bleiben aus, bis du sie wieder einschaltest.",
     "fountain": "Füller",
     "pressureVaryingHeavilySmoothed": "Druckabhängige Breite, stark geglättet",
     "ballpoint": "Kugelschreiber",

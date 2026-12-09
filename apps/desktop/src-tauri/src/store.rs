@@ -12,7 +12,10 @@
 //! symbolic link. Every read is bounded by the same primitive the store uses, rather than by a
 //! `metadata` check followed by an unbounded `fs::read`, which each caller used to write out.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::Serialize;
 
@@ -49,6 +52,26 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Serialize and write in one step, which is what every caller actually wants.
 pub fn write_json<T: Serialize>(target: &Path, value: &T, maximum: usize) -> Result<(), String> {
     write_atomic(target, &json_bytes(value, maximum)?)
+}
+
+/// Move an app-owned file that could not be read out of the way, beside itself as
+/// `<name>.corrupt-<ms>`, so the next write cannot replace what the user may still want back.
+pub fn set_aside(path: &Path) -> Result<PathBuf, String> {
+    let mut stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis())
+        .unwrap_or(0);
+    loop {
+        let mut kept = path.as_os_str().to_owned();
+        kept.push(format!(".corrupt-{stamp}"));
+        let kept = PathBuf::from(kept);
+        // A rename onto an existing file replaces it on Windows; never let one copy replace another.
+        if !kept.exists() {
+            fs::rename(path, &kept).map_err(|error| error.to_string())?;
+            return Ok(kept);
+        }
+        stamp += 1;
+    }
 }
 
 #[cfg(test)]

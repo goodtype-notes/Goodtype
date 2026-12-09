@@ -310,6 +310,10 @@
       </button>
     </header>
 
+    {#if settings.settingsSetAside}
+      <p class="set-aside" role="alert">{$t("settings.damagedFileSetAside")}</p>
+    {/if}
+
     <div class="body">
       <!-- Categories rather than a longer column: reaching a preference should not mean
            scrolling past every preference that was added before it. -->
@@ -563,6 +567,15 @@
     flex: 1;
     padding: 24px;
     overflow-y: auto;
+  }
+
+  .set-aside {
+    flex: none;
+    margin: 0;
+    padding: 12px 24px;
+    border-bottom: 1px solid var(--edge-soft);
+    font-size: var(--text-sm);
+    line-height: 1.4;
   }
 
   .pane-head { margin-bottom: 12px; }
