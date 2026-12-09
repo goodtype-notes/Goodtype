@@ -493,3 +493,61 @@ fn untouched_ink_is_staged_once_and_still_recovers() {
         }
     }
 }
+
+/// The page as it is after its Typst block was removed and saved; the source file stays on disk.
+fn commit_without_block(root: &Path, history: &mut NotebookHistory) -> NotebookSnapshot {
+    let observed = observe_notebook(root, history).unwrap();
+    let mut removed = observed.clone();
+    removed
+        .page
+        .objects
+        .retain(|object| !matches!(object, crate::PageObject::Typst { .. }));
+    removed.page.reading_order.retain(|id| id != "typst-001");
+    removed.page.objects[0].fields_mut().reading_order = 0;
+    removed.blocks.clear();
+    commit_notebook(root, history, removed).unwrap();
+    observed
+}
+
+/// Undo brings back a source the current page no longer references. An outside edit made to it
+/// meanwhile is a conflict, never something the retained bytes silently replace.
+#[test]
+fn undo_keeps_an_outside_edit_to_a_removed_blocks_source() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("notebook");
+    create_notebook(&root, &snapshot()).unwrap();
+    let mut history = NotebookHistory::default();
+    commit_without_block(&root, &mut history);
+    fs::write(root.join(BLOCK), "$ outside $").unwrap();
+
+    let error = undo_notebook(&root, &mut history).unwrap_err();
+    assert!(
+        matches!(error, StorageError::ExternalChange(_)),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(root.join(BLOCK)).unwrap(), b"$ outside $");
+    assert_eq!(
+        open_notebook(&root).unwrap().page.revision,
+        2,
+        "nothing was published"
+    );
+}
+
+/// Goodtype's own later write to the same path (a new block reusing the number) is not an
+/// outside edit, so undoing back past it still restores the original source.
+#[test]
+fn undo_restores_a_removed_source_that_goodtype_itself_reused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("notebook");
+    create_notebook(&root, &snapshot()).unwrap();
+    let mut history = NotebookHistory::default();
+    let mut readded = commit_without_block(&root, &mut history);
+    readded.page.revision = 2;
+    readded.blocks[0].bytes = b"$ new $".to_vec();
+    commit_notebook(&root, &mut history, readded).unwrap();
+
+    undo_notebook(&root, &mut history).unwrap();
+    let restored = undo_notebook(&root, &mut history).unwrap();
+    assert_eq!(restored.snapshot.blocks[0].bytes, b"$ F = m a $");
+    assert_eq!(fs::read(root.join(BLOCK)).unwrap(), b"$ F = m a $");
+}

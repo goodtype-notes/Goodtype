@@ -4,12 +4,17 @@
 //! still the one they were built from, which is what the recorded revision and fingerprint
 //! establish — any disagreement drops both stacks rather than writing over someone else's work.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use serde::Serialize;
 
 use super::{
-    HISTORY_BYTES_LIMIT, HISTORY_LIMIT, NotebookSnapshot, StorageError, invalid_error,
+    HISTORY_BYTES_LIMIT, HISTORY_LIMIT, NotebookSnapshot, StorageError,
+    files::{fingerprint_files, read_limited},
+    invalid_error,
     pages::*,
     paths::*,
     validate::{raise_schema_version, validate_page_bundle_versions},
@@ -32,6 +37,9 @@ pub struct NotebookHistory {
     current_revision: Option<u64>,
     current_fingerprint: Option<u64>,
     last_commit: Option<std::time::Instant>,
+    /// Hash of the bytes this session last loaded or wrote at each Typst and calculation source.
+    /// A source the page stops referencing stays on disk; undo may bring it back only over these.
+    known_sources: HashMap<String, u64>,
 }
 
 impl NotebookHistory {
@@ -49,6 +57,10 @@ impl NotebookHistory {
         self.current_page_id = Some(snapshot.page.id.clone());
         self.current_revision = Some(snapshot.page.revision);
         self.current_fingerprint = Some(fingerprint);
+        for file in snapshot.blocks.iter().chain(&snapshot.calculations) {
+            self.known_sources
+                .insert(file.path.clone(), source_hash(&file.path, &file.bytes));
+        }
     }
 
     /// Land a new revision: undo returns to `previous` if it fits, or stops at this commit.
@@ -95,6 +107,7 @@ impl NotebookHistory {
         self.undo_bytes = 0;
         self.redo_bytes = 0;
         self.last_commit = None;
+        self.known_sources.clear();
     }
 
     fn describes(&self, snapshot: &NotebookSnapshot, fingerprint: u64) -> bool {
@@ -396,7 +409,7 @@ fn restore_notebook(
         .current_page_id
         .clone()
         .ok_or_else(|| invalid_error("page must be observed before undo or redo"))?;
-    let (current, loaded) = open_loaded(&root, Some(&page_id))?;
+    let (current, mut loaded) = open_loaded(&root, Some(&page_id))?;
     if current.page.calculation.is_some() {
         return Err(invalid_error("computational pages use calculation history"));
     }
@@ -417,6 +430,7 @@ fn restore_notebook(
     // have advanced since the entry was retained and must never be resurrected from old history.
     target.manifest = current.manifest.clone();
     target.page.revision = next_revision(&current)?;
+    guard_returning_sources(&root, history, &current, &target, &mut loaded)?;
     let restored = saved_or_forget(
         history,
         save_and_return(&root, &current, &loaded, &HashSet::new(), target),
@@ -443,6 +457,56 @@ fn restore_notebook(
     history.last_commit = None;
     history.record(&restored.snapshot, restored.fingerprint);
     Ok(history_result(restored.snapshot, history))
+}
+
+fn source_hash(path: &str, bytes: &[u8]) -> u64 {
+    fingerprint_files(&[(path, bytes)])
+}
+
+/// Sources `target` references that `current` does not were left on disk when their objects
+/// went, so the late guard of the save does not cover them. One that changed since this session
+/// last loaded or wrote it is an outside edit and refuses the restore; the rest join the guarded
+/// set so an edit landing during the save is refused as well.
+fn guard_returning_sources(
+    root: &Path,
+    history: &mut NotebookHistory,
+    current: &NotebookSnapshot,
+    target: &NotebookSnapshot,
+    loaded: &mut LoadedFiles,
+) -> Result<(), StorageError> {
+    let guarded = canonical_paths(current)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect::<HashSet<_>>();
+    let returning = target
+        .blocks
+        .iter()
+        .map(|file| (file, crate::SourceRole::Block))
+        .chain(
+            target
+                .calculations
+                .iter()
+                .map(|file| (file, crate::SourceRole::Calculation)),
+        )
+        .filter(|(file, _)| !guarded.contains(&file.path));
+    for (file, role) in returning {
+        // An absent file has nothing to lose; the save creates it.
+        let Ok(path) = resolve_existing(root, &file.path) else {
+            continue;
+        };
+        let bytes = read_limited(path, role.max_bytes())?;
+        if bytes != file.bytes
+            && history.known_sources.get(&file.path) != Some(&source_hash(&file.path, &bytes))
+        {
+            history.forget();
+            return Err(StorageError::ExternalChange(format!(
+                "{} changed outside Goodtype; nothing was replaced, reopen the page before undoing",
+                file.path
+            )));
+        }
+        loaded.guard_also(file.path.clone(), role.max_bytes(), bytes);
+    }
+    Ok(())
 }
 
 /// The revision a write over `current` lands at. A stored page can carry any `u64`, so the

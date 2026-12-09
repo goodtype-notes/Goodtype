@@ -223,6 +223,13 @@ impl LoadedFiles {
         Ok(fingerprint_files(&entries))
     }
 
+    /// Also guard a file outside the page's set, with the bytes just read from disk, so the late
+    /// check refuses an outside edit to it too. Only for a set whose fingerprint was already
+    /// checked: the added file is not part of the page's fingerprint.
+    pub(crate) fn guard_also(&mut self, path: String, maximum: usize, bytes: Vec<u8>) {
+        self.files.push((path, maximum, bytes));
+    }
+
     fn get(&self, path: &str) -> Option<&[u8]> {
         self.files
             .iter()
