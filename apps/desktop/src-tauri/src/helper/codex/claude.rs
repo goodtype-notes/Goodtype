@@ -492,6 +492,12 @@ fn ready(mut c: Client) -> Result<Client, UiProblem> {
     }
 }
 
+/// A successful `result` for a turn whose `system/init` read-back never ran must not end as done.
+fn unverified_success(checked: bool, result: &Value) -> Option<UiProblem> {
+    (!checked && result["subtype"] == "success" && result["is_error"] != true)
+        .then(|| problem("confinement_failed", "turn read-back did not run"))
+}
+
 /// Per-turn stream state.
 #[derive(Default)]
 struct Turn {
@@ -526,6 +532,9 @@ impl Turn {
                     .get_mut(id)
                 {
                     c.busy = false;
+                }
+                if let Some(e) = unverified_success(self.checked, v) {
+                    return Err(e);
                 }
                 let ok = v["subtype"] == "success" && v["is_error"] != true;
                 let (next, detail) = if ok {
@@ -601,6 +610,17 @@ fn split_tool(name: &str) -> (&str, &str) {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_result_without_the_turn_read_back_fails_closed() {
+        let success = json!({"type":"result","subtype":"success","is_error":false});
+        let error = json!({"type":"result","subtype":"error_during_execution","is_error":true});
+        let unchecked = unverified_success(false, &success).expect("must fail closed");
+        assert_eq!(unchecked.code, "confinement_failed");
+        assert!(unverified_success(true, &success).is_none());
+        // A turn that failed or was stopped keeps its own outcome.
+        assert!(unverified_success(false, &error).is_none());
+    }
 
     #[test]
     fn control_times_out_with_unrelated_frames() {
