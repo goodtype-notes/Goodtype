@@ -25,13 +25,15 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::settings::{StoredLibrary, read_library, relocate_recent_roots, write_library};
 use crate::store::read_bounded;
-use crate::workspace::{AllowedRoots, allow_root, path_string};
+use crate::workspace::{AllowedRoots, LibraryRoot, allow_root, path_string};
 
 /// A notebook's manifest can be large; a listing only needs the page count out of it. Reading
 /// more than this means the file is not a manifest we wrote.
 // These commands used to execute serially on the window thread. Keep their
 // read/modify/write actions serialized after moving them to blocking workers.
 static LIBRARY_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The chosen library for this process. Its grant is separate from the notebook allowlist.
+static LIBRARY: LibraryRoot = LibraryRoot::new();
 
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -941,14 +943,10 @@ pub async fn list_library_favourites(
 
 /// The library the writer chose, if they have chosen one.
 ///
-/// Re-admits it to the allowlist on the way out: the path outlives the process, the allowlist
-/// does not, so the first read after a restart is what puts it back.
+/// Re-admits it as this process's library on the way out: the path outlives the process, the
+/// grant does not, so the first read after a restart is what puts it back.
 #[tauri::command]
-pub async fn library_root(
-    app: tauri::AppHandle,
-    roots: tauri::State<'_, AllowedRoots>,
-) -> Result<Option<String>, String> {
-    let roots = AllowedRoots(roots.0.clone());
+pub async fn library_root(app: tauri::AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let Some(root) = read_library(&app)?.root else {
@@ -958,7 +956,7 @@ pub async fn library_root(
         if !path.is_dir() {
             return Ok(None);
         }
-        allow_root(&roots, path)?;
+        LIBRARY.admit(path)?;
         Ok(Some(root))
     })
     .await
@@ -973,10 +971,8 @@ pub async fn library_root(
 #[tauri::command]
 pub async fn pick_library_root(
     app: tauri::AppHandle,
-    roots: tauri::State<'_, AllowedRoots>,
     ui_language: Option<String>,
 ) -> Result<Option<String>, String> {
-    let roots = AllowedRoots(roots.0.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let Some(picked) = app
@@ -992,7 +988,7 @@ pub async fn pick_library_root(
             return Ok(None);
         };
         let picked = picked.into_path().map_err(|error| error.to_string())?;
-        let root = path_string(allow_root(&roots, &picked)?)?;
+        let root = path_string(LIBRARY.admit(&picked)?)?;
         write_library(
             &app,
             &StoredLibrary {
@@ -1035,26 +1031,37 @@ pub async fn open_library_notebook(
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let root = current_root(&app, &roots)?;
-        let notebook = resolve(&root, &path)?;
-        if !is_notebook(&notebook) {
-            return Err("that folder is not a notebook".to_owned());
-        }
-        path_string(allow_root(&roots, &notebook)?)
+        admit_library_notebook(&roots, &root, &path)
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-/// The chosen library, verified against the allowlist so a stale settings file cannot widen what
-/// this process will touch.
+/// Admit one notebook below the library. This is the only way a path inside the library
+/// becomes a notebook root; the library itself never does.
+fn admit_library_notebook(
+    roots: &AllowedRoots,
+    library: &Path,
+    path: &str,
+) -> Result<String, String> {
+    let notebook = resolve(library, path)?;
+    if !is_notebook(&notebook) {
+        return Err("that folder is not a notebook".to_owned());
+    }
+    path_string(allow_root(roots, &notebook)?)
+}
+
+/// The chosen library, verified against this process's library grant so a stale settings file
+/// cannot widen what this process will touch. `_roots` stays in the signature for the callers that
+/// go on to admit a notebook; the library is never looked up in it.
 pub(crate) fn current_root(
     app: &tauri::AppHandle,
-    roots: &AllowedRoots,
+    _roots: &AllowedRoots,
 ) -> Result<PathBuf, String> {
     let root = read_library(app)?
         .root
         .ok_or("no library has been chosen yet")?;
-    crate::workspace::ensure_allowed(roots, &root)
+    LIBRARY.ensure(&root)
 }
 
 /// Handoff destinations are existing notebooks contained by the selected library.
@@ -1128,6 +1135,24 @@ mod tests {
         assert!(
             reject_open_notebooks(&open, &Path::new("library").join("Other"), "renaming").is_ok()
         );
+    }
+
+    #[test]
+    fn the_library_root_never_passes_as_a_notebook_root() {
+        let shelf = library();
+        let roots = AllowedRoots::default();
+        let library = LibraryRoot::new();
+        let admitted = library.admit(shelf.path()).unwrap();
+        let admitted_text = admitted.to_str().unwrap();
+        assert!(crate::workspace::ensure_allowed(&roots, admitted_text).is_err());
+        assert_eq!(library.ensure(admitted_text).unwrap(), admitted);
+
+        // A plain folder below the library is no notebook either.
+        assert!(admit_library_notebook(&roots, &admitted, "Semester 3").is_err());
+        let notebook =
+            admit_library_notebook(&roots, &admitted, "Semester 3/Thermodynamik").unwrap();
+        assert!(crate::workspace::ensure_allowed(&roots, &notebook).is_ok());
+        assert!(crate::workspace::ensure_allowed(&roots, admitted_text).is_err());
     }
 
     fn library() -> tempfile::TempDir {
