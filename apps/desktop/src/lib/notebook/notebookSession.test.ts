@@ -16,7 +16,7 @@ const ipc = vi.hoisted(() => ({
   open: vi.fn(), page: vi.fn(), focus: vi.fn(), commit: vi.fn(), history: vi.fn(), structure: vi.fn(),
   move: vi.fn(), add: vi.fn(), close: vi.fn(), reorder: vi.fn(), presets: vi.fn(),
   prepareReaction: vi.fn(), applyReaction: vi.fn(),
-  insertProposal: vi.fn(),
+  insertProposal: vi.fn(), restore: vi.fn(), discard: vi.fn(),
 }));
 vi.mock("../ipc/helper", async original => ({ ...await original<typeof import("../ipc/helper")>(),
   helperInsertProposal: ipc.insertProposal,
@@ -35,7 +35,8 @@ vi.mock("../ipc/workspace", () => ({
   closeNotebookSession: ipc.close,
 }));
 vi.mock("../ipc/presets", () => ({ listTypstPresets: ipc.presets }));
-vi.mock("../ipc/recovery", () => ({ listRecoveryCandidates: async () => [] }));
+vi.mock("../ipc/recovery", () => ({ listRecoveryCandidates: async () => [],
+  restoreRecoveryCandidate: ipc.restore, discardRecoveryCandidate: ipc.discard }));
 vi.mock("../library/cover", () => ({ notebookCover: async () => null }));
 vi.mock("../pdf/document", () => ({ releasePdfDocuments: async () => {} }));
 
@@ -753,5 +754,26 @@ describe("history that Rust has run out of", () => {
     await session.persist();
     expect(ipc.history).toHaveBeenCalledTimes(historyCalls);
     expect(session.transactionFailed).toBe(false);
+  });
+
+  it.each(["discard", "restore"] as const)("resumes saving after the user resolves a recovery limit by %s", async action => {
+    const { session } = workspace();
+    ipc.commit.mockRejectedValueOnce({ code: "recovery_limit", details: "recovered work must be handled first" });
+    session.queueCommit("Edit A");
+    expect(await session.persist()).toBe(false);
+    expect(session.transactionFailed).toBe(true);
+
+    ipc.discard.mockResolvedValue(undefined);
+    ipc.restore.mockResolvedValue(result(snapshot()));
+    if (action === "discard") await session.discardRecovery("copy.json");
+    else await session.restoreRecovery("copy.json");
+    await session.persist();
+    expect(session.transactionFailed).toBe(false);
+    if (action === "discard") expect(ipc.commit).toHaveBeenCalledTimes(2);
+
+    const commits = ipc.commit.mock.calls.length;
+    session.queueCommit("Edit B");
+    expect(await session.persist()).toBe(true);
+    expect(ipc.commit).toHaveBeenCalledTimes(commits + 1);
   });
 });

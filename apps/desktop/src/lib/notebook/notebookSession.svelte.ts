@@ -220,6 +220,10 @@ export function createSession(env: SessionEnvironment) {
 
   let transactionFailed = $state(false);
 
+  /// Set while saving is blocked only by unresolved recovered work. Resolving it resumes saving
+  /// and retries the refused local edit, if there was one.
+  let recoveryBlock: { retry?: () => void } | null = null;
+
   let transactionQueue: Promise<void> = Promise.resolve();
 
   let typstCommitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -386,6 +390,7 @@ export function createSession(env: SessionEnvironment) {
       clearNotebookCaches();
       root = nextRoot;
       transactionFailed = false;
+      recoveryBlock = null;
       conflictDetail = null;
       notebookUndoOrder = [];
       notebookRedoOrder = [];
@@ -948,6 +953,7 @@ export function createSession(env: SessionEnvironment) {
           status = notice("workspace.onPage", { "label": label, "number": number });
         } catch (error) {
           reportCommitFailure(notice("workspace.onPage", { "label": label, "number": number }), error);
+          if (recoveryBlock) recoveryBlock.retry = () => commitNeighborInk(pageId, neighborStrokes[pageId] ?? strokes, label);
         } finally {
           if (!transactionFailed && !committer?.pending()) {
             pendingNeighborPages = new Set(
@@ -1311,6 +1317,11 @@ export function createSession(env: SessionEnvironment) {
         applySnapshot(result.snapshot);
         canUndo = result.canUndo;
         canRedo = result.canRedo;
+        // The restored state replaces the refused edit, so saving resumes without a retry.
+        if (recoveryBlock) {
+          recoveryBlock = null;
+          transactionFailed = false;
+        }
         const reference = result.snapshot.page.calculation;
         if (reference) {
           notebookUndoOrder = notebookUndoOrder.filter(action => action.kind !== "calculation" || action.calculationId !== reference.id);
@@ -1339,6 +1350,12 @@ export function createSession(env: SessionEnvironment) {
       );
       recoveryOpen = recoveryCandidates.length > 0;
       status = notice("workspace.discardedTheRecoveredCopy");
+      const block = recoveryBlock;
+      if (block) {
+        recoveryBlock = null;
+        transactionFailed = false;
+        block.retry?.();
+      }
     } catch (error) {
       status = notice("workspace.couldNotDiscardTheRecoveredCopy", { "value1": env.message(error) });
     } finally {
@@ -2063,6 +2080,7 @@ export function createSession(env: SessionEnvironment) {
           status = notice("workspace.savedRevision", { "label": label, "revision": revision });
         } catch (error) {
           reportCommitFailure(label, error);
+          if (recoveryBlock) recoveryBlock.retry = () => queueCommit(label);
         }
       })
       .finally(() => {
@@ -2076,6 +2094,7 @@ export function createSession(env: SessionEnvironment) {
     transactionFailed = true;
     const detail = env.message(error);
     const code = notebookFailureCode(error);
+    recoveryBlock = code === "recovery_limit" ? {} : null;
     if (code === "external_change" || code === "revision_conflict") {
       conflictDetail = detail;
       status = notice("workspace.wasNotSavedTheNotebookChangedOutside", { "label": label });
@@ -2704,6 +2723,7 @@ export function createSession(env: SessionEnvironment) {
         canRedo = false;
       }
       transactionFailed = false;
+      recoveryBlock = null;
       if (env.collectMetrics) reopenMs = performance.now() - startedAt;
       pageOpen = true;
       status = notice("workspace.reopenedSavedRevision", { "revision": revision });
