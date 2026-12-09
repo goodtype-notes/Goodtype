@@ -1424,7 +1424,7 @@
   let destroyed = false;
   const windowClose = createWindowCloseHandler({
     saveSettings: flushSettings,
-    saveNotebook: session.persist,
+    saveNotebook: session.persistForClose,
     rememberPage: async () => {
       if (session.notebookChosen && session.root) {
         await recordNotebookPage(session.root, session.activePageId).catch(() => {});
@@ -1432,6 +1432,8 @@
     },
     destroy: async () => { await getCurrentWindow().destroy(); },
     failed: error => { session.status = notice("workspace.theNotebookIsSafeButTheWindow", { value1: message(error) }); },
+    holdInput: session.holdPageInput,
+    unsaved: () => session.unsavedEdits,
   });
 
   onMount(() => {

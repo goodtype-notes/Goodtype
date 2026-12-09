@@ -2566,6 +2566,31 @@ export function createSession(env: SessionEnvironment) {
     return true;
   }
 
+  /** True when an edit finished after the last flush is not yet confirmed by Rust. */
+  function unsavedEdits() {
+    return inkPending || typstDirty || pendingTransactions > 0 ||
+      [...neighborCommitters.values()].some((committer) => committer.pending());
+  }
+
+  /** Close's final save: repeat while an edit that finished during the save is still unsaved. */
+  async function persistForClose(): Promise<boolean> {
+    do {
+      if (!(await persist())) return false;
+    } while (unsavedEdits());
+    return true;
+  }
+
+  /** Lock page input until the returned release runs; a close holds it through teardown. */
+  function holdPageInput() {
+    replacingPageCount += 1;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      replacingPageCount -= 1;
+    };
+  }
+
   async function exportPdf(choice: ExportChoice = { scope: "notebook", pages: "", include: INCLUDE_EVERYTHING, splitCalculationsA4: false }) {
     if (env.calculationRunning?.()) {
       status = notice("calculation.exportRunning");
@@ -2687,9 +2712,17 @@ export function createSession(env: SessionEnvironment) {
         : notice("workspace.closedNotebookTabButTheRestoredTab");
       return;
     }
-    if (env.tauriAvailable && !(await persist())) return;
+    // The close owns the page from here: input stays locked through the final save, the cover
+    // and the switch, so no stroke can finish into a state that is about to be torn down.
+    const release = holdPageInput();
+    try { await closeActiveNotebookTab(tabRoot, closed); } finally { release(); }
+  }
+
+  async function closeActiveNotebookTab(tabRoot: string, closed: ReturnType<typeof closedTab>) {
+    if (env.tauriAvailable && !(await persistForClose())) return;
     if (env.tauriAvailable) await recordNotebookPage(root, activePageId).catch(() => {});
     await writeCover();
+    if (env.tauriAvailable && unsavedEdits() && !(await persistForClose())) return;
 
     const previousTabs = openTabs;
     openTabs = closed.tabs;
@@ -2854,6 +2887,8 @@ export function createSession(env: SessionEnvironment) {
     routeHistory,
     scrollToPage,
     persist,
+    persistForClose,
+    holdPageInput,
     changeBackground,
     paperBefore,
     exportPdf,
@@ -2911,6 +2946,7 @@ export function createSession(env: SessionEnvironment) {
     get canUndo() { return undoAvailable(); },
     get canRedo() { return redoAvailable(); },
     get pendingTransactions() { return pendingTransactions; },
+    get unsavedEdits() { return unsavedEdits(); },
     get transactionFailed() { return transactionFailed; },
     get inkPending() { return inkPending; },
     get typstDirty() { return typstDirty; },

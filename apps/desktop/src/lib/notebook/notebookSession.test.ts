@@ -875,4 +875,19 @@ describe("page input around a failed save and a close", () => {
     expect(session.pageInputLocked).toBe(false);
   });
 
+  it("locks input and saves a stroke finished while the active tab closes", async () => {
+    const { session } = workspace();
+    const cover = deferred<null>();
+    session.openTabs = [...session.openTabs, { root: "next", title: "Next" }];
+    ipc.cover.mockReturnValueOnce(cover.promise);
+    const closing = session.closeNotebookTab("old");
+    await vi.waitFor(() => expect(ipc.cover).toHaveBeenCalled());
+    expect(session.pageInputLocked).toBe(true);
+    session.addStroke({ ...stroke, id: "late" });
+    cover.resolve(null);
+    await closing;
+    const saved = ipc.commit.mock.calls.map(([, value]) => (value as NotebookSnapshot).inkLayers
+      .flatMap(layer => layer.strokes.map(({ id }) => id))).flat();
+    expect(saved).toContain("late");
+  });
 });
