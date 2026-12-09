@@ -80,6 +80,18 @@ fn content_package(
     system.obtain(spec)
 }
 
+/// The only way this crate compiles Typst. comemo keeps every memoized result (modules, layouts,
+/// decoded images) until evicted and nothing in Typst evicts, so each compile ages the cache and
+/// drops what the last 10 compiles did not use, as the Typst CLI watcher does. The output is the
+/// same; only cache hits change.
+pub(crate) fn compile_paged(
+    world: &dyn World,
+) -> typst::diag::Warned<typst::diag::SourceResult<PagedDocument>> {
+    let compiled = typst::compile::<PagedDocument>(world);
+    typst::comemo::evict(10);
+    compiled
+}
+
 /// Compile a single wrapped block source in-process and render its first page to SVG.
 pub(crate) fn compile_block(
     root: &Path,
@@ -92,7 +104,7 @@ pub(crate) fn compile_block(
     let mut world = BlockWorld::for_main("main.typ", wrapper, root.to_path_buf(), false)
         .with_packages(packages);
     world.grant(files);
-    let compiled = typst::compile::<PagedDocument>(&world);
+    let compiled = compile_paged(&world);
 
     let mut diagnostics: Vec<Diagnostic> = compiled
         .warnings
@@ -184,7 +196,7 @@ pub(crate) fn export_document(
         world.insert_binary(&name, bytes);
     }
 
-    let compiled = typst::compile::<PagedDocument>(&world);
+    let compiled = compile_paged(&world);
     let document = compiled
         .output
         .map_err(|errors| diagnostic_messages(&errors))?;
@@ -417,7 +429,7 @@ pub(crate) fn binds_preset_function(
     )
     .with_packages(packages);
     world.grant(files);
-    let errors = typst::compile::<PagedDocument>(&world).output.err()?;
+    let errors = compile_paged(&world).output.err()?;
     errors.iter().find_map(|error| {
         let message = error.message.as_str();
         let found = &message[message.find(PROBE_MARKER)? + PROBE_MARKER.len()..];

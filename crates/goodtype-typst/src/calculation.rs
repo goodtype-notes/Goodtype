@@ -722,7 +722,7 @@ fn measure_with_image_limit(
     for (name, bytes) in &prepared.files {
         world.insert_binary(name, bytes.clone());
     }
-    let compiled = typst::compile::<PagedDocument>(&world)
+    let compiled = crate::embedded::compile_paged(&world)
         .output
         .map_err(|errors| diagnostic_messages(&errors))?;
     let cells = prepared.sources.len();
@@ -985,7 +985,7 @@ mod tests {
         for (name, bytes) in files {
             world.insert_binary(&name, bytes);
         }
-        let compiled = typst::compile::<PagedDocument>(&world);
+        let compiled = crate::embedded::compile_paged(&world);
         compiled
             .output
             .unwrap_or_else(|errors| panic!("{}", diagnostic_messages(&errors)))

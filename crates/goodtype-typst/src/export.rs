@@ -2822,7 +2822,7 @@ mod tests {
         for (name, bytes) in files {
             world.insert_binary(&name, bytes);
         }
-        let document = typst::compile::<typst_layout::PagedDocument>(&world)
+        let document = crate::embedded::compile_paged(&world)
             .output
             .unwrap_or_else(|errors| panic!("{}", crate::embedded::diagnostic_messages(&errors)));
         let pages_out = document.pages();
