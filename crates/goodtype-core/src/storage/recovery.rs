@@ -945,7 +945,9 @@ pub fn restore_recovery_candidate(
         ),
     )?;
     history.advance(current, &restored);
-    discard_recovery_candidate(&root, file_name)?;
+    // The restore is committed. A candidate that cannot be removed now stays listed to discard
+    // later; restoring it again only writes the same content as a newer revision.
+    let _ = discard_recovery_candidate(&root, file_name);
     Ok(history_result(restored.snapshot, history))
 }
 

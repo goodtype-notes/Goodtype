@@ -613,3 +613,47 @@ fn calculation_writes_refuse_an_outside_edit_made_after_their_load() {
         assert_eq!(fs::read(&source).unwrap(), expected, "{name}");
     }
 }
+
+/// Removing the recovery intent can fail after the revision is published, for instance while
+/// another process holds the file open without delete sharing. The revision is committed, so the
+/// save reports success and records its undo step; the leftover intent resolves as committed
+/// once the file can be removed, and the session keeps saving.
+#[test]
+fn a_failed_intent_cleanup_after_publication_still_acknowledges_the_save() {
+    use std::{cell::RefCell, rc::Rc};
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("notebook");
+    create_notebook(&root, &snapshot()).unwrap();
+    let mut history = NotebookHistory::default();
+    let mut changed = observe_notebook(&root, &mut history).unwrap();
+    changed.page.objects[1].fields_mut().x = 144.0;
+
+    let intent = root.join(layout::PENDING_TRANSACTION);
+    let held = Rc::new(RefCell::new(None));
+    let hook = (intent.clone(), held.clone());
+    let guard = Hooked::set(move |stage| {
+        if stage == format!("published:{}", layout::MANIFEST) {
+            let (intent, held) = &hook;
+            *held.borrow_mut() = Some(fs::read(intent).unwrap());
+            fs::remove_file(intent).unwrap();
+            // A directory in its place makes the removal fail on every platform.
+            fs::create_dir(intent).unwrap();
+        }
+        Ok(())
+    });
+    let committed = commit_notebook(&root, &mut history, changed).unwrap();
+    drop(guard);
+    assert_eq!(committed.snapshot.page.revision, 2);
+    assert!(committed.can_undo);
+
+    // The lock clears and leaves the intent behind.
+    fs::remove_dir(&intent).unwrap();
+    fs::write(&intent, held.borrow().as_ref().unwrap()).unwrap();
+    let mut next = committed.snapshot.clone();
+    next.page.objects[1].fields_mut().x = 200.0;
+    let next = commit_notebook(&root, &mut history, next).unwrap();
+    assert_eq!(next.snapshot.page.revision, 3);
+    assert!(!intent.exists());
+    let undone = undo_notebook(&root, &mut history).unwrap();
+    assert_eq!(undone.snapshot.page.objects[1].fields().x, 144.0);
+}

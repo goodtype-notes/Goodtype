@@ -527,7 +527,9 @@ fn commit_transaction(
             ..WriteOptions::default()
         },
     )?;
-    remove_pending_transaction(root)?;
+    // The revision is published, so the save has succeeded. An intent that cannot be removed now
+    // (another process holding it open) resolves as committed on the next open or save.
+    let _ = remove_pending_transaction(root);
     reach("intent-removed")?;
     Ok(Committed {
         fingerprint,
