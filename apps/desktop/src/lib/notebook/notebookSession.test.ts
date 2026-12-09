@@ -4,6 +4,7 @@ import { blankNotebookSnapshot } from "./newNotebook";
 import { DEFAULT_SETTINGS } from "../settings";
 import { notice } from "../i18n";
 import type { NotebookSnapshot } from "../ipc/types";
+import type { Proposal } from "../ipc/helper";
 import type { Stroke } from "../model";
 import type { ShapeView } from "./pageView";
 import { TakenShapes } from "./InkSurface.svelte";
@@ -12,6 +13,10 @@ const ipc = vi.hoisted(() => ({
   open: vi.fn(), page: vi.fn(), focus: vi.fn(), commit: vi.fn(), history: vi.fn(), structure: vi.fn(),
   move: vi.fn(), add: vi.fn(), close: vi.fn(), reorder: vi.fn(), presets: vi.fn(),
   prepareReaction: vi.fn(), applyReaction: vi.fn(),
+  insertProposal: vi.fn(),
+}));
+vi.mock("../ipc/helper", async original => ({ ...await original<typeof import("../ipc/helper")>(),
+  helperInsertProposal: ipc.insertProposal,
 }));
 vi.mock("../ipc/notebook", async original => ({ ...await original<typeof import("../ipc/notebook")>(),
   openNotebook: ipc.open, openPage: ipc.page, focusPage: ipc.focus, commitNotebook: ipc.commit,
@@ -312,6 +317,83 @@ describe("notebook session coordination", () => {
     await session.routeHistory("redo_notebook", "Redo"); await session.persist();
     expect(ipc.history).toHaveBeenLastCalledWith("new", "redo_notebook", "page-002");
     expect(session.transactionFailed).toBe(false);
+  });
+
+  it("undoes neighboring ink before older notebook edits and clears notebook redo", async () => {
+    const { session } = workspace();
+    session.queueCommit("Edit A");
+    await session.persist();
+    await session.activatePage("page-003");
+    session.queueCommit("Edit C");
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    await session.activatePage("page-001");
+    expect(session.canRedo).toBe(true);
+
+    const first = [{ id: "a", points: [] } as unknown as Stroke];
+    session.commitNeighborInk("page-002", first, "Ink");
+    session.commitNeighborInk("page-002", [...first, { id: "b", points: [] } as unknown as Stroke], "Ink");
+    await session.persist();
+    expect(ipc.commit).toHaveBeenCalledTimes(3);
+    expect(ipc.commit.mock.lastCall?.[1].inkLayers[0].strokes).toHaveLength(2);
+    expect(session.canRedo).toBe(false);
+
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(ipc.history).toHaveBeenLastCalledWith("old", "undo_notebook", "page-002");
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(ipc.history).toHaveBeenLastCalledWith("old", "undo_notebook", "page-001");
+  });
+
+  it("preserves active-page undo and redo availability after neighboring ink saves", async () => {
+    const { session, env } = workspace();
+    env.settings.undoScope = "page";
+    await session.activatePage("page-003");
+    ipc.focus.mockResolvedValueOnce({ ...result(snapshot()), canRedo: true });
+    await session.activatePage("page-001");
+    expect(session.canUndo).toBe(false);
+    expect(session.canRedo).toBe(true);
+
+    session.commitNeighborInk("page-002", [{ id: "a", points: [] } as unknown as Stroke], "Ink");
+    await session.persist();
+    expect(session.canUndo).toBe(false);
+    expect(session.canRedo).toBe(true);
+    await session.routeHistory("redo_notebook", "Redo");
+    await session.persist();
+    expect(ipc.history).toHaveBeenLastCalledWith("old", "redo_notebook", "page-001");
+  });
+
+  it("enables notebook Undo for neighboring ink with no prior history", async () => {
+    const { session } = workspace();
+    expect(session.canUndo).toBe(false);
+    session.commitNeighborInk("page-002", [{ id: "ink", points: [] } as unknown as Stroke], "Ink");
+    await session.persist();
+    expect(session.canUndo).toBe(true);
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(ipc.history).toHaveBeenLastCalledWith("old", "undo_notebook", "page-002");
+  });
+
+  it.each(["page", "notebook"] as const)("keeps %s-scope undo flags correct after a neighboring helper proposal", async undoScope => {
+    const { session, env } = workspace();
+    env.settings.undoScope = undoScope;
+    await session.activatePage("page-003");
+    ipc.focus.mockResolvedValueOnce({ ...result(snapshot()), canRedo: true });
+    await session.activatePage("page-001");
+    const proposal: Proposal = {
+      id: "proposal", sessionId: "helper", root: "old", pageId: "page-002", version: 1,
+      anchor: { x: 0, y: 0, width: 0, height: 0 }, status: "pending", text: null,
+      changed: [], summary: "", assumptions: [], edit: true, items: [],
+    };
+    ipc.insertProposal.mockResolvedValue({ ...result(snapshot(proposal.pageId)), canUndo: true });
+
+    await session.insertHelperProposal(proposal);
+
+    expect(ipc.insertProposal).toHaveBeenCalledWith("old", "page-002", "proposal", 1);
+    expect(session.activePageId).toBe("page-001");
+    expect(session.canUndo).toBe(undoScope === "notebook");
+    expect(session.canRedo).toBe(undoScope === "page");
   });
 
   it("keeps newer neighbor ink visible while an older save is in flight", async () => {

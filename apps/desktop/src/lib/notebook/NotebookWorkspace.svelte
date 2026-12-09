@@ -444,9 +444,15 @@
   const entries = (surface: ContributionEntry["command"]["surface"]) =>
     contributions.filter(addon => addon.enabled).flatMap(addon =>
       addon.commands.filter(command => command.surface === surface).map(command => ({ addon, command })));
+  let addonCommandRequest = 0;
   const loadAddonCommands = () => {
-    void addonSelectionCommands().then(found => (addonCommands = found)).catch(() => (addonCommands = []));
-    void addonContributions().then(found => (contributions = found)).catch(() => (contributions = []));
+    const request = ++addonCommandRequest;
+    void addonSelectionCommands().then(found => {
+      if (request === addonCommandRequest) addonCommands = found;
+    }).catch(() => { /* Keep the last successful list. */ });
+    void addonContributions().then(found => {
+      if (request === addonCommandRequest) contributions = found;
+    }).catch(() => { /* Keep the last successful list. */ });
   };
   let zoom = $state(1);
   let tool = $state<InkTool>("pen");

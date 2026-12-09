@@ -1,0 +1,36 @@
+import { expect, it, vi } from "vitest";
+import workspace from "./NotebookWorkspace.svelte?raw";
+
+it("keeps the latest successful addon lists through stale replies and failed refreshes", async () => {
+  const selectionCommands = vi.fn();
+  const contributions = vi.fn();
+  let finishOldRequest!: () => void;
+  const oldRequest = new Promise<void>(resolve => { finishOldRequest = resolve; });
+  selectionCommands.mockReturnValueOnce(oldRequest.then(() => ["old command"])).mockResolvedValueOnce(["new command"]);
+  contributions.mockReturnValueOnce(oldRequest.then(() => ["old contribution"])).mockResolvedValueOnce(["new contribution"]);
+
+  // The node test environment cannot mount a reactive workspace. Run its actual refresh
+  // callback with local state and controlled IPC replies.
+  const loader = workspace.match(/(?:  let addonCommandRequest[^\n]*\n)?  const loadAddonCommands[\s\S]*?(?=  let zoom =)/)![0];
+  const { loadAddonCommands, lists } = new Function("addonSelectionCommands", "addonContributions", `
+    let addonCommands = [], contributions = [];
+    ${loader}
+    return { loadAddonCommands, lists: () => [addonCommands, contributions] };
+  `)(selectionCommands, contributions);
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
+  loadAddonCommands();
+  loadAddonCommands();
+  await flush();
+  expect(lists()).toEqual([["new command"], ["new contribution"]]);
+  finishOldRequest();
+  await flush();
+  const afterStaleReplies = lists();
+
+  selectionCommands.mockRejectedValueOnce(new Error("IPC unavailable"));
+  contributions.mockRejectedValueOnce(new Error("IPC unavailable"));
+  loadAddonCommands();
+  await flush();
+  expect.soft(afterStaleReplies).toEqual([["new command"], ["new contribution"]]);
+  expect(lists()).toEqual([["new command"], ["new contribution"]]);
+});

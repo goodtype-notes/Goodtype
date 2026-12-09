@@ -1653,7 +1653,9 @@ export function createSession(env: SessionEnvironment) {
             if (activePageId === pageId) applySnapshot(result.snapshot);
             else replacePageSnapshot(pageId, result.snapshot);
             if (activePageId === pageId) revision = result.snapshot.page.revision;
-            canUndo = result.canUndo; canRedo = result.canRedo;
+            if (pageId === activePageId || env.settings.undoScope === "notebook") {
+              canUndo = result.canUndo; canRedo = result.canRedo;
+            }
             recordNotebookAction(pageId); editGeneration += 1;
           } catch(error) { failure = error; }
         }).finally(() => { pendingTransactions -= 1; replacingPageCount -= 1; });
@@ -2137,8 +2139,10 @@ export function createSession(env: SessionEnvironment) {
     notebookUndoOrder.push({ kind: "page", pageId });
     if (notebookUndoOrder.length > 200) notebookUndoOrder.shift();
     notebookRedoOrder = [];
-    canUndo = true;
-    canRedo = false;
+    if (pageId === activePageId || env.settings.undoScope === "notebook") {
+      canUndo = true;
+      canRedo = false;
+    }
     queueMicrotask(() => scheduleAddonReactions(pageId));
   }
 
