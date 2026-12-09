@@ -4,13 +4,13 @@ import type { SharePayload } from "../ipc/helper";
 it("adds complete page ranges without partial updates, duplicate counts or exceeding the cap", () => {
   const pages = Array.from({ length: 20 }, (_, i) => ({ id: `p${i + 1}`, number: i + 1, calculation: i === 18, unavailable: i === 19 }));
   const selected = ["p1"];
-  expect(attachmentRange("1-3", pages, selected)).toEqual(["p1", "p2", "p3"]);
-  expect(attachmentRange("12–15", pages, [])).toEqual(["p12", "p13", "p14", "p15"]);
+  expect(attachmentRange("1-3", pages, selected, 8)).toEqual(["p1", "p2", "p3"]);
+  expect(attachmentRange("12–15", pages, [], 8)).toEqual(["p12", "p13", "p14", "p15"]);
   // Python pages attach like any page; they share their cells.
-  expect(attachmentRange("18-19", pages, [])).toEqual(["p18", "p19"]);
-  for (const range of ["0", "3-1", "1-9", "18-20", "21", "hello", "1e2"]) expect(attachmentRange(range, pages, selected)).toBeNull();
-  expect(attachmentRange("9", pages, pages.slice(0, 8).map(p => p.id))).toBeNull();
-  expect(attachmentRange("1", [{ ...pages[0], loading: true }], [])).toBeNull();
+  expect(attachmentRange("18-19", pages, [], 8)).toEqual(["p18", "p19"]);
+  for (const range of ["0", "3-1", "1-9", "18-20", "21", "hello", "1e2"]) expect(attachmentRange(range, pages, selected, 8)).toBeNull();
+  expect(attachmentRange("9", pages, pages.slice(0, 8).map(p => p.id), 8)).toBeNull();
+  expect(attachmentRange("1", [{ ...pages[0], loading: true }], [], 8)).toBeNull();
   expect(selected).toEqual(["p1"]);
 });
 it("splits mixed selections into exact stroke ids and non-ink object ids", () => {
@@ -79,4 +79,13 @@ it("preserves a zero-id region when capturing intent", async () => {
  selection.cropPt.width=90;
  expect(captured.selection?.cropPt.width).toBe(30);
  expect(captured.selection?.objectIds).toEqual([]);
+});
+
+it("honors configured limits for typed ranges and existing attachments", () => {
+  const pages = Array.from({ length: 13 }, (_, i) => ({ id: `p${i + 1}`, number: i + 1, calculation: false }));
+  expect(attachmentRange("1-12", pages, [], 12)).toEqual(pages.slice(0, 12).map(page => page.id));
+  expect(attachmentRange("1-13", pages, [], 12)).toBeNull();
+  expect(attachmentRange("1-4", pages, [], 3)).toBeNull();
+  expect(attachmentRange("1-3", pages, ["p4"], 3)).toBeNull();
+  expect(attachmentRange("1-3", pages, ["p1"], 3)).toEqual(["p1", "p2", "p3"]);
 });

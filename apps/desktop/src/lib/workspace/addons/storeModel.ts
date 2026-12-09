@@ -1,4 +1,18 @@
 import { addonText, type ManagedAddon } from "../../ipc/addons";
+import type { Translator } from "../../i18n";
+
+export function addonStatusText(addon: Pick<ManagedAddon, "status" | "expectedApi" | "foundApi" | "missingFeatures">, t: Translator, detail = false): string {
+  if (addon.status === "missing-features") {
+    if (addon.missingFeatures === "handoff-route-conflict") {
+      return t(detail ? "addons.manager.unavailable" : "handoff.routeConflict");
+    }
+    const feature = addon.missingFeatures || addon.foundApi;
+    return feature ? t("addons.manager.status.missing-features", { feature }) : t("addons.store.installProblem.missingFeatures");
+  }
+  return t(`addons.manager.status.${addon.status}`, {
+    expected: addon.expectedApi, found: addon.foundApi || t("addons.manager.unknownVersion"),
+  });
+}
 
 export function matchesAddon(addon: Pick<ManagedAddon, "name">, query: string, language: string) {
   return addonText(addon.name, language).toLocaleLowerCase(language).includes(query.trim().toLocaleLowerCase(language));

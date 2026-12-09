@@ -3,13 +3,14 @@ import { render } from "svelte/server";
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
-import { assistantNames, canSend, composerKey, codexProblem, withMcpServer } from "./codex";
+import { assistantNames, canSend, composerKey, codexProblem, pagesForPrompt, withMcpServer } from "./codex";
 import { helperCodexStatus, helperCodexRun, helperCodexStop, helperCodexClose, listenHelper, type CodexStatus, type CodexRunState } from "../ipc/helper";
 import { DEFAULT_SETTINGS } from "../settings";
 import { codexStatus } from "./state";
 import { renderMessage, setLanguage, translate } from "../i18n";
 import PageAttachments from "./PageAttachments.svelte";
 import CodexComposer from "./CodexComposer.svelte";
+import CodexWorkspace from "./CodexWorkspace.svelte";
 import CodexRunPanel from "./CodexRunPanel.svelte";
 import CodexSettings from "./CodexSettings.svelte";
 import SelectionActions from "../notebook/SelectionActions.svelte";
@@ -32,10 +33,35 @@ describe("Codex composer", () => {
     expect(canSend("  ")).toBe(false); expect(canSend("x".repeat(4000))).toBe(true);
     expect(canSend("x".repeat(4001))).toBe(false); expect(canSend("hello", true)).toBe(false);
   });
-  it("discloses provider, account, experiment, attachments and all input controls without autofocus", () => {
+  it("discloses experimental limits and shows attachments and input controls without autofocus", () => {
     const html = render(CodexComposer, { props: { status, count: 2, async onSend() { return true; }, onClose() {} } }).body;
-    for (const text of ["Codex sends this to OpenAI with your account.", "Experimental", "not fully sandboxed", "2 selected items attached", "Model M", "Web search", 'maxlength="4000"', "packages.typst.org", "not your notebook content"]) expect(html).toContain(text);
+    for (const text of ["Experimental", "not fully sandboxed", "2 selected items attached", "Model M", "Web search", 'maxlength="4000"', "packages.typst.org", "not your notebook content"]) expect(html).toContain(text);
     expect(html).not.toContain("autofocus");
+  });
+  it.each([
+    ["en", "Goodtype hands your attachments to Claude Code (self-reported name), which may send them to its provider."],
+    ["de", "Goodtype übergibt deine Anhänge an Claude Code (selbst angegebener Name), das sie an seinen Anbieter senden kann."],
+  ] as const)("shows only the attachment handoff in the workspace footnote (%s)", (language, handoff) => {
+    setLanguage(language);
+    const html = render(CodexWorkspace, { props: {
+      status: { ...status, assistant: "claude" },
+      defaults: DEFAULT_SETTINGS.aiHelper,
+      share: { root: "notebook", pageId: "p", objectIds: [], strokeIds: [], cropPt: { x: 0, y: 0, width: 0, height: 0 }, sessionIds: null },
+      session: { root: "notebook", activePageId: "p", editGeneration: 0, persist: async () => true },
+      onHide() {},
+      onClose() {},
+    } }).body;
+    expect(html).not.toContain("Anthropic");
+    expect(html).toContain(handoff);
+  });
+  it.each([
+    ["en", "Goodtype hands your prompt to Codex (self-reported name), which may send it to its provider."],
+    ["de", "Goodtype übergibt deine Anfrage an Codex (selbst angegebener Name), das sie an seinen Anbieter senden kann."],
+  ] as const)("shows only the prompt handoff in the composer details (%s)", (language, handoff) => {
+    setLanguage(language);
+    const html = render(CodexComposer, { props: { status, count: 2, onSend: async () => true, onClose() {} } }).body;
+    expect(html).not.toContain("OpenAI");
+    expect(html).toContain(handoff);
   });
   it("shows the selection action only when provided", () => {
     const props = { subject: "ink" as const, left: 0, top: 0, ready: true };
@@ -147,8 +173,9 @@ it("maps every request-context refusal to translated actionable copy", () => {
 
 it("collapses eight attachments to two chips and keeps all picker entries", () => {
   const pages = Array.from({ length: 10 }, (_, i) => ({ id: `page-${i}`, number: i + 1, title: `Title ${i}`, calculation: i === 9 }));
-  const html = render(PageAttachments, { props: { pages, selected: pages.slice(0, 8).map(page => page.id), currentPageId: "page-0", onToggle() {} } }).body;
+  const html = render(PageAttachments, { props: { pages, pageLimit: 12, selected: pages.slice(0, 8).map(page => page.id), currentPageId: "page-0", onToggle() {} } }).body;
   expect(html).toContain("6 more pages");
+  expect(html).toContain("8 of 12 pages selected");
   expect(html).toContain('class="page-chip more');
   expect(html).not.toContain("<small>Notebook page</small>");
   expect(html.match(/<span class="page-chip/g)).toHaveLength(2);
@@ -194,14 +221,14 @@ describe("Claude Code as the in-app assistant", () => {
   const claudeSettings = { ...DEFAULT_SETTINGS, aiHelper: { ...DEFAULT_SETTINGS.aiHelper, assistant: "claude" as const, claudeModel: "sonnet" } };
   beforeEach(() => { setLanguage("en"); codexStatus.set(claudeStatus); });
 
-  it("names the assistant and vendor in problems and disclosures", () => {
+  it("uses the selected assistant in the composer and connection problems", () => {
     expect(assistantNames("claude")).toEqual({ assistant: "Claude Code", vendor: "Anthropic" });
     expect(assistantNames("codex")).toEqual({ assistant: "Codex", vendor: "OpenAI" });
     const text = renderMessage(codexProblem({ code: "provider_unreachable", params: {} }), translate);
     expect(text).toContain("Claude Code could not reach Anthropic");
     const html = render(CodexComposer, { props: { status: claudeStatus, count: 1, onSend: async () => true, onClose() {} } }).body;
     expect(html).toContain("Ask Claude Code about this selection");
-    expect(html).toContain("Claude Code sends this to Anthropic");
+    expect(html).toContain("Goodtype hands your prompt to Claude Code (self-reported name), which may send it to its provider.");
     expect(html).toContain(translate("codex.defaultModelClaude"));
     expect(html).not.toContain("Codex");
   });
@@ -231,4 +258,30 @@ describe("@page mentions", () => {
     expect(mentionedPages("(@p1) and @s.24", pages)).toEqual(["a", "c"]);
     expect(mentionedPages("mail me@12 or @99 or 12", pages)).toEqual([]);
   });
+});
+
+it.each([12, 3])("shows the configured attachment limit of %i from Rust", count => {
+  expect(renderMessage(codexProblem({ code: "attachment_limit", params: { count: String(count) } })))
+    .toBe(`Attach up to ${count} pages per request.`);
+});
+
+it("localizes the configured typed range limit", () => {
+  expect(translate("codex.invalidRange", { count: 12, lng: "en" }))
+    .toBe("Choose existing available pages, up to 12 per request.");
+  expect(translate("codex.invalidRange", { count: 3, lng: "de" }))
+    .toBe("Wähle vorhandene verfügbare Seiten, höchstens 3 pro Anfrage.");
+});
+
+it.each([12, 3])("refuses a send when page mentions exceed the configured limit of %i", limit => {
+  const pages = Array.from({ length: limit + 1 }, (_, i) => ({ id: `p${i + 1}`, number: i + 1 }));
+  const selected = ["p1"];
+  const prompt = pages.slice(0, limit).map(page => `@${page.number}`).join(" ");
+  expect(pagesForPrompt(prompt, pages, selected, limit)).toEqual(pages.slice(0, limit).map(page => page.id));
+  expect(pagesForPrompt(`${prompt} @${limit + 1}`, pages, selected, limit)).toBeNull();
+  expect(selected).toEqual(["p1"]);
+});
+
+it("reports an invalid request usage override without treating it as a crash", () => {
+  expect(codexProblem({ code: "invalid_usage_override", params: {} }))
+    .toMatchObject({ key: "codex.invalid_usage_override" });
 });

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorReason } from "../../ipc/errors";
   import { developerMode } from "../../settings";
   import HandoffSettings from "./HandoffSettings.svelte";
   import { onMount, tick } from "svelte";
@@ -18,7 +19,7 @@
   import AddonSettings from "./AddonSettings.svelte";
   import AddonPreview from "./AddonPreview.svelte";
   import ReadmeView from "./ReadmeView.svelte";
-  import { addonAction, downloadPercent, matchesAddon } from "./storeModel";
+  import { addonAction, downloadPercent, matchesAddon, addonStatusText } from "./storeModel";
 
   let { onClose, onUpdateApp, beta = false }: { onClose: () => void; onUpdateApp: () => void; beta?: boolean } = $props();
   let contributions = $state.raw<AddonContribution[]>([]);
@@ -197,7 +198,7 @@
     errors[addon.id] = undefined;
     try { await action(); }
     catch (error) {
-      const reason = String(error);
+      const reason = errorReason(error);
       const minimum = reason.match(/needs-newer-goodtype:([0-9.]*)$/)?.[1];
       errors[addon.id] = reason.includes("handoff-route-conflict") ? {key:"handoff.routeConflict",retry} : reason.startsWith("missing-addon-features:")
         ? { key: "addons.manager.status.missing-features", feature: reason.slice("missing-addon-features:".length), retry }
@@ -405,7 +406,7 @@
               {$t(active.activity === "installing" ? "addons.manager.activity.installing" : "addons.manager.activity.downloading")}
               {#if percent !== null}{$t("addons.store.percent", { value: formatNumber(percent, undefined, $displayLocale) })}{/if}
             {:else}
-              {$t(`addons.manager.status.${active.status}`, { expected: active.expectedApi, feature: active.foundApi ?? "", found: active.foundApi || $t("addons.manager.unknownVersion") })}
+              {addonStatusText(active, $t, true)}
             {/if}
           </p>
           {@render errorLine(active)}
@@ -528,7 +529,7 @@
                   <span class="tile-status installed">{@render icon(icons.check)}{$t("addons.store.installed")}</span>
                 {:else if addon.status !== "available"}
                   <span class="tile-status" class:warning={addon.status === "needs-reinstall" || addon.status === "incompatible-api" || addon.status === "missing-features"}>
-                    {$t(`addons.manager.status.${addon.status}`, { expected: addon.expectedApi, feature: addon.foundApi ?? "", found: addon.foundApi || $t("addons.manager.unknownVersion") })}
+                    {addonStatusText(addon, $t)}
                   </span>
                 {/if}
               </div>

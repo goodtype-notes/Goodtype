@@ -437,6 +437,10 @@
     const role = pointerRole(event, tool, pointerMapping);
     if (role === "ignore" || gesture) return;
     event.preventDefault();
+    if (role === "shape" && !onShapeFinalized) {
+      status = notice("workspace.shapesRequireActivePage");
+      return;
+    }
     if (immediateCanvas) fitCanvasToView(immediateCanvas);
 
     surface?.focus({ preventScroll: true });
@@ -618,7 +622,9 @@
         gesture.points.concat(lifted),
         calibration.smoothing,
       );
-      const heldShape = gesture.shapePreview && heldLineFollowing(gesture, gesture.shapePreview, lifted, event);
+      const heldShape = onInkShapeRecognized && gesture.shapePreview
+        ? heldLineFollowing(gesture, gesture.shapePreview, lifted, event)
+        : null;
       const points = quantizePoints(
         heldShape ? smoothed : straighten ? straightenStroke(smoothed) : smoothed,
       );
@@ -648,9 +654,11 @@
         endSnap: snappedEnd(gesture.snapTargets, lifted, event),
       };
       const draft = shapeDraft(finalGesture);
-      if (draft) {
+      if (!onShapeFinalized) {
+        status = notice("workspace.shapesRequireActivePage");
+      } else if (draft) {
         status = notice("workspace.added", { "kind": shapeMessage(draft.geometry.kind) });
-        onShapeFinalized?.(draft);
+        onShapeFinalized(draft);
       } else {
         status = notice("workspace.shapeWasTooSmallToAdd");
       }
@@ -1061,9 +1069,9 @@
 
   function armHoldPreview(active: Extract<Gesture, { kind: "draw" }>): void {
     clearHoldTimer();
-    if (!drawAndHoldShapes || active.strokeTool !== "pen") return;
+    if (!drawAndHoldShapes || !onInkShapeRecognized || active.strokeTool !== "pen") return;
     holdTimer = setTimeout(() => {
-      if (gesture !== active) return;
+      if (gesture !== active || !onInkShapeRecognized) return;
       // The same preference that squares a rectangle snaps a line, and by default neither
       // happens: what was drawn is what is kept.
       active.shapePreview = recognizeHeldShape(

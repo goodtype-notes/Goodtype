@@ -42,7 +42,7 @@
     canAddWidth = false,
     addingWidth = false,
     onAddWidth,
-    tag,
+    forSelection = false,
     matchPattern = false,
   }: {
     kind: "ink" | "eraser";
@@ -75,7 +75,7 @@
     /** Opens the stroke editor, attached to the add tile, for a new chip. */
     onAddWidth?: (tile: HTMLElement) => void;
     /** A short word naming what the pocket edits when it is not the held tool, e.g. "Selection". */
-    tag?: string;
+    forSelection?: boolean;
     /**
      * Count a chip as current only when its pattern matches too. Used for a selection, where a
      * solid stroke at a dashed chip's width must not light up that chip.
@@ -111,12 +111,12 @@
 
 <div
   class:horizontal
-  class:tagged={Boolean(tag)}
+  class:tagged={forSelection}
   class="pocket"
  
   role="group"
-  aria-label={tag ? $t("workspace.styleForThe", { "value1": tag.toLowerCase() }) : undefined}
-  title={tag ? $t("workspace.changesApplyToThe", { "value1": tag.toLowerCase() }) : undefined}
+  aria-label={forSelection ? $t("workspace.styleForSelection") : undefined}
+  title={forSelection ? $t("workspace.changesApplyToSelection") : undefined}
 >
   {#if kind === "ink"}
     <div class="grid widths" role="group" aria-label={$t("workspace.strokeSize")}>

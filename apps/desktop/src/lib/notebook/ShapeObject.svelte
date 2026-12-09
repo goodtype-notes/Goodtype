@@ -26,6 +26,7 @@
 
   import { nearbyPorts, type Port } from "./addonPorts";
   import type { PathEdit } from "../ipc/addons";
+  import { endGesture } from "./objectGestureEnd";
 
   type Gesture = {
     kind: "move" | "resize" | "anchor" | "rotate";
@@ -90,7 +91,7 @@
   } = $props();
 
   let preview = $state.raw(untrack(() => shape));
-  let gesture = $state<Gesture | null>(null);
+  let gesture = $state.raw<Gesture | null>(null);
   onDestroy(() => { if (gesture) onGhost?.("end", preview); });
   /// The end a dragged line handle has met, marked until the drag ends.
   let portRings = $state<Port[]>([]);
@@ -230,21 +231,20 @@
     if (!gesture || event.pointerId !== gesture.pointerId) return;
     const active = gesture;
     const moved = event.clientX !== active.clientX || event.clientY !== active.clientY || preview !== active.start;
-    if (moved && active.pathEdit) update(event);
+    if (event.type === "pointerup" && moved) update(event);
+    const result = endGesture(event.type, active.start, preview, (start, next) =>
+      start.x === next.x && start.y === next.y && start.rotation === next.rotation && start.scale === next.scale &&
+      (start.geometry === next.geometry || JSON.stringify(start.geometry) === JSON.stringify(next.geometry)));
+    preview = result.value;
     const port = portSnap;
     const end = endpoint(preview, active.anchor);
-    const changed = preview !== active.start;
     clearGesture();
+    if (result.kind === "revert") return;
+    // An endpoint can attach or detach without changing its page position.
     if (moved && active.pathEdit && end && (port || active.pathEdit.owned)) {
       active.pathEdit.apply({ kind: "endpoint", end: end.end,
         point: toPagePoint(preview, end.point), attach: port?.attach ?? null });
-    } else if (changed) onChange?.(preview);
-  }
-
-  function cancel(event: PointerEvent) {
-    if (!gesture || event.pointerId !== gesture.pointerId) return;
-    preview = gesture.start;
-    clearGesture();
+    } else if (result.kind === "commit") onChange?.(preview);
   }
 
   // A drag the shape never gets to end (undo, delete or a page change unmounts it) must not leave
@@ -254,9 +254,9 @@
   });
 
   function clearGesture() {
+    gesture = null;
     moveSnap?.end();
     onGhost?.("end", preview);
-    gesture = null;
     snapRing = null;
     portRings = [];
     portSnap = undefined;
@@ -379,7 +379,8 @@
       onpointerdown={(event) => begin(event, "move")}
       onpointermove={update}
       onpointerup={finish}
-      onpointercancel={cancel}
+      onpointercancel={finish}
+      onlostpointercapture={finish}
       ondblclick={(event) => {
         event.stopPropagation();
         onEditingChange?.(true);
@@ -429,7 +430,8 @@
           onpointerdown={(event) => begin(event, "rotate")}
           onpointermove={update}
           onpointerup={finish}
-          onpointercancel={cancel}
+          onpointercancel={finish}
+          onlostpointercapture={finish}
           onkeydown={objectKeydown}
         ></circle>
         <circle class="selection-dot rotate-dot control" cx={rotationHandle.x} cy={rotationHandle.y}></circle>
@@ -446,7 +448,8 @@
           onpointerdown={(event) => begin(event, "resize")}
           onpointermove={update}
           onpointerup={finish}
-          onpointercancel={cancel}
+          onpointercancel={finish}
+          onlostpointercapture={finish}
           onkeydown={objectKeydown}
         ></circle>
         <circle class="selection-dot control" cx={bounds.right} cy={bounds.bottom}></circle>
@@ -477,8 +480,8 @@
             onpointerdown={(event) => begin(event, "anchor", item.anchor)}
             onpointermove={update}
             onpointerup={finish}
-            onpointercancel={cancel}
-            onlostpointercapture={cancel}
+            onpointercancel={finish}
+            onlostpointercapture={finish}
             onkeydown={(event) => anchorKeydown(event, item.anchor)}
           >
             {#if endpointEdit && endpoint(preview, item.anchor)}

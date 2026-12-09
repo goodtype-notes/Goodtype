@@ -20,7 +20,7 @@ function workspace() {
     activeInkLayerId: "ink", activeInkLayerPath: "ink/page.ink", activePageId: "page-001",
     activeSnapshot: null, changeStrokes: vi.fn(), closeToolCard: vi.fn(), images: [], message: String,
     navigation: {}, nextReadingOrder: () => 0, nextVisualZIndex: () => 0, pageInputLocked: false,
-    queueCommit: vi.fn(), root: "notes", scheduleInkCommit: vi.fn(), selectedInk: [], selectedShapes: [],
+    queueCommit: vi.fn(), root: "notes", scheduleInkCommit: vi.fn(), selectedShapes: [],
     settings: DEFAULT_SETTINGS, shapes: [], status: "", strokes: [{ id: "original", points: [] } as unknown as Stroke],
     tauriAvailable: true, tool: "select", typstBlocks: [], zoom: 1,
     editContext() {
@@ -32,6 +32,18 @@ function workspace() {
   selection.selectedStrokeIds = ["original"];
   return { env, selection };
 }
+
+it("returns selected ink in paint order after replacing the selection", () => {
+  const { env, selection } = workspace();
+  const [stroke] = env.strokes;
+  const strokes = Array.from({ length: 5_000 }, (_, i) => ({ ...stroke, id: `stroke-${i}` }));
+  env.strokes = strokes;
+
+  for (const expected of [[], strokes.filter((_, i) => i % 50 === 0), strokes, []]) {
+    selection.selectedStrokeIds = expected.map(({ id }) => id).reverse();
+    expect(selection.selectedInk).toEqual(expected);
+  }
+});
 
 describe("selection asynchronous edits", () => {
   it("waits for clipboard confirmation before cutting and keeps originals on failure", async () => {
@@ -59,6 +71,26 @@ describe("selection asynchronous edits", () => {
     else env.strokes = env.strokes.map(stroke => ({ ...stroke, color: "#ff0000" }));
     confirmed.resolve(); await cut;
     expect(env.strokes).toHaveLength(1); expect(env.queueCommit).not.toHaveBeenCalled();
+  });
+
+  it("revokes the clipboard object URL when decoding fails", async () => {
+    const { env, selection } = workspace();
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { createObjectURL: () => "blob:paste", revokeObjectURL });
+    vi.stubGlobal("Element", class {});
+    vi.stubGlobal("Image", class {
+      onerror?: () => void;
+      set src(_url: string) { this.onerror?.(); }
+    });
+    const event = {
+      clipboardData: { files: [new Blob(["invalid"], { type: "image/png" })] },
+      preventDefault: vi.fn(),
+    } as unknown as ClipboardEvent;
+
+    await selection.handlePaste(event);
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith("blob:paste");
+    expect(env.images).toEqual([]);
+    expect(store).not.toHaveBeenCalled();
   });
 
   it.each(["root", "activePageId"] as const)("ignores a delayed image paste after %s changes", async field => {

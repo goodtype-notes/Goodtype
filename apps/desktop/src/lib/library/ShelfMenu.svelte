@@ -37,6 +37,7 @@
   } = $props();
 
   let menuElement = $state<HTMLElement>();
+  const trigger = $derived(menuElement?.parentElement ?? undefined);
   let opener: HTMLElement | null = null;
 
   onMount(() => {
@@ -74,9 +75,9 @@
   /// `relatedTarget` names where focus is going; when it is unknown, wait a frame and look.
   function handleFocusout(event: FocusEvent) {
     const next = event.relatedTarget;
-    if (next instanceof Node && menuElement?.contains(next)) return;
+    if (next instanceof Node && trigger?.contains(next)) return;
     requestAnimationFrame(() => {
-      if (menuElement && !menuElement.contains(document.activeElement)) onClose();
+      if (menuElement && !trigger?.contains(document.activeElement)) onClose();
     });
   }
 
@@ -89,7 +90,7 @@
 
 <div
   bind:this={menuElement}
-  use:dismissable={onClose}
+  use:dismissable={{ onClose, trigger }}
   use:floatInView={{ align: align === "left" ? "start" : "end" }}
   class="menu"
   class:left={align === "left"}

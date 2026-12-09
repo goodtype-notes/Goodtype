@@ -62,7 +62,6 @@ export type SelectionEnvironment = {
   readonly queueCommit: (label: UiText) => void;
   readonly root: string;
   readonly scheduleInkCommit: (label: UiText) => void;
-  readonly selectedInk: Stroke[];
   readonly selectedShapes: ShapeView[];
   readonly settings: AppSettings;
   shapes: ShapeView[];
@@ -79,9 +78,13 @@ export type SelectionEnvironment = {
 /** Instance-owned selection state and operations. Callers supply live values at the boundary. */
 export function createSelection(env: SelectionEnvironment) {
 
-  let selectedStrokeIds = $state<string[]>([]);
+  let selectedStrokeIds = $state.raw<string[]>([]);
 
-  let groupedStrokeIds = $state<string[]>([]);
+  let groupedStrokeIds = $state.raw<string[]>([]);
+  const selectedInk = $derived.by(() => {
+    const selectedIds = new Set(selectedStrokeIds);
+    return env.strokes.filter((stroke) => selectedIds.has(stroke.id));
+  });
 
   let selectedImageId = $state<string | null>(null);
 
@@ -498,7 +501,7 @@ export function createSelection(env: SelectionEnvironment) {
   }
 
   function restyleSelection(patch: StylePatch) {
-    const count = env.selectedInk.length + env.selectedShapes.length;
+    const count = selectedInk.length + env.selectedShapes.length;
     env.strokes = restyleStrokes(env.strokes, selectedStrokeIds, patch);
     const ids = new Set(env.selectedShapes.map(shape => shape.id));
     env.shapes = env.shapes.map(shape => {
@@ -1051,7 +1054,12 @@ export function createSelection(env: SelectionEnvironment) {
     }
     const context = env.editContext();
     const url = URL.createObjectURL(file);
-    const dimensions = await imageDimensions(url);
+    const dimensions = await imageDimensions(url).catch(() => {
+      URL.revokeObjectURL(url);
+      if (context.current()) env.status = notice("workspace.thePastedImageCouldNotBeDecoded");
+      return null;
+    });
+    if (!dimensions) return;
     const filename = `pasted-${crypto.randomUUID()}.${extensionForMime(file.type)}`;
 
     // Store the original once, here. Commits then reference the asset by path instead of
@@ -1421,6 +1429,7 @@ export function createSelection(env: SelectionEnvironment) {
     changeVisualOrder,
     changeReadingOrder,
     get selectedStrokeIds() { return selectedStrokeIds; },
+    get selectedInk() { return selectedInk; },
     set selectedStrokeIds(value: typeof selectedStrokeIds) { selectedStrokeIds = value; },
     get groupedStrokeIds() { return groupedStrokeIds; },
     set groupedStrokeIds(value: typeof groupedStrokeIds) { groupedStrokeIds = value; },

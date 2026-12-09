@@ -47,6 +47,8 @@ export type AddonPermission =
 
 type Release = { version: string; sizeBytes: number };
 
+export type InstallProblem = "missingFeatures" | "download" | "verify" | "probe" | "policy" | "unavailable";
+
 export type AddonApproval = {
   unsigned?: boolean; handoffFolder?: string | null; token: string; version: string; permissions: AddonPermission[] };
 
@@ -61,7 +63,7 @@ export type ManagedAddon = {
   needsNewerApp?: boolean;
   minGoodtype?: string | null;
   missingFeatures?: string | null;
-  problem?: "missingFeatures" | "download" | "verify" | "probe" | "policy" | "unavailable" | null;
+  problem?: InstallProblem | null;
   unsigned?: boolean;
   installed: string | null;
   previous: string | null;

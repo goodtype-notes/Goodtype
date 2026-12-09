@@ -25,7 +25,7 @@
   import { createNavigation } from "./viewportNavigation.svelte";
   import { patternLabel, shapeLabel, toolMessage, toolLabel } from "../i18n/labels";
   import { setLanguage, t, locale, formatNumber, displayLocale, notice, renderMessage, type UiText } from "../i18n";
-  import { errorDetails } from "../ipc/errors";
+  import { errorDetails, errorReason } from "../ipc/errors";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { type TypstCompileRequest } from "../ipc/typst";
@@ -159,7 +159,8 @@
 
   import { openPage as readHelperPage } from "../ipc/notebook";
   let summaryDraft = $state<{ pageId: string; prompt: string; version: number }>();
-  let helperPages = $state<import("../helper/PageAttachments.svelte").AttachmentPage[]>([]);
+  // Raw: these hold whole page snapshots, and the helper preview reads every stroke (see InkSurface).
+  let helperPages = $state.raw<import("../helper/PageAttachments.svelte").AttachmentPage[]>([]);
   const helperPageIds = $derived(session.pageEntries.map(entry => entry.id).join("\n"));
   $effect(() => {
     if (!aiPanelOpen) return;
@@ -355,7 +356,6 @@
     get queueCommit() { return session.queueCommit; },
     get root() { return session.root; },
     get scheduleInkCommit() { return session.scheduleInkCommit; },
-    get selectedInk() { return selectedInk; },
     get selectedShapes() { return selectedShapes; },
     get settings() { return settings; },
     get shapes() { return session.shapes; },
@@ -423,31 +423,35 @@
   /** What Windows can recognize here; null until asked, or outside the desktop app. */
   let recognition = $state<RecognitionCapabilities | null>(null);
   /** The ink under review, pinned to the page it came from (ADR 0040). */
-  let transcribing = $state<{ pageId: string; polylines: InkPolylines; bounds: Bounds } | null>(null);
+  let transcribing = $state<{ root: string; pageId: string; polylines: InkPolylines; bounds: Bounds } | null>(null);
   /** Installed addons' ink-selection commands (ADR 0045), refreshed when availability changes. */
   let addonCommands = $state<SelectionCommand[]>([]);
   /** One explicit addon run, pinned to the page and committed strokes it was started on. */
-  let addonRun = $state<{ key: number; pageId: string; strokeIds: string[]; command: SelectionCommand } | null>(null);
+  let addonRun = $state<{ key: number; root: string; pageId: string; strokeIds: string[]; command: SelectionCommand } | null>(null);
   let addonRuns = 0;
   let contributions = $state.raw<AddonContribution[]>([]);
   let moreTrigger = $state<HTMLButtonElement>();
   let formRun = $state<{ entries: ContributionEntry[]; position?: PagePosition; pageId: string; root: string }>();
   $effect(() => {
-    if (formRun && (formRun.pageId !== session.activePageId || formRun.root !== session.root)) formRun = undefined;
+    if (formRun && !session.isReviewOnActivePage(formRun)) formRun = undefined;
   });
-  async function closeAddonForm() {
-    const trigger = formRun?.position ? addPageTrigger : moreTrigger;
-    formRun = undefined;
-    await tick();
-    trigger?.focus();
+  function openSettingsFromMenu() {
+    moreTrigger?.focus();
+    settingsOpen = true;
   }
 
   const entries = (surface: ContributionEntry["command"]["surface"]) =>
     contributions.filter(addon => addon.enabled).flatMap(addon =>
       addon.commands.filter(command => command.surface === surface).map(command => ({ addon, command })));
+  let addonCommandRequest = 0;
   const loadAddonCommands = () => {
-    void addonSelectionCommands().then(found => (addonCommands = found)).catch(() => (addonCommands = []));
-    void addonContributions().then(found => (contributions = found)).catch(() => (contributions = []));
+    const request = ++addonCommandRequest;
+    void addonSelectionCommands().then(found => {
+      if (request === addonCommandRequest) addonCommands = found;
+    }).catch(() => { /* Keep the last successful list. */ });
+    void addonContributions().then(found => {
+      if (request === addonCommandRequest) contributions = found;
+    }).catch(() => { /* Keep the last successful list. */ });
   };
   let zoom = $state(1);
   let tool = $state<InkTool>("pen");
@@ -930,8 +934,6 @@
 
   /// Which quick controls the pocket carries for the tool in hand. Absent for tools that have
   /// nothing to set, so the rail shrinks back to bare tiles rather than showing an empty tray.
-  /// Whether the pocket edits a selection rather than the pen (specs/qol-wave.md section 2).
-  const selectedInk = $derived(session.strokes.filter((stroke) => selection.selectedStrokeIds.includes(stroke.id)));
   const selectedShape = $derived(session.shapes.find((shape) => shape.id === selection.selectedShapeId) ?? null);
   const selectedShapeCaps = $derived(selectedShape && supportsShapeCaps(selectedShape.geometry) ? {
     startCap: selectedShape.style.startCap,
@@ -948,7 +950,8 @@
   }
 
   const selectedShapes = $derived(session.shapes.filter(shape => shape.id === selection.selectedShapeId || selection.lassoObjectIds.includes(shape.id)));
-  const restyling = $derived(!activeAddonTool && (selectedInk.length > 0 || selectedShapes.length > 0));
+  /// Whether the pocket edits a selection rather than the pen (specs/qol-wave.md section 2).
+  const restyling = $derived(!activeAddonTool && (selection.selectedInk.length > 0 || selectedShapes.length > 0));
   const paletteContext = $derived<"ink" | "eraser" | null>(
     restyling || tool === "pen" || tool === "highlighter" || tool === "shape"
       ? "ink"
@@ -992,7 +995,6 @@
   let backgroundTrigger = $state<HTMLButtonElement>();
   function closeBackground() {
     backgroundOpen = false;
-    void tick().then(() => backgroundTrigger?.focus());
   }
   let addPageOpen = $state(false);
   let addPageTrigger = $state<HTMLButtonElement>();
@@ -1562,6 +1564,9 @@
   }
 
   function resetWorkspaceEditors() {
+    transcribing = null;
+    addonRun = null;
+    formRun = undefined;
     templateEditor.reset();
     sideEditorStyle = false;
     sideEditorOpen = false;
@@ -1633,7 +1638,7 @@
           title: $t("workspace.notebook"),
           entries: [
             { kind: "action", id: "reopen", label: $t("workspace.reopenNotebook"), icon: "M4 12a8 8 0 1 1 2.3 5.6M4 12V6M4 12h6", onSelect: session.reopen },
-            { kind: "action", id: "settings", label: $t("library.settings"), icon: "M4 8h8M17 8h3M4 16h3M12 16h8M14.5 5.8v4.4M9.5 13.8v4.4", hint: "Ctrl+,", onSelect: () => (settingsOpen = true) },
+            { kind: "action", id: "settings", label: $t("library.settings"), icon: "M4 8h8M17 8h3M4 16h3M12 16h8M14.5 5.8v4.4M9.5 13.8v4.4", hint: "Ctrl+,", onSelect: openSettingsFromMenu },
           ],
         },
       ];
@@ -1664,7 +1669,7 @@
       {
         entries: [
           { kind: "action", id: "style", label: $t("workspace.editSharedTypstStyle"), icon: "M5 4.5h14M12 4.5v15M8 19.5h8", onSelect: openSharedStyle },
-          { kind: "action", id: "settings", label: $t("library.settings"), hint: "Ctrl+,", icon: "M4 8h8M17 8h3M4 16h3M12 16h8M14.5 5.8v4.4M9.5 13.8v4.4", onSelect: () => (settingsOpen = true) },
+          { kind: "action", id: "settings", label: $t("library.settings"), hint: "Ctrl+,", icon: "M4 8h8M17 8h3M4 16h3M12 16h8M14.5 5.8v4.4M9.5 13.8v4.4", onSelect: openSettingsFromMenu },
         ],
       },
     ]);
@@ -1843,7 +1848,7 @@
    * pick changes the selection while the pen keeps its own settings.
    */
   const selectionStyle = $derived.by(() => {
-    const ink = selectedInk;
+    const ink = selection.selectedInk;
     const shape = selectedShapes;
     const widths = [...ink.map((stroke) => stroke.widthPt), ...shape.map(shape => shape.style.strokeWidthPt)];
     const colors = [...ink.map((stroke) => stroke.color.toLowerCase()), ...shape.map(shape => shape.style.strokeColor.toLowerCase())];
@@ -2219,7 +2224,7 @@
     const polylines = transcriptionLines();
     const bounds = polylineBounds(polylines);
     if (!bounds) return;
-    transcribing = { pageId: session.activePageId, polylines, bounds };
+    transcribing = { root: session.root, pageId: session.activePageId, polylines, bounds };
   }
 
   let pathRequest = $state<{ id: string; pageId: string; objectId: string; root: string } | null>(null);
@@ -2283,8 +2288,7 @@
   function pathFailed(addon: string, error: unknown) {
     const field = (key: string) => typeof error === "object" && error && key in error
       ? String((error as Record<string, unknown>)[key]) : undefined;
-    // Rust wraps host refusals raised under the notebook lock as "invalid notebook: <code>".
-    const problem = (field("message") ?? field("details") ?? String(error)).replace(/^invalid notebook: /, "");
+    const problem = errorReason(error);
     if (problem === "addon-needs-update") window.dispatchEvent(new Event(ADDON_AVAILABILITY_CHANGED));
     const code = field("code");
     const reason = problem === "addon-needs-update" ? "addons.pathNeedsUpdate"
@@ -2386,25 +2390,24 @@
       label: addonText(command.label, $locale),
       onSelect: () => {
         transcribing = null;
-        addonRun = { key: ++addonRuns, pageId: session.activePageId, strokeIds: [...selection.selectedStrokeIds], command };
+        addonRun = { key: ++addonRuns, root: session.root, pageId: session.activePageId, strokeIds: [...selection.selectedStrokeIds], command };
       },
     }));
   }
 
   $effect(() => {
-    if (addonRun && addonRun.pageId !== session.activePageId) addonRun = null;
+    if (addonRun && !session.isReviewOnActivePage(addonRun)) addonRun = null;
   });
 
   function insertTranscription(source: string, label: UiText) {
     const review = transcribing;
     transcribing = null;
-    // The block belongs next to its ink. If the writer has moved to another page, nothing lands.
-    if (!review || review.pageId !== session.activePageId) return;
-    session.addTranscribedBlock(source, transcriptionPlacement(review.bounds, session.activeGeometry), label);
+    if (!review) return;
+    session.addTranscribedBlock(source, transcriptionPlacement(review.bounds, session.activeGeometry), label, review);
   }
 
   $effect(() => {
-    if (transcribing && transcribing.pageId !== session.activePageId) transcribing = null;
+    if (transcribing && !session.isReviewOnActivePage(transcribing)) transcribing = null;
   });
 
   function historyShortcut(event: KeyboardEvent) {
@@ -2899,6 +2902,7 @@
       title={session.pageOpen ? $t("workspace.pageOf2", { "pageNumber": session.pageNumber, "pageCount": session.pageCount }) : $t("workspace.notebook")}
       subtitle={session.root ? session.notebookTitle : $t("workspace.opening")}
       sections={menuSections()}
+      trigger={moreTrigger}
       onClose={() => (moreOpen = false)}
     />
   {/if}
@@ -3146,7 +3150,7 @@
                         return;
                       }
                       selection.editingShapeId = editing ? id : null;
-                      session.status = editing ? $t("workspace.editingShapeAnchorPoints") : $t("workspace.shapeSelected");
+                      session.status = notice(editing ? "workspace.editingShapeAnchorPoints" : "workspace.shapeSelected");
                     }}
                     onStrokeFinalized={(stroke) =>
                       active
@@ -3459,7 +3463,7 @@
               eraserSize={settings.eraserSize}
               pattern={addonSlot?.style.pattern ?? (restyling ? selectionStyle.pattern : inkPattern())}
               patternOf={!addonSlot && (tool === "pen" || restyling) ? (width) => patternForWidth(settings.penWidthPatterns, width) : undefined}
-              tag={restyling ? $t("workspace.selection") : undefined}
+              forSelection={restyling}
               matchPattern={restyling}
               expandedEditor={paletteEditor?.adding ? null : paletteEditor?.kind ?? null}
               addingColor={paletteEditor?.kind === "color" && paletteEditor.adding}
@@ -3652,11 +3656,11 @@
       onCancel={() => (session.conflictDetail = null)}
     />
   {/if}
-  {#if transcribing}
+  {#if transcribing && session.isReviewOnActivePage(transcribing)}
     <TranscriptionPanel
       polylines={transcribing.polylines}
       bounds={transcribing.bounds}
-      context={{ root: session.root, page: { widthPt: session.activeGeometry.widthPt, heightPt: session.activeGeometry.heightPt } }}
+      context={{ root: transcribing.root, page: { widthPt: session.activeGeometry.widthPt, heightPt: session.activeGeometry.heightPt } }}
       recognizers={recognition?.recognizers ?? []}
       math={recognition?.math ?? null}
       mathAddon={recognition?.mathAddon ?? null}
@@ -3664,17 +3668,18 @@
       onClose={() => (transcribing = null)}
     />
   {/if}
-  {#if formRun && formRun.pageId === session.activePageId && formRun.root === session.root}
+  {#if formRun && session.isReviewOnActivePage(formRun)}
     {@const run = formRun}
     <AddonForm entries={run.entries} root={run.root} pageId={run.pageId}
       geometry={run.position ? addPageGeometry : null} flush={session.persist}
       commit={(preview, direct) => session.commitAddonForm(preview.id, direct, run.position)}
-      onClose={closeAddonForm} />
+      trigger={run.position ? addPageTrigger : moreTrigger}
+      onClose={() => (formRun = undefined)} />
   {/if}
-  {#if addonRun && addonRun.pageId === session.activePageId}
+  {#if addonRun && session.isReviewOnActivePage(addonRun)}
     {#key addonRun.key}
       <AddonCommandPanel
-        root={session.root}
+        root={addonRun.root}
         pageId={addonRun.pageId}
         strokeIds={addonRun.strokeIds}
         command={addonRun.command}

@@ -49,18 +49,6 @@
   } = $props();
 
   const id = `dialog-${Math.random().toString(36).slice(2, 9)}`;
-  let panel = $state<HTMLElement>();
-
-  // Keyboard focus belongs inside an open modal, or Escape and Tab go nowhere. A dialog that
-  // focuses its own field or a safe default button (Cancel) has done so by the next frame.
-  $effect(() => {
-    const node = panel;
-    if (!node) return;
-    const frame = requestAnimationFrame(() => {
-      if (!node.contains(document.activeElement)) node.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  });
   const canDismiss = $derived(Boolean(onClose) && dismissible);
 
   function keydown(event: KeyboardEvent) {
@@ -74,7 +62,6 @@
 <div class="scrim" role="presentation" onpointerdown={event => { if (event.target === event.currentTarget && canDismiss) onClose?.(); }}>
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    bind:this={panel}
     use:focusTrap
     class="panel {size}"
     {role}

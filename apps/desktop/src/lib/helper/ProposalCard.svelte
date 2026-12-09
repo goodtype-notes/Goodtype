@@ -4,7 +4,7 @@
   import { untrack } from "svelte";
   import { t } from "../i18n";
   import { helperInstallPreset, helperEditProposal, helperDismissProposal, helperRequestChange, type Proposal } from "../ipc/helper";
-  import { presetError, applyBlocked, compileDiagnostics, lineDiff, reviewShortcut, reviewState } from "./proposal";
+  import { applyBlocked, compileDiagnostics, decodeProposalFailure, lineDiff, proposalFailureMessage, reviewShortcut, reviewState } from "./proposal";
 
   let { proposal, onInsert, onClose, onUpdate, onRequestChange, requestBusy = false, away = false, onGoTo, proposals = [], pages = [] }: {
     proposal: Proposal;
@@ -54,12 +54,7 @@
     try {
       await action();
     } catch (e) {
-      const failure = e as { code?: string; details?: string };
-      code = failure.code ?? (e instanceof Error ? e.message : typeof e === "string" ? e : "");
-      if (["proposal changed", "proposal is final", "proposal session ended", "session ended", "scope changed"].includes(code)) code = "proposal_changed";
-      if (code === "edited proposal no longer fits page") code = "does_not_fit";
-      error = failure.details ?? String(e);
-      if (compileDiagnostics(error)) code = "compile_failed";
+      ({ code, error } = decodeProposalFailure(e));
     } finally {
       busy = false;
     }
@@ -121,14 +116,7 @@
     whole = ui.whole = !whole;
   }
   const svg = (value: string) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(value)}`;
-  const failure = $derived(code === "revision_failed" ? $t("proposal.revisionFailed") : code in cellProblemKeys ? $t(cellProblemKeys[code as keyof typeof cellProblemKeys]) : preset ? $t(presetError(code + " " + error)) : code === "history_not_retained" ? $t("proposal.history")
-    : code === "wrong_page" ? (pageText ? $t("proposal.targetChanged", { page }) : $t("proposal.wrongPage"))
-    : code === "busy" ? $t("helper.detail_busy")
-    : (code === "proposal_stale" || code === "cell_proposal_stale") ? $t("proposal.stale")
-    : code === "proposal_changed" ? $t("helper.detail_changed")
-    : code === "does_not_fit" ? $t("proposal.doesNotFit")
-    : code === "operation_failed" ? $t("helper.detail_failed")
-    : $t("proposal.failed", { details: error }));
+  const failure = $derived(proposalFailureMessage(code, error, Boolean(preset), pageText, page, $t));
 </script>
 <div class="proposal-card" role="dialog" aria-modal="false" aria-label={$t("proposal.review")}
   tabindex="-1" onkeydown={keydown} data-preserve-selection>

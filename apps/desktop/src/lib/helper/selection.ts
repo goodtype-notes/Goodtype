@@ -1,15 +1,15 @@
 import type { SharePayload } from "../ipc/helper";
 
 /** Validate the complete range before changing attachments; never partially add an invalid range. */
-export function attachmentRange(text: string, pages: { id: string; number: number; calculation: boolean; unavailable?: boolean; loading?: boolean }[], selected: string[]): string[] | null {
+export function attachmentRange(text: string, pages: { id: string; number: number; calculation: boolean; unavailable?: boolean; loading?: boolean }[], selected: string[], pageLimit: number): string[] | null {
   const match = text.trim().match(/^(\d+)\s*(?:[-–]\s*(\d+))?$/);
   if (!match) return null;
   const start = Number(match[1]), end = Number(match[2] ?? match[1]);
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end - start >= 8) return null;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end - start >= pageLimit) return null;
   const range = pages.filter(page => page.number >= start && page.number <= end);
   if (range.length !== end - start + 1 || range.some(p => p.unavailable || p.loading)) return null;
   const ids = [...new Set([...selected, ...range.map(p => p.id)])];
-  return ids.length <= 8 ? ids : null;
+  return ids.length <= pageLimit ? ids : null;
 }
 
 export function splitSelection(ids: string[], strokes: { id: string }[]) {

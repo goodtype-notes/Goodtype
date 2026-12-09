@@ -4,6 +4,7 @@
   import { keepOnPage } from "../geometry/placement";
   import { rotatedVector } from "../geometry/coordinates";
   import type { ObjectMoveSnap } from "../geometry/alignSnap";
+  import { endGesture } from "./objectGestureEnd";
 
   type Position = { x: number; y: number };
   type Gesture =
@@ -153,19 +154,22 @@
 
   function finish(event: PointerEvent) {
     if (!gesture || event.pointerId !== gesture.pointerId) return;
-    if (gesture.kind === "move") onMove?.({ x: previewX, y: previewY });
-    else onScale?.(previewScale);
-    moveSnap?.end();
+    const active = gesture;
+    const moved = event.clientX !== active.clientX || event.clientY !== active.clientY ||
+      (active.kind === "move" ? previewX !== active.x || previewY !== active.y : previewScale !== active.scale);
+    if (event.type === "pointerup" && moved) update(event);
     gesture = null;
-  }
-
-  function cancel(event: PointerEvent) {
-    if (!gesture || event.pointerId !== gesture.pointerId) return;
-    moveSnap?.end();
-    gesture = null;
-    previewX = x;
-    previewY = y;
-    previewScale = scale;
+    if (active.kind === "move") {
+      moveSnap?.end();
+      const end = endGesture(event.type, { x: active.x, y: active.y }, { x: previewX, y: previewY },
+        (start, next) => start.x === next.x && start.y === next.y);
+      ({ x: previewX, y: previewY } = end.value);
+      if (end.kind === "commit") onMove?.(end.value);
+    } else {
+      const end = endGesture(event.type, active.scale, previewScale);
+      previewScale = end.value;
+      if (end.kind === "commit") onScale?.(end.value);
+    }
   }
 
   function keydown(event: KeyboardEvent) {
@@ -219,7 +223,8 @@
     onpointerdown={beginMove}
     onpointermove={update}
     onpointerup={finish}
-    onpointercancel={cancel}
+    onpointercancel={finish}
+    onlostpointercapture={finish}
     onkeydown={keydown}
   >
     <img {src} {alt} draggable="false" />
@@ -233,7 +238,8 @@
       onpointerdown={beginScale}
       onpointermove={update}
       onpointerup={finish}
-      onpointercancel={cancel}
+      onpointercancel={finish}
+      onlostpointercapture={finish}
     ></button>
   {/if}
 </div>

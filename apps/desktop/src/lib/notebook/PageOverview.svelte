@@ -91,22 +91,23 @@
 
   const visible = new Set<string>();
   const inFlight = new Set<string>();
-  /** Pages whose render failed, with their save count then: not retried until they save again. */
+  /** Failed thumbnail keys and their save count: retried after a save or for a different key. */
   const failedAt = new Map<string, number>();
   const queue: string[] = [];
   let running = 0;
   let destroyed = false;
   let observer: IntersectionObserver | undefined;
 
-  const cacheKey = (pageId: string) => `${root}\n${pageId}`;
+  const cacheKey = (pageId: string) => `${root}\n${pageId}\n${pageTextBaselineGrid}`;
 
   function want(pageId: string) {
     const page = pages.find((candidate) => candidate.id === pageId);
     if (!thumbnails || !page || page.calculation) return;
     const saves = pageSaves[pageId] ?? 0;
-    const cached = thumbnailCache.get(cacheKey(pageId));
-    if (cached && urls[pageId] !== cached.url) urls = { ...urls, [pageId]: cached.url };
-    if (cached?.saves === saves || failedAt.get(pageId) === saves) return;
+    const key = cacheKey(pageId);
+    const cached = thumbnailCache.get(key);
+    if (cached && urls[key] !== cached.url) urls = { ...urls, [key]: cached.url };
+    if (cached?.saves === saves || failedAt.get(key) === saves) return;
     if (inFlight.has(pageId) || queue.includes(pageId)) return;
     queue.push(pageId);
     pump();
@@ -124,37 +125,38 @@
     inFlight.add(pageId);
     const saves = pageSaves[pageId] ?? 0;
     const requestRoot = root;
+    const key = cacheKey(pageId);
     try {
       const blob = await pageThumbnail(requestRoot, pageId, pageTextBaselineGrid);
       if (destroyed || requestRoot !== root) return;
       if (!blob) {
-        failedAt.set(pageId, saves);
+        failedAt.set(key, saves);
         return;
       }
       const url = URL.createObjectURL(blob);
-      const key = cacheKey(pageId);
       const previous = thumbnailCache.get(key);
       thumbnailCache.set(key, { saves, url });
-      urls = { ...urls, [pageId]: url };
+      urls = { ...urls, [key]: url };
       if (previous) URL.revokeObjectURL(previous.url);
-      failedAt.delete(pageId);
+      failedAt.delete(key);
     } catch {
       // A missing thumbnail is a plain paper tile, never an error the writer has to act on.
-      failedAt.set(pageId, saves);
+      failedAt.set(key, saves);
     } finally {
       running -= 1;
       inFlight.delete(pageId);
       if (!destroyed) {
-        // Saved again while drawing: draw once more.
-        if ((pageSaves[pageId] ?? 0) !== saves) want(pageId);
+        // The page or render settings changed while drawing.
+        if (visible.has(pageId) && ((pageSaves[pageId] ?? 0) !== saves || key !== cacheKey(pageId))) want(pageId);
         pump();
       }
     }
   }
 
-  // A page that saves redraws, if it is in view; the old picture stays until the new one is ready.
+  // Redraw visible tiles after a save or a change to the render settings.
   $effect(() => {
     void pageSaves;
+    void pageTextBaselineGrid;
     untrack(() => { for (const pageId of visible) want(pageId); });
   });
 
@@ -466,8 +468,8 @@
         <span class="paper" style:aspect-ratio={`${Math.max(page.widthPt, 1)} / ${Math.max(page.heightPt, 1)}`}>
           {#if page.calculation}
             <span class="kind">{$t("pageOverview.python")}</span>
-          {:else if urls[page.id]}
-            <img src={urls[page.id]} alt="" draggable="false" />
+          {:else if urls[cacheKey(page.id)]}
+            <img src={urls[cacheKey(page.id)]} alt="" draggable="false" />
           {/if}
           {#if selected.includes(page.id)}
             <span class="check" aria-hidden="true">

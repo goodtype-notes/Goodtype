@@ -13,3 +13,12 @@ export function errorDetails(error: unknown): string {
   if (error && typeof error === "object" && "details" in error && typeof error.details === "string") return error.details;
   return error instanceof Error ? error.message : String(error);
 }
+
+/** The refusal text of a command error, for matching known refusals. Rust wraps host refusals raised
+ * under the notebook lock as "invalid notebook: <code>", so that prefix is stripped. */
+export function errorReason(error: unknown): string {
+  const reason = error && typeof error === "object" && "message" in error && typeof error.message === "string"
+    ? error.message
+    : errorDetails(error);
+  return reason.replace(/^invalid notebook: /, "");
+}

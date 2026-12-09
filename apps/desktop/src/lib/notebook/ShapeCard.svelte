@@ -187,7 +187,7 @@
       </div>
       {#if pattern !== "solid"}
         <div class="spacing">
-          <StepSlider name="Spacing" label={$t("workspace.patternSpacing")} value={spacing} min={MIN_PATTERN_SPACING} max={MAX_PATTERN_SPACING} step={0.05}
+          <StepSlider name={$t("workspace.spacingCaption")} label={$t("workspace.patternSpacing")} value={spacing} min={MIN_PATTERN_SPACING} max={MAX_PATTERN_SPACING} step={0.05}
             valueText={`${Math.round(spacing * 100)}%`} onInput={onSpacingChange} />
         </div>
       {/if}
@@ -233,7 +233,7 @@
         () => onDrawAndHoldChange(!drawAndHold),
       )}
       {#if drawAndHold}
-        <StepSlider name="Held line minimum" value={minimumLineLengthPt} min={4} max={96} step={1} log
+        <StepSlider name={$t("workspace.heldLineMinimum")} value={minimumLineLengthPt} min={4} max={96} step={1} log
           valueText={$t("workspace.mm2", { "value1": formatNumber(minimumLineLengthPt * MM_PER_PT, { minimumFractionDigits: 1, maximumFractionDigits: 1 }, $displayLocale) })} label={$t("workspace.minimumHeldLineLength")}
           spokenValue={$t("workspace.millimetres", { "value1": formatNumber(minimumLineLengthPt * MM_PER_PT, { minimumFractionDigits: 1, maximumFractionDigits: 1 }, $displayLocale) })}
           onInput={(next) => onMinimumLineLengthChange?.(next)} />

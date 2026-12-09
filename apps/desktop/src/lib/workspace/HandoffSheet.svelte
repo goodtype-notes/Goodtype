@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { errorReason } from "../ipc/errors";
+  import { focusTrap, isSheetCommitKey } from "./focus";
   import HandoffLibraryPicker from "./HandoffLibraryPicker.svelte";
   import { libraryRoot } from "../ipc/library";
   import { relativeHandoffPath } from "../ipc/handoff";
@@ -22,9 +24,13 @@
   const notebookTitle = $derived(target === "new" ? newName : target === "current" ? currentTitle : target === "other" ? otherName : linkedTitle);
   $effect(()=>{if(!nameEdited) newName = hasGroup && subgroupTitle ? `${groupTitle} \u2013 ${subgroupTitle}` : groupTitle;});
   const detail = $derived(proposal?.link.details.map(([label,n]) => sourceText(proposal!.source,label,$locale) + (n === null ? "" : ` ${formatNumber(n)}`)).join(" \u00b7 ") ?? "");
-  $effect(() => { proposal?.status; panel?.querySelector<HTMLElement>(".add:not(:disabled), button")?.focus(); });
+  $effect(() => {
+    proposal?.status;
+    const first = panel?.querySelector<HTMLElement>(".add:not(:disabled), button:not(:disabled)");
+    if (first) queueMicrotask(() => first.focus());
+  });
   function failed(raw:unknown) {
-    const [key,folder] = (raw instanceof Error ? raw.message : String(raw)).split("|");
+    const [key,folder] = errorReason(raw).split("|");
     const known = ["outsideLibrary","pdfUnreadable","openFailed","importFailed","rememberFailed","noLibrary","invalid","version","noOwner","missing","timeout","pdf","large","expired","foreign","busy"] as const;
     const name = known.find(name => key === `handoff.${name}`);
     error = name ? notice(`handoff.${name}`,{folder:folder ?? proposal?.folder ?? ""}) : notice("handoff.error",{error:String(raw)});
@@ -69,13 +75,10 @@
       await handoffDismiss(proposal.id); proposal = undefined; await nextProposal();
     } catch(error) { failed(error); } finally { busy = false; }
   }
-  function keydown(event:KeyboardEvent) {
-    if (event.key === "Enter" && (event.target as HTMLElement).tagName !== "BUTTON") { event.preventDefault(); void insert(); }
-    if (event.key !== "Tab" || !panel) return;
-    const stops = [...panel.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled)")];
-    const first = stops[0], last = stops[stops.length-1];
-    if (event.shiftKey && document.activeElement === first) {event.preventDefault();last?.focus();}
-    else if (!event.shiftKey && document.activeElement === last) {event.preventDefault();first?.focus();}
+  function keydown(event: KeyboardEvent) {
+    if (!isSheetCommitKey(event)) return;
+    event.preventDefault();
+    void insert();
   }
   onMount(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -85,7 +88,7 @@
   });
 </script>
 {#if proposal || error}
-<div bind:this={panel} use:dismissable={{onClose:()=>{if(!busy) void dismiss();},swallow:true}} class="add-page-panel" role="dialog" aria-modal="true" aria-label={$t("handoff.confirm")} tabindex="-1" onkeydown={keydown}>
+<div bind:this={panel} use:focusTrap use:dismissable={{onClose:()=>{if(!busy) void dismiss();},swallow:true}} class="add-page-panel" role="dialog" aria-modal="true" aria-label={$t("handoff.confirm")} tabindex="-1" onkeydown={keydown}>
   <header><div class="subject"><strong>{proposal ? sourceText(proposal.source,proposal.source.declaration.label,$locale) : $t("handoff.confirm")}</strong>
     <span class="destination" aria-live="polite">{$t("handoff.destination",{title,notebook:notebookTitle})}</span>
   </div><button class="close" disabled={busy} onclick={()=>void dismiss()} aria-label={$t("handoff.cancel")}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button></header>
