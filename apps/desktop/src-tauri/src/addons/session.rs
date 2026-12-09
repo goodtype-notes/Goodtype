@@ -29,6 +29,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// Per-session scratch cap, checked while the process runs.
 const SCRATCH_LIMIT: u64 = 256 * 1024 * 1024;
 const SCRATCH_CHECK: Duration = Duration::from_millis(250);
+const SCRATCH_RETRY: Duration = Duration::from_millis(50);
 /// The math worker accepts 65,536 request IDs per process; retire it before the last one.
 const MAX_REQUESTS: u64 = 65_536;
 
@@ -318,7 +319,7 @@ fn launch(
             if !watched.upgrade().is_some_and(|child| child.running()) {
                 break;
             }
-            if crate::computation::directory_bytes(&dir, SCRATCH_LIMIT).is_err() {
+            if scratch_overrun(|| crate::computation::directory_bytes(&dir, SCRATCH_LIMIT)) {
                 flag.store(true, Ordering::SeqCst);
                 if let Some(child) = watched.upgrade() {
                     let _ = child.kill();
@@ -335,6 +336,18 @@ fn launch(
         },
         pipes,
     ))
+}
+
+/// A walk error counts as an overrun only when it persists. The size, entry and depth limits,
+/// links and unreadable folders stay; a folder removed mid-walk or a delete-pending file (an
+/// access error on Windows) clears once the addon finishes deleting it.
+fn scratch_overrun(mut measure: impl FnMut() -> Result<u64, String>) -> bool {
+    (0..3).all(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(SCRATCH_RETRY);
+        }
+        measure().is_err()
+    })
 }
 
 static GRANTS: Mutex<()> = Mutex::new(());

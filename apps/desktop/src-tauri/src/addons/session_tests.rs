@@ -1249,3 +1249,27 @@ fn a_running_call_of_one_addon_leaves_another_addons_slot_free() {
     assert!(runtime.slot("connectors").try_lock().is_ok());
     assert!(runtime.slot("math-recognizer").try_lock().is_err());
 }
+
+#[test]
+fn a_transient_scratch_walk_error_is_not_an_overrun_but_a_limit_is() {
+    let mut walks = 0;
+    assert!(!scratch_overrun(|| {
+        walks += 1;
+        if walks == 1 {
+            Err("the folder vanished during the walk".into())
+        } else {
+            Ok(0)
+        }
+    }));
+    assert!(scratch_overrun(|| Err("access is denied".into())));
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(scratch.path().join("big"), [0u8; 64]).unwrap();
+    assert!(scratch_overrun(|| crate::computation::directory_bytes(
+        scratch.path(),
+        16
+    )));
+    assert!(!scratch_overrun(|| crate::computation::directory_bytes(
+        scratch.path(),
+        1024
+    )));
+}
