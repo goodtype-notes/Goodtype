@@ -429,6 +429,31 @@ pub(super) fn apply_owned(
             .then(|| fields.id.clone())
         })
         .collect();
+    // As in `apply_path_edit`, refs stay within the grant: the scope's own objects and the
+    // objects they already reference, which are what the invocation handed the addon.
+    let granted: HashSet<String> = snapshot
+        .page
+        .objects
+        .iter()
+        .filter(|object| own.contains(&object.fields().id))
+        .flat_map(|object| {
+            let fields = object.fields();
+            let refs = fields
+                .addon_data
+                .as_ref()
+                .and_then(|entries| entries.get(addon))
+                .map(|entry| entry.refs.clone())
+                .unwrap_or_default();
+            refs.into_iter().chain([fields.id.clone()])
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let check = || {
+        if Instant::now() >= deadline {
+            return Err("addon-timeout");
+        }
+        Ok(())
+    };
     let mut budget = 32usize;
     let mut deleted = HashSet::new();
     let mut touched = HashSet::new();
@@ -453,6 +478,18 @@ pub(super) fn apply_owned(
                 if !touched.insert(id.clone()) {
                     return Err(INVALID.into());
                 }
+                if let Some(Some(entry)) = &addon_data
+                    && entry.refs.iter().any(|id| !granted.contains(id))
+                {
+                    return Err(FORBIDDEN.into());
+                }
+                let placed = x.is_some()
+                    || y.is_some()
+                    || rotation.is_some()
+                    || scale.is_some()
+                    || geometry.is_some()
+                    || style.is_some()
+                    || source.is_some();
                 let object = snapshot
                     .page
                     .objects
@@ -515,6 +552,7 @@ pub(super) fn apply_owned(
                     else {
                         return Err(INVALID.into());
                     };
+                    check()?;
                     let item = selection::compile(
                         root,
                         &snapshot.page.geometry,
@@ -535,6 +573,9 @@ pub(super) fn apply_owned(
                         .ok_or(INVALID)?;
                     file.bytes = item.source.into_bytes();
                 }
+                if placed && !fits_page(object, &snapshot.page.geometry) {
+                    return Err("addon-does-not-fit".into());
+                }
             }
             Operation::DeleteObject { id } => {
                 budget = budget.checked_sub(1).ok_or(INVALID)?;
@@ -550,13 +591,7 @@ pub(super) fn apply_owned(
                 if allowed.is_some() {
                     return Err(FORBIDDEN.into());
                 }
-                let items = objects(
-                    root,
-                    &snapshot.page.geometry,
-                    vec![op],
-                    &mut budget,
-                    &|| Ok(()),
-                )?;
+                let items = objects(root, &snapshot.page.geometry, vec![op], &mut budget, &check)?;
                 if items.iter().any(|item| {
                     item.object
                         .fields()
@@ -663,6 +698,54 @@ pub(super) fn apply_owned(
     }
     storage::raise_schema_version(&mut snapshot);
     Ok(Some(snapshot))
+}
+
+/// The page-fit rules of adds and path edits for an updated object: paths keep their marks on
+/// the page, other shapes their transformed outline, Typst blocks the add rule.
+fn fits_page(object: &PageObject, page: &PageGeometry) -> bool {
+    const EPSILON: f64 = 1e-9;
+    let corners = |fields: &ObjectFields, [left, top, right, bottom]: [f64; 4]| {
+        [(left, top), (right, top), (left, bottom), (right, bottom)]
+            .map(|(x, y)| goodtype_core::addon_data::to_page_point(fields, ShapePoint { x, y }))
+    };
+    match object {
+        PageObject::Shape {
+            fields,
+            geometry:
+                path @ (ShapeGeometry::Line { .. } | ShapeGeometry::Spline { closed: false, .. }),
+            style,
+        } => path_marks_fit(fields, path, style, page),
+        PageObject::Shape {
+            fields,
+            geometry,
+            style,
+        } => {
+            let pad = style.stroke_width_pt * fields.scale / 2.0;
+            shape_extent(geometry).is_some_and(|extent| {
+                corners(fields, extent).iter().all(|point| {
+                    (pad - EPSILON..=page.width_pt - pad + EPSILON).contains(&point.x)
+                        && (pad - EPSILON..=page.height_pt - pad + EPSILON).contains(&point.y)
+                })
+            })
+        }
+        PageObject::Typst {
+            fields,
+            layout_width_pt,
+            measured_height_pt,
+            ..
+        } => {
+            let points = corners(fields, [0.0, 0.0, *layout_width_pt, *measured_height_pt]);
+            let top = points
+                .iter()
+                .map(|point| point.y)
+                .fold(f64::INFINITY, f64::min);
+            points
+                .iter()
+                .all(|point| (-EPSILON..=page.width_pt + EPSILON).contains(&point.x))
+                && (-EPSILON..page.height_pt).contains(&top)
+        }
+        _ => true,
+    }
 }
 
 fn white() -> PageBackground {
@@ -979,6 +1062,92 @@ fn append(
 #[cfg(test)]
 mod cap_tests {
     use super::*;
+
+    /// An owned line and a plain, never-granted rectangle on the minimal fixture page.
+    fn owned_and_foreign() -> (
+        std::path::PathBuf,
+        storage::NotebookSnapshot,
+        String,
+        String,
+    ) {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/notebooks/minimal");
+        let style = json!({"strokeColor":"#182c39","strokeWidthPt":2,"fillColor":null,"opacity":1});
+        let reply = json!({"ops":[
+            {"op":"addShape","x":30,"y":30,
+             "geometry":{"kind":"line","start":{"x":0,"y":0},"end":{"x":30,"y":30}},
+             "style":style,"addonData":{"connectors":{"refs":[],"data":{}}}},
+            {"op":"addShape","x":100,"y":100,
+             "geometry":{"kind":"rectangle","widthPt":20,"heightPt":20,"cornerRadiusPt":0},
+             "style":style}
+        ]});
+        let before = storage::open_notebook(&root).unwrap();
+        let existing: HashSet<_> = before
+            .page
+            .objects
+            .iter()
+            .map(|object| object.fields().id.clone())
+            .collect();
+        let snapshot = apply_owned(&root, before, "connectors", None, reply)
+            .unwrap()
+            .unwrap();
+        let added = |owned: bool| {
+            snapshot
+                .page
+                .objects
+                .iter()
+                .map(PageObject::fields)
+                .find(|fields| {
+                    !existing.contains(&fields.id) && fields.addon_data.is_some() == owned
+                })
+                .unwrap()
+                .id
+                .clone()
+        };
+        let (own, foreign) = (added(true), added(false));
+        (root, snapshot, own, foreign)
+    }
+
+    #[test]
+    fn owned_updates_must_fit_the_page() {
+        let (root, snapshot, own, _) = owned_and_foreign();
+        let update = |fields: Value| {
+            let mut op = json!({"op":"updateObject","id":own});
+            op.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            apply_owned(
+                &root,
+                snapshot.clone(),
+                "connectors",
+                None,
+                json!({"ops":[op]}),
+            )
+        };
+        assert!(update(json!({"x":60})).is_ok());
+        assert_eq!(update(json!({"x":1e9})).unwrap_err(), "addon-does-not-fit");
+        assert_eq!(
+            update(json!({"scale":100})).unwrap_err(),
+            "addon-does-not-fit"
+        );
+    }
+
+    #[test]
+    fn owned_updates_cannot_reference_objects_outside_the_grant() {
+        let (root, snapshot, own, foreign) = owned_and_foreign();
+        let refs = |refs: Vec<&str>| {
+            apply_owned(
+                &root,
+                snapshot.clone(),
+                "connectors",
+                None,
+                json!({"ops":[{"op":"updateObject","id":own,
+                    "addonData":{"refs":refs,"data":{}}}]}),
+            )
+        };
+        assert!(refs(vec![]).is_ok());
+        assert_eq!(refs(vec![&foreign]).unwrap_err(), FORBIDDEN);
+    }
 
     #[test]
     fn addon_add_shape_preserves_caps_and_rejects_invalid_values_and_geometry() {
