@@ -10,6 +10,7 @@ import { codexStatus } from "./state";
 import { renderMessage, setLanguage, translate } from "../i18n";
 import PageAttachments from "./PageAttachments.svelte";
 import CodexComposer from "./CodexComposer.svelte";
+import CodexWorkspace from "./CodexWorkspace.svelte";
 import CodexRunPanel from "./CodexRunPanel.svelte";
 import CodexSettings from "./CodexSettings.svelte";
 import SelectionActions from "../notebook/SelectionActions.svelte";
@@ -32,10 +33,35 @@ describe("Codex composer", () => {
     expect(canSend("  ")).toBe(false); expect(canSend("x".repeat(4000))).toBe(true);
     expect(canSend("x".repeat(4001))).toBe(false); expect(canSend("hello", true)).toBe(false);
   });
-  it("discloses provider, account, experiment, attachments and all input controls without autofocus", () => {
+  it("discloses experimental limits and shows attachments and input controls without autofocus", () => {
     const html = render(CodexComposer, { props: { status, count: 2, async onSend() { return true; }, onClose() {} } }).body;
-    for (const text of ["Codex sends this to OpenAI with your account.", "Experimental", "not fully sandboxed", "2 selected items attached", "Model M", "Web search", 'maxlength="4000"', "packages.typst.org", "not your notebook content"]) expect(html).toContain(text);
+    for (const text of ["Experimental", "not fully sandboxed", "2 selected items attached", "Model M", "Web search", 'maxlength="4000"', "packages.typst.org", "not your notebook content"]) expect(html).toContain(text);
     expect(html).not.toContain("autofocus");
+  });
+  it.each([
+    ["en", "Goodtype hands your attachments to Claude Code (self-reported name), which may send them to its provider."],
+    ["de", "Goodtype übergibt deine Anhänge an Claude Code (selbst angegebener Name), das sie an seinen Anbieter senden kann."],
+  ] as const)("shows only the attachment handoff in the workspace footnote (%s)", (language, handoff) => {
+    setLanguage(language);
+    const html = render(CodexWorkspace, { props: {
+      status: { ...status, assistant: "claude" },
+      defaults: DEFAULT_SETTINGS.aiHelper,
+      share: { root: "notebook", pageId: "p", objectIds: [], strokeIds: [], cropPt: { x: 0, y: 0, width: 0, height: 0 }, sessionIds: null },
+      session: { root: "notebook", activePageId: "p", editGeneration: 0, persist: async () => true },
+      onHide() {},
+      onClose() {},
+    } }).body;
+    expect(html).not.toContain("Anthropic");
+    expect(html).toContain(handoff);
+  });
+  it.each([
+    ["en", "Goodtype hands your prompt to Codex (self-reported name), which may send it to its provider."],
+    ["de", "Goodtype übergibt deine Anfrage an Codex (selbst angegebener Name), das sie an seinen Anbieter senden kann."],
+  ] as const)("shows only the prompt handoff in the composer details (%s)", (language, handoff) => {
+    setLanguage(language);
+    const html = render(CodexComposer, { props: { status, count: 2, onSend: async () => true, onClose() {} } }).body;
+    expect(html).not.toContain("OpenAI");
+    expect(html).toContain(handoff);
   });
   it("shows the selection action only when provided", () => {
     const props = { subject: "ink" as const, left: 0, top: 0, ready: true };
@@ -194,14 +220,14 @@ describe("Claude Code as the in-app assistant", () => {
   const claudeSettings = { ...DEFAULT_SETTINGS, aiHelper: { ...DEFAULT_SETTINGS.aiHelper, assistant: "claude" as const, claudeModel: "sonnet" } };
   beforeEach(() => { setLanguage("en"); codexStatus.set(claudeStatus); });
 
-  it("names the assistant and vendor in problems and disclosures", () => {
+  it("uses the selected assistant in the composer and connection problems", () => {
     expect(assistantNames("claude")).toEqual({ assistant: "Claude Code", vendor: "Anthropic" });
     expect(assistantNames("codex")).toEqual({ assistant: "Codex", vendor: "OpenAI" });
     const text = renderMessage(codexProblem({ code: "provider_unreachable", params: {} }), translate);
     expect(text).toContain("Claude Code could not reach Anthropic");
     const html = render(CodexComposer, { props: { status: claudeStatus, count: 1, onSend: async () => true, onClose() {} } }).body;
     expect(html).toContain("Ask Claude Code about this selection");
-    expect(html).toContain("Claude Code sends this to Anthropic");
+    expect(html).toContain("Goodtype hands your prompt to Claude Code (self-reported name), which may send it to its provider.");
     expect(html).toContain(translate("codex.defaultModelClaude"));
     expect(html).not.toContain("Codex");
   });
