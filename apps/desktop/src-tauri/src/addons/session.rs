@@ -2,7 +2,7 @@ use super::manifest::API;
 use serde::{Deserialize, de};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     sync::{
@@ -692,33 +692,46 @@ impl Session {
 }
 
 type Warm = (String, String, Session);
+type Slot = Arc<Mutex<Option<Warm>>>;
 
-pub(crate) struct Runtime(Arc<Mutex<Option<Warm>>>);
+/// One warm session slot per addon, so a long call of one addon (math recognition) does not
+/// make another addon's reaction fail. Each slot keeps its own process and limits.
+pub(crate) struct Runtime(Arc<Mutex<HashMap<&'static str, Slot>>>);
 
 impl Default for Runtime {
     fn default() -> Self {
-        let slot: Arc<Mutex<Option<Warm>>> = Arc::new(Mutex::new(None));
-        let weak = Arc::downgrade(&slot);
+        let slots: Arc<Mutex<HashMap<&'static str, Slot>>> = Arc::default();
+        let weak = Arc::downgrade(&slots);
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                let Some(slot) = weak.upgrade() else { break };
-                if let Ok(mut slot) = slot.try_lock()
-                    && slot
-                        .as_mut()
-                        .is_some_and(|(_, _, worker)| !worker.healthy())
-                {
-                    slot.take();
+                let Some(slots) = weak.upgrade() else { break };
+                let slots: Vec<Slot> = slots.lock().unwrap().values().cloned().collect();
+                for slot in slots {
+                    if let Ok(mut slot) = slot.try_lock()
+                        && slot
+                            .as_mut()
+                            .is_some_and(|(_, _, worker)| !worker.healthy())
+                    {
+                        slot.take();
+                    }
                 }
             }
         });
-        Self(slot)
+        Self(slots)
     }
 }
 
 impl Runtime {
-    pub(super) fn shutdown(&self) {
-        self.0.lock().unwrap().take();
+    fn slot(&self, addon: &'static str) -> Slot {
+        self.0.lock().unwrap().entry(addon).or_default().clone()
+    }
+
+    pub(super) fn shutdown(&self, addon: &'static str) {
+        let slot = self.0.lock().unwrap().get(addon).cloned();
+        if let Some(slot) = slot {
+            slot.lock().unwrap().take();
+        }
     }
 
     pub(super) fn run(
@@ -760,7 +773,8 @@ impl Runtime {
 
         let state = app.state::<super::Importers>();
         let (job, _) = state.get(addon.id).map_err(|_| Failure::Unavailable)?;
-        let mut slot = self.0.try_lock().map_err(|_| Failure::Unavailable)?;
+        let held = self.slot(addon.id);
+        let mut slot = held.try_lock().map_err(|_| Failure::Unavailable)?;
         // Polled every 20 ms, so in memory only: lifecycle commands reserve the job before
         // changing the active release or policy. Disk is checked here, once, and at commit.
         let cancelled = || cancelled() || job.busy();

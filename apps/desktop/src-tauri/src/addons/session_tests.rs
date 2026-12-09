@@ -1240,3 +1240,12 @@ fn scoped_reads_roundtrip_during_invocation_and_do_not_survive_it() {
         Some(Failure::Protocol)
     );
 }
+
+#[test]
+fn a_running_call_of_one_addon_leaves_another_addons_slot_free() {
+    let runtime = Runtime::default();
+    let math = runtime.slot("math-recognizer");
+    let _running = math.try_lock().unwrap();
+    assert!(runtime.slot("connectors").try_lock().is_ok());
+    assert!(runtime.slot("math-recognizer").try_lock().is_err());
+}

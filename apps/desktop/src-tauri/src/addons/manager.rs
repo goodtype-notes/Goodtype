@@ -908,10 +908,10 @@ fn shutdown(app: &tauri::AppHandle, addon: &Addon) {
     }
     super::session::revoke_grants(app, addon.id);
     if matches!(addon.kind, Kind::Objects { .. }) {
-        app.state::<super::session::Runtime>().shutdown();
+        app.state::<super::session::Runtime>().shutdown(addon.id);
     }
     if matches!(addon.kind, Kind::Recognize { .. }) {
-        app.state::<super::session::Runtime>().shutdown();
+        app.state::<super::session::Runtime>().shutdown(addon.id);
         app.state::<crate::recognition::math_process::MathProcess>()
             .shutdown();
     }
