@@ -58,6 +58,18 @@ export function checkCandidate(release, taggedCommit, expectedCommit) {
   assert.equal(taggedCommit, expectedCommit, 'Tested candidate must match the exact dev head. Retest after changing dev.');
 }
 
+/**
+ * A re-run of an older dev run keeps its old commit. Only the live dev head may take a new version;
+ * an older commit may only finish publishing the tag it already has, which is never the highest.
+ */
+export function checkDevHead(sourceCommit, devHead, hasOwnTag) {
+  if (sourceCommit === devHead || hasOwnTag) return;
+  throw new Error(`${sourceCommit} is no longer the head of dev (now ${devHead}). A newer candidate exists; `
+    + 'this run can no longer publish a new version. Run CI on the dev head instead.');
+}
+
+const devHead = () => api('git/ref/heads/dev').object.sha;
+
 async function baseVersion() {
   const cargo = await readFile(resolve(root, 'Cargo.toml'), 'utf8');
   const base = cargo.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1];
@@ -82,7 +94,12 @@ async function prepare(channel) {
   const timestamp = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
   const sourceCommit = channel === 'dev' ? checkPush('dev') : git('rev-parse', 'HEAD');
   const sourceDirty = git('status', '--porcelain').length > 0;
-  const version = channel === 'dev' ? nextDevVersion(base, pages('tags'), sourceCommit) : `${base}-local.${timestamp}`;
+  let version = `${base}-local.${timestamp}`;
+  if (channel === 'dev') {
+    const tags = pages('tags');
+    version = nextDevVersion(base, tags, sourceCommit);
+    checkDevHead(sourceCommit, devHead(), tags.some((item) => item.name === `v${version}` && item.commit.sha === sourceCommit));
+  }
   const metadata = {
     version, channel, sourceCommit, sourceDirty, target: 'x86_64-pc-windows-msvc',
     packageName: `Goodtype-Windows-${version}`, createdAt: new Date().toISOString(),
@@ -225,6 +242,7 @@ async function publish(directory) {
   if (existingTag) {
     assert.equal(taggedCommit(tag), sourceCommit, `${tag} already points to a different commit.`);
   }
+  checkDevHead(sourceCommit, devHead(), Boolean(existingTag));
   const existingRelease = pages('releases').find((item) => item.tag_name === tag);
   if (existingRelease) {
     assert.ok(existingTag && !existingRelease.draft, `${tag} has an inconsistent or draft release. Published versions are never replaced.`);
