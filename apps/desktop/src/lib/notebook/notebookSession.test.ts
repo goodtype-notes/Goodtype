@@ -535,6 +535,8 @@ describe("ink across page replacement", () => {
       await session.activatePage("page-001");
       expect(session.activePageId).toBe("page-001");
     } else {
+      session.queueCommit("Edit");
+      await session.persist();
       ipc.history.mockResolvedValueOnce(result(confirmation));
       await session.routeHistory("undo_notebook", "Undo");
       await session.persist();
@@ -660,5 +662,66 @@ describe("whole-shape erasing", () => {
     expect(session.shapes).toBe(shapesBefore);
     expect(session.inkPending).toBe(false);
     expect(ipc.commit).not.toHaveBeenCalled();
+  });
+});
+
+describe("history that Rust has run out of", () => {
+  /** Rust's answer when the requested stack is empty (history.rs). */
+  const nothingLeft = () => Promise.reject({ code: "operation_failed", details: "invalid notebook: nothing to undo or redo" });
+
+  it("keeps page-scope Undo off on a page whose own history is used up", async () => {
+    const { session, env } = workspace();
+    env.settings.undoScope = "page";
+    session.queueCommit("Edit A");
+    await session.persist();
+    await session.activatePage("page-002");
+    session.queueCommit("Edit B");
+    await session.persist();
+    expect(session.canUndo).toBe(true);
+
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(ipc.history).toHaveBeenLastCalledWith("old", "undo_notebook", "page-002");
+    expect(session.canUndo).toBe(false);
+
+    ipc.history.mockImplementation(nothingLeft);
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(session.transactionFailed).toBe(false);
+  });
+
+  it("does nothing when Redo meets a stroke that has not been saved yet", async () => {
+    const { session } = workspace();
+    session.queueCommit("Edit 1");
+    session.queueCommit("Edit 2");
+    await session.persist();
+    ipc.history.mockImplementation(async (_root, _command, id) => ({ ...result(snapshot(id)), canUndo: true, canRedo: true }));
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(session.canRedo).toBe(true);
+
+    ipc.history.mockImplementation(nothingLeft);
+    session.addStroke({ ...stroke, id: "late" });
+    await session.routeHistory("redo_notebook", "Redo");
+    await session.persist();
+    expect(session.transactionFailed).toBe(false);
+    expect(ipc.history).toHaveBeenCalledTimes(1);
+    expect(session.canRedo).toBe(false);
+    const commits = ipc.commit.mock.calls.length;
+    session.queueCommit("Edit 3");
+    expect(await session.persist()).toBe(true);
+    expect(ipc.commit).toHaveBeenCalledTimes(commits + 1);
+  });
+
+  it("treats Rust's empty history as a no-op that turns the flags off", async () => {
+    const { session, env } = workspace();
+    env.settings.undoScope = "page";
+    ipc.focus.mockResolvedValueOnce({ ...result(snapshot("page-002")), canUndo: true });
+    await session.activatePage("page-002");
+    ipc.history.mockImplementation(nothingLeft);
+    await session.routeHistory("undo_notebook", "Undo");
+    expect(await session.persist()).toBe(true);
+    expect(session.transactionFailed).toBe(false);
+    expect(session.canUndo).toBe(false);
   });
 });

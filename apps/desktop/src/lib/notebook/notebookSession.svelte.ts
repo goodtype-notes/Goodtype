@@ -9,7 +9,7 @@ import type { createSelection } from "./selectionEditing.svelte";
 import type { createNavigation } from "./viewportNavigation.svelte";
 import { shapeMessage } from "../i18n/labels";
 import { translate, notice, locale, type UiText } from "../i18n";
-import { notebookFailureCode } from "../ipc/errors";
+import { errorReason, notebookFailureCode } from "../ipc/errors";
 import { tick } from "svelte";
 import { get } from "svelte/store";
 
@@ -2321,6 +2321,8 @@ export function createSession(env: SessionEnvironment) {
     announce = false,
   ) {
     if (!(await persist())) return;
+    // Saving the pending edit can clear Redo, so availability is decided after it, not before.
+    if (!(command === "undo_notebook" ? undoAvailable() : redoAvailable())) return;
     const order = command === "undo_notebook" ? notebookUndoOrder : notebookRedoOrder;
     const target = order.at(-1);
     if (target?.kind === "structure") {
@@ -2369,6 +2371,19 @@ export function createSession(env: SessionEnvironment) {
     return -1;
   }
 
+  /// Rust's refusal when the requested history stack is empty. It changes nothing on disk.
+  function nothingToReplay(error: unknown): boolean {
+    return /^nothing to undo or redo( in page structure)?$/.test(errorReason(error));
+  }
+
+  function undoAvailable() {
+    return (env.settings.undoScope === "notebook" && notebookUndoOrder.length > 0) || (activeSnapshot?.page.calculation ? Boolean(env.calculationHistoryFlags?.().canUndo) : canUndo);
+  }
+
+  function redoAvailable() {
+    return (env.settings.undoScope === "notebook" && notebookRedoOrder.length > 0) || (activeSnapshot?.page.calculation ? Boolean(env.calculationHistoryFlags?.().canRedo) : canRedo);
+  }
+
   function queueHistory(command: "undo_notebook" | "redo_notebook", label: UiText, announce = false) {
     if (!env.tauriAvailable || transactionFailed) return;
     flushInkCommit();
@@ -2392,12 +2407,22 @@ export function createSession(env: SessionEnvironment) {
           }
           editGeneration += 1;
           applySnapshot(result.snapshot);
-          canUndo = result.canUndo || notebookUndoOrder.length > 0;
-          canRedo = result.canRedo || notebookRedoOrder.length > 0;
+          // Page-local flags; the notebook-scope getters add the notebook order themselves.
+          canUndo = result.canUndo;
+          canRedo = result.canRedo;
           status = notice("workspace.savedRevision", { "label": label, "revision": revision });
           if (announce) env.navigation.announceTouchHistory(command === "undo_notebook" ? notice("workspace.undo") : notice("workspace.redo"));
         } catch (error) {
-          reportCommitFailure(label, error);
+          if (!nothingToReplay(error)) {
+            reportCommitFailure(label, error);
+            return;
+          }
+          // Rust has no step left for this page: nothing changed, so refresh the flags instead.
+          const order = command === "undo_notebook" ? notebookUndoOrder : notebookRedoOrder;
+          const index = lastPageActionIndex(order, activePageId);
+          if (index >= 0) order.splice(index, 1);
+          if (command === "undo_notebook") canUndo = false;
+          else canRedo = false;
         }
       })
       .finally(() => {
@@ -2827,8 +2852,8 @@ export function createSession(env: SessionEnvironment) {
     set images(value: typeof images) { images = value; },
     get shapes() { return shapes; },
     set shapes(value: typeof shapes) { shapes = value; },
-    get canUndo() { return (env.settings.undoScope === "notebook" && notebookUndoOrder.length > 0) || (activeSnapshot?.page.calculation ? Boolean(env.calculationHistoryFlags?.().canUndo) : canUndo); },
-    get canRedo() { return (env.settings.undoScope === "notebook" && notebookRedoOrder.length > 0) || (activeSnapshot?.page.calculation ? Boolean(env.calculationHistoryFlags?.().canRedo) : canRedo); },
+    get canUndo() { return undoAvailable(); },
+    get canRedo() { return redoAvailable(); },
     get pendingTransactions() { return pendingTransactions; },
     get transactionFailed() { return transactionFailed; },
     get inkPending() { return inkPending; },
