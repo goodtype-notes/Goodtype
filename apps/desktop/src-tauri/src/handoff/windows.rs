@@ -290,6 +290,13 @@ pub fn apply(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
 }
 static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 pub fn receive(app: tauri::AppHandle, raw: String) {
+    receive_with_start(app, raw, Intake::take_start_folder);
+}
+pub(super) fn receive_with_start(
+    app: tauri::AppHandle,
+    raw: String,
+    start: impl FnOnce(&Intake) -> Option<StartFolder> + Send + 'static,
+) {
     tauri::async_runtime::spawn(async move {
         let Ok(_permit) = WAITERS.try_acquire() else {
             report(&app, "handoff.busy");
@@ -358,6 +365,7 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
             status: "waiting".into(),
             folder: folder.to_string_lossy().into(),
             error: None,
+            start_folder: start(&app.state::<Intake>()),
         };
         publish(&app, &display);
         if let Some(window) = app.get_webview_window("main") {
@@ -412,7 +420,7 @@ pub fn receive(app: tauri::AppHandle, raw: String) {
                                 created: Instant::now(),
                                 addon_id: source.addon_id.clone(),
                                 bytes,
-                                link: link.clone(),
+                                file: link.file.clone(),
                             },
                         );
                         return Ok(());

@@ -6,7 +6,8 @@
   "target": "x86_64-pc-windows-msvc",
   "transport": "content",
   "requires": [
-    "link-handoff-v0"
+    "link-handoff-v0",
+    "handoff-followers-v0"
   ],
   "permissions": [
     "handoff-folder"
@@ -23,7 +24,9 @@
       "exam": "Exam",
       "other": "Other",
       "number": "No.",
-      "openSource": "Import from OPAL"
+      "openSource": "Import from OPAL",
+      "solutionsFollow": "File solutions with exercises",
+      "exerciseSolution": "Exercises and solutions"
     },
     "de": {
       "name": "OPAL-Redesign-Übergabe",
@@ -34,7 +37,9 @@
       "exam": "Prüfung",
       "other": "Sonstiges",
       "number": "Nr.",
-      "openSource": "Aus OPAL importieren"
+      "openSource": "Aus OPAL importieren",
+      "solutionsFollow": "Lösungen zu den Übungen legen",
+      "exerciseSolution": "Übungen und Lösungen"
     }
   },
   "contents": {

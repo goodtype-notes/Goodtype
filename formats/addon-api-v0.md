@@ -555,14 +555,23 @@ All parameter names are unique. Links are at most 2000 characters; duplicate
 known parameters and invalid values are rejected, unknown parameters ignored.
 
 `subgroup` is an optional closed `{param}` object naming one declared enum detail.
-Other names and integer details MUST be rejected. When its link parameter is
-present, remembered targets are keyed by both the group and raw enum value;
-otherwise they use the group alone. Group-only legacy targets remain group-level.
-Exact matches preselect that notebook. Otherwise a remembered target of the same
-group suggests a new notebook in that target's library folder, named
-"<groupTitle> – <localized subgroup label>". The sheet also offers the current
-notebook and a browser for any other notebook, an editable new name and an
-existing library folder. Every destination is resolved inside the selected
+Other names and integer details MUST be rejected. Links are keyed by the group and the raw
+subgroup value (or the group alone without one) and point to a Library-relative **folder**,
+never a notebook. Older notebook links migrate once to their notebook's parent folder; links
+that no longer resolve inside the current library are dropped. Imports never create or move a
+link: the user links explicitly in the sheet ("Link folder", or "Always use this folder") or in
+the addon's settings.
+
+`followers` (host feature `handoff-followers-v0`, at most 4) lets one subgroup share another's
+link, e.g. `{"subgroup":"solution","follows":"exercise","label":"solutionsFollow",
+"combinedLabel":"exerciseSolution"}`. Both values must be enum values of the subgroup detail,
+a followed subgroup cannot itself follow, and both keys must exist in both string tables. The
+addon's settings show one switch per follower, on by default; while on, the follower uses the
+followed subgroup's link key and the sheet names the link with `combinedLabel`. A pack that
+declares followers must list `handoff-followers-v0` in `requires`.
+
+The sheet chooses a folder, then either a new notebook in it or an existing notebook in it
+(the current notebook is offered too). Every destination is resolved inside the selected
 library by Rust; frontend absolute paths never expand notebook authority.
 
 The host registers `goodtype://` only while a compatible enabled owner exists,
@@ -580,6 +589,7 @@ and addon details disclose the named Downloads folder and the one-PDF scope.
 
 | API | Changes | Breaking changes |
 | --- | --- | --- |
+| `goodtype-api 0.1` (2026-12-09) | `handoff-followers-v0`; handoff links point to folders, are created only explicitly, and the Library open sets a one-shot in-memory start folder instead of a persisted last folder. | Additive feature; older hosts reject packs that require it. |
 | `goodtype-api 0.1` (2026-12-01) | Optional enum-backed `subgroup`, validated HTTPS `open` Library entries with persisted last folder, library-contained destination choices, and successful-import-only remembered targets. | Additive. |
 | `goodtype-api 0.1` (2026-11-30) | `link-handoff-v0`: declarative content-pack handoffs, `handoff-folder` permission, per-addon folder and confirmed-target state. | Additive; older hosts reject the required host feature. |
 | `goodtype-api 0.1` | Initial beta specification for manifest v1, index format 1 and session v0. Documents the retained CLI adapter. | Initial version. |
@@ -702,7 +712,7 @@ free endpoint releases follow proposal review or the two direct-apply opt-ins.
 
 ## Minimum host features
 
-Manifests may declare `requires: ["end-caps", "group-stretch", "path-edit-v0", "scoped-reads-v0", "link-handoff-v0"]`.
+Manifests may declare `requires: ["end-caps", "group-stretch", "path-edit-v0", "scoped-reads-v0", "link-handoff-v0", "handoff-followers-v0"]`.
 The field is optional and omitted when empty. The host accepts at most 16 unique
 identifier-safe feature names (lowercase ASCII letters/digits separated by hyphens,
 using the same bounded identifier validation as contribution IDs). Unknown requirements
@@ -904,13 +914,12 @@ The label key must exist in both manifest language tables. The Windows Library l
 handoff owners with this entry beside the notebook creation actions. The host resolves the URL
 from the declaration and opens the default browser; Goodtype makes no network request.
 The command accepts only the addon ID and a Library-relative folder, validated by Rust.
-That folder is persisted per addon as `lastFolder` in addon policy, also updated after successful
-handoff imports into newly created notebooks. Preselection uses the exact group/subgroup target,
-then a new notebook in a same-group target's folder, then a new notebook in the last folder,
-then the Library root. Rust resolves stored relative folders at use time; a missing, renamed or
-out-of-library folder silently falls back to root. Every confirmed successful page import learns
-the target automatically through a one-shot Rust confirmation. There is no Remember toggle.
-Removing the addon removes its last folder and learned targets.
+That folder becomes an in-memory start folder: it applies to the next handoff proposal only,
+is replaced by the next open, and is never persisted (an old persisted `lastFolder` is ignored).
+Default destination: the exact link, then the start folder, then a folder linked for another
+subgroup of the same group, then the Library root. When there is no link but a start folder,
+the sheet first asks "Link folder" or "Just this once". Rust validates every folder at use
+time. Removing the addon removes its links and follower choices.
 
 String table keys accept camelCase as well as existing kebab-case keys; `openSource` is a valid key.
 

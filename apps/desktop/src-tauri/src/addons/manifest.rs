@@ -246,6 +246,7 @@ pub(super) enum Error {
 pub(super) fn supported_feature(feature: &str) -> bool {
     [
         "link-handoff-v0",
+        "handoff-followers-v0",
         "end-caps",
         "group-stretch",
         "path-edit-v0",

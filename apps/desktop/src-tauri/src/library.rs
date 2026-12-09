@@ -1121,15 +1121,10 @@ pub(crate) fn current_root(
 
 /// Handoff destinations are existing notebooks contained by the selected library.
 /// This only returns relative paths; admission still goes through open_library_notebook.
-pub(crate) fn handoff_location(
-    app: &tauri::AppHandle,
-    roots: &AllowedRoots,
+pub(crate) fn contained_handoff_location(
+    library: &Path,
     target: &Path,
 ) -> Result<(String, String), String> {
-    let library = current_root(app, roots)?;
-    contained_handoff_location(&library, target)
-}
-fn contained_handoff_location(library: &Path, target: &Path) -> Result<(String, String), String> {
     let library = library.canonicalize().map_err(|e| e.to_string())?;
     let target = target.canonicalize().map_err(|e| e.to_string())?;
     let relative = target
