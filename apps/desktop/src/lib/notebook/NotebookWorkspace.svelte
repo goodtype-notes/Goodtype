@@ -2572,15 +2572,15 @@
       return;
     }
     if (!(event.ctrlKey || event.metaKey)) return;
-    if (event.key.toLowerCase() === "z" && event.shiftKey && session.canRedo) {
+    // Decide the direction from the keys first: Ctrl+Shift+Z with nothing to redo does nothing.
+    const key = event.key.toLowerCase();
+    const redo = key === "y" || (key === "z" && event.shiftKey);
+    if (redo && session.canRedo) {
       event.preventDefault();
       session.redo();
-    } else if (event.key.toLowerCase() === "z" && session.canUndo) {
+    } else if (key === "z" && !event.shiftKey && session.canUndo) {
       event.preventDefault();
       session.undo();
-    } else if (event.key.toLowerCase() === "y" && session.canRedo) {
-      event.preventDefault();
-      session.redo();
     }
   }
 
