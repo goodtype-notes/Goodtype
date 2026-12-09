@@ -88,3 +88,11 @@ test('only the one PR merged into the branch as this commit counts as its source
   assert.equal(mergedPullRequest([pr(1, 'dev'), pr(2, 'dev')], 'merge', 'dev'), null);
   assert.equal(mergedPullRequest([], 'merge', 'main'), null);
 });
+
+test('every workflow action is pinned to a full commit, since built packages get signed', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const workflow = await readFile(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const uses = [...workflow.matchAll(/^\s*-?\s*uses:\s*(\S+)/gm)].map((match) => match[1]);
+  assert.ok(uses.length > 0);
+  for (const action of uses) assert.match(action, /@[0-9a-f]{40}$/, `${action} must be pinned to a commit SHA.`);
+});
