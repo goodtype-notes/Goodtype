@@ -159,7 +159,8 @@
 
   import { openPage as readHelperPage } from "../ipc/notebook";
   let summaryDraft = $state<{ pageId: string; prompt: string; version: number }>();
-  let helperPages = $state<import("../helper/PageAttachments.svelte").AttachmentPage[]>([]);
+  // Raw: these hold whole page snapshots, and the helper preview reads every stroke (see InkSurface).
+  let helperPages = $state.raw<import("../helper/PageAttachments.svelte").AttachmentPage[]>([]);
   const helperPageIds = $derived(session.pageEntries.map(entry => entry.id).join("\n"));
   $effect(() => {
     if (!aiPanelOpen) return;

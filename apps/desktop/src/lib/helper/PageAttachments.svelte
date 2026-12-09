@@ -7,7 +7,7 @@
   let openState = $state(false);
   let trigger = $state<HTMLButtonElement>();
   let popover = $state<HTMLDivElement>();
-  let previewPage = $state<AttachmentPage>();
+  let previewPage = $state.raw<AttachmentPage>();
   let preview = $state<HTMLDivElement>();
   let previewTrigger: HTMLButtonElement | undefined;
   let query = $state("");
