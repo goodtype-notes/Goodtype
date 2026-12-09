@@ -521,16 +521,19 @@ fn move_entries(
 
     // Path-based favourites below every moved folder become stale. If their atomic preferences
     // write fails, restore the filesystem too so the whole user action still fails together.
-    let mut shelf = read_shelf(root);
-    let before = shelf.favourites.len();
-    shelf.favourites.retain(|favourite| {
-        !source_paths
-            .iter()
-            .any(|path| favourite == path || favourite.starts_with(&format!("{path}/")))
+    let forgotten = read_shelf_for_update(root).and_then(|mut shelf| {
+        let before = shelf.favourites.len();
+        shelf.favourites.retain(|favourite| {
+            !source_paths
+                .iter()
+                .any(|path| favourite == path || favourite.starts_with(&format!("{path}/")))
+        });
+        if shelf.favourites.len() == before {
+            return Ok(());
+        }
+        write_shelf(root, &shelf)
     });
-    if shelf.favourites.len() != before
-        && let Err(error) = write_shelf(root, &shelf)
-    {
+    if let Err(error) = forgotten {
         let mut rollback_failed = false;
         for (_, original, moved, _) in planned.iter().rev() {
             rollback_failed |= fs::rename(moved, original).is_err();
@@ -739,6 +742,32 @@ fn read_shelf(root: &Path) -> Shelf {
         .unwrap_or_default()
 }
 
+/// The shelf for a read-modify-write. A shelf that will not parse or is oversized is set aside
+/// first, so the write that follows cannot replace favourites someone may still want back; one
+/// that cannot be read at all is refused rather than written over.
+fn read_shelf_for_update(root: &Path) -> Result<Shelf, String> {
+    let Ok(path) = internal_file(root, SHELF_FILE, false) else {
+        return Ok(Shelf::default());
+    };
+    let damaged = match goodtype_core::storage::files::read_bounded(&path, MAX_SHELF_BYTES) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(shelf) => return Ok(shelf),
+            Err(error) => error.to_string(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Shelf::default());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => error.to_string(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let kept = crate::store::set_aside(&path)?;
+    eprintln!(
+        "the library shelf is damaged ({damaged}); kept as {}",
+        kept.display()
+    );
+    Ok(Shelf::default())
+}
+
 fn write_shelf(root: &Path, shelf: &Shelf) -> Result<(), String> {
     // Atomically, like every other store-owned file: a starred shelf is cheap to lose track of
     // and annoying to rebuild, and a plain write left a truncated file after a hard power-off.
@@ -756,7 +785,7 @@ fn write_shelf(root: &Path, shelf: &Shelf) -> Result<(), String> {
 /// folder — the star is dropped. Losing a star on a rename is a small surprise; a Favoriten view
 /// full of entries that no longer exist is a broken one.
 fn forget_favourite(root: &Path, path: &str) -> Result<(), String> {
-    let mut shelf = read_shelf(root);
+    let mut shelf = read_shelf_for_update(root)?;
     let before = shelf.favourites.len();
     shelf
         .favourites
@@ -879,19 +908,23 @@ pub async fn set_library_favourite(
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let root = current_root(&app, &roots)?;
-        // Resolve even when un-starring: a path the library cannot vouch for has no business being
-        // written into its preferences.
-        resolve(&root, &path)?;
-        let mut shelf = read_shelf(&root);
-        shelf.favourites.retain(|existing| existing != &path);
-        if favourite {
-            shelf.favourites.push(path);
-        }
-        write_shelf(&root, &shelf)?;
-        Ok(shelf.favourites)
+        set_favourite(&root, path, favourite)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn set_favourite(root: &Path, path: String, favourite: bool) -> Result<Vec<String>, String> {
+    // Resolve even when un-starring: a path the library cannot vouch for has no business being
+    // written into its preferences.
+    resolve(root, &path)?;
+    let mut shelf = read_shelf_for_update(root)?;
+    shelf.favourites.retain(|existing| existing != &path);
+    if favourite {
+        shelf.favourites.push(path);
+    }
+    write_shelf(root, &shelf)?;
+    Ok(shelf.favourites)
 }
 
 /// Every favourite that still exists, as full entries ready for the shelf.
@@ -1472,6 +1505,24 @@ mod tests {
         forget_favourite(root.path(), "Semester 3").unwrap();
 
         assert_eq!(read_shelf(root.path()).favourites, vec!["Semester 30"]);
+    }
+
+    #[test]
+    fn a_malformed_shelf_is_set_aside_before_the_next_star_is_written() {
+        let root = library();
+        let internal = root.path().join(INTERNAL_DIR);
+        fs::write(internal.join(SHELF_FILE), b"{broken").unwrap();
+
+        let favourites = set_favourite(root.path(), "Semester 3".to_owned(), true).unwrap();
+
+        assert_eq!(favourites, vec!["Semester 3"]);
+        let kept: Vec<_> = fs::read_dir(&internal)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("shelf.json.corrupt-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(internal.join(&kept[0])).unwrap(), b"{broken");
     }
 
     /// Preferences must never be the reason a library will not open.
