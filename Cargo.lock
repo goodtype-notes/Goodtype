@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "goodtype-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "miniz_oxide",
  "serde",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "goodtype-desktop"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "goodtype-mcp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "goodtype-typst"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "goodtype-core",
@@ -8303,7 +8303,7 @@ checksum = "9440ea3e5aeabb0ac63af70daf835274065238cdd0cec83418f417eae38bacee"
 
 [[package]]
 name = "xtask"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "image",
  "resvg",
