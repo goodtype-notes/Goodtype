@@ -168,7 +168,11 @@ export function createSession(env: SessionEnvironment) {
   /** Operations in flight whose reply replaces the active page; see `replacingPage`. */
   let replacingPageCount = $state(0);
 
-  const pageInputLocked = $derived(replacingPageCount > 0);
+  let transactionFailed = $state(false);
+
+  // A failed save is resolved only by Reopen, which replaces the page, so no new input may
+  // land in a state that will be thrown away. The save warning stays visible meanwhile.
+  const pageInputLocked = $derived(replacingPageCount > 0 || transactionFailed);
 
   /**
    * Bumped by every local edit, so an operation that awaited Rust can tell whether the writer
@@ -217,8 +221,6 @@ export function createSession(env: SessionEnvironment) {
   let canRedo = $state(false);
 
   let pendingTransactions = $state(0);
-
-  let transactionFailed = $state(false);
 
   /// Set while saving is blocked only by unresolved recovered work. Resolving it resumes saving
   /// and retries the refused local edit, if there was one.

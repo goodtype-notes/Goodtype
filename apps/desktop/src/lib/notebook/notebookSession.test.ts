@@ -16,7 +16,7 @@ const ipc = vi.hoisted(() => ({
   open: vi.fn(), page: vi.fn(), focus: vi.fn(), commit: vi.fn(), history: vi.fn(), structure: vi.fn(),
   move: vi.fn(), add: vi.fn(), close: vi.fn(), reorder: vi.fn(), presets: vi.fn(),
   prepareReaction: vi.fn(), applyReaction: vi.fn(),
-  insertProposal: vi.fn(), restore: vi.fn(), discard: vi.fn(),
+  insertProposal: vi.fn(), restore: vi.fn(), discard: vi.fn(), cover: vi.fn(),
 }));
 vi.mock("../ipc/helper", async original => ({ ...await original<typeof import("../ipc/helper")>(),
   helperInsertProposal: ipc.insertProposal,
@@ -37,7 +37,7 @@ vi.mock("../ipc/workspace", () => ({
 vi.mock("../ipc/presets", () => ({ listTypstPresets: ipc.presets }));
 vi.mock("../ipc/recovery", () => ({ listRecoveryCandidates: async () => [],
   restoreRecoveryCandidate: ipc.restore, discardRecoveryCandidate: ipc.discard }));
-vi.mock("../library/cover", () => ({ notebookCover: async () => null }));
+vi.mock("../library/cover", () => ({ notebookCover: ipc.cover }));
 vi.mock("../pdf/document", () => ({ releasePdfDocuments: async () => {} }));
 
 const sessions: ReturnType<typeof createSession>[] = [];
@@ -55,6 +55,7 @@ beforeEach(() => {
   ipc.add.mockResolvedValue(result(snapshot()));
   ipc.close.mockResolvedValue(undefined);
   ipc.presets.mockResolvedValue([]);
+  ipc.cover.mockResolvedValue(null);
   ipc.commit.mockImplementation(async (_root, value) => result(value));
 });
 afterEach(() => {
@@ -858,4 +859,20 @@ describe("measured calculation page heights", () => {
     session.calculationHeight("page-002", 400);
     expect(height(session)).toEqual({ entry: 400, snapshot: 400 });
   });
+});
+
+describe("page input around a failed save and a close", () => {
+  it("locks page input while a failed save waits for Reopen", async () => {
+    const { session } = workspace();
+    ipc.commit.mockRejectedValueOnce({ code: "operation_failed", details: "disk busy" });
+    session.queueCommit("Edit A");
+    expect(await session.persist()).toBe(false);
+    expect(session.transactionFailed).toBe(true);
+    expect(session.pageInputLocked).toBe(true);
+
+    await session.reopen();
+    expect(session.transactionFailed).toBe(false);
+    expect(session.pageInputLocked).toBe(false);
+  });
+
 });
