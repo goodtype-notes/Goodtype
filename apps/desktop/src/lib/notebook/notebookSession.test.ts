@@ -777,3 +777,85 @@ describe("history that Rust has run out of", () => {
     expect(ipc.commit).toHaveBeenCalledTimes(commits + 1);
   });
 });
+
+describe("measured calculation page heights", () => {
+  function calculationPage(id: string): NotebookSnapshot {
+    const value = snapshot(id);
+    if (id === "page-002") {
+      value.page.calculation = { id: "calc-001", sourcePath: "calculations/calc-001.ipynb", partId: "part-001" };
+      value.page.geometry = { ...value.page.geometry, heightPt: 84 };
+    }
+    value.manifest.pages = value.manifest.pages.map(page => page.id === "page-002"
+      ? { ...page, geometry: { ...page.geometry, heightPt: 84 } } : page);
+    return value;
+  }
+  const height = (session: ReturnType<typeof createSession>) => {
+    const entry = session.pageEntries.find(page => page.id === "page-002")!;
+    return { entry: entry.geometry.heightPt, snapshot: entry.snapshot?.page.geometry.heightPt };
+  };
+
+  /** Keeps the calculation page in view, so it stays loaded as the neighbour of the page above. */
+  function inView(session: ReturnType<typeof createSession>) {
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private callback: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe() { this.callback([{ isIntersecting: true }]); }
+      disconnect() {}
+    });
+    session.observePage({} as HTMLElement, "page-002");
+  }
+
+  beforeEach(() => {
+    ipc.page.mockImplementation(async (_root, id) => calculationPage(id));
+    ipc.focus.mockImplementation(async (_root, id) => result(calculationPage(id)));
+  });
+
+  it("keeps the measured height when focus moves to the page above", async () => {
+    const { session } = workspace();
+    session.applySnapshot(calculationPage("page-001"));
+    inView(session);
+    await session.activatePage("page-002");
+    session.calculationHeight("page-002", 900);
+    // The outgoing page is re-opened with its stored 84 pt and re-reports what it measured while
+    // it is still active, before Rust answers the focus request. Nothing re-reports after that.
+    ipc.focus.mockImplementationOnce(async (_root, id) => {
+      session.calculationHeight("page-002", 900);
+      return result(calculationPage(id));
+    });
+    await session.activatePage("page-001");
+    expect(session.activePageId).toBe("page-001");
+    expect(height(session)).toEqual({ entry: 900, snapshot: 900 });
+  });
+
+  it("keeps the measured height for an evicted page across a page switch", async () => {
+    const { session } = workspace();
+    session.applySnapshot(calculationPage("page-001"));
+    await session.activatePage("page-002");
+    session.calculationHeight("page-002", 900);
+    await session.activatePage("page-001");
+    expect(height(session).snapshot).toBeUndefined();
+    await session.activatePage("page-003");
+    expect(height(session).entry).toBe(900);
+  });
+
+  it("shows the measured height on return but leaves the stored page unchanged", async () => {
+    const { session } = workspace();
+    session.applySnapshot(calculationPage("page-001"));
+    await session.activatePage("page-002");
+    session.calculationHeight("page-002", 900);
+    await session.activatePage("page-001");
+    await session.activatePage("page-002");
+    expect(session.activeGeometry.heightPt).toBe(900);
+    expect(session.activeSnapshot?.page.geometry.heightPt).toBe(84);
+  });
+
+  it("still applies a height that really changed", async () => {
+    const { session } = workspace();
+    session.applySnapshot(calculationPage("page-001"));
+    inView(session);
+    await session.activatePage("page-002");
+    session.calculationHeight("page-002", 900);
+    await session.activatePage("page-001");
+    session.calculationHeight("page-002", 400);
+    expect(height(session)).toEqual({ entry: 400, snapshot: 400 });
+  });
+});

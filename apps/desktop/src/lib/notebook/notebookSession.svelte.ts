@@ -271,6 +271,13 @@ export function createSession(env: SessionEnvironment) {
 
   const nearPageIds = new Set<string>();
 
+  /**
+   * Calculation pages are stored with a placeholder height; the real one is measured after an
+   * async layout. Every fresh snapshot of such a page carries the placeholder again, so the last
+   * measured height is kept here and put back, or the page collapses and the view jumps.
+   */
+  const measuredCalculationHeights = new Map<string, number>();
+
   const pageNodes = new Map<string, HTMLElement>();
 
   let residencyFrame = 0;
@@ -300,6 +307,7 @@ export function createSession(env: SessionEnvironment) {
   }
 
   function clearNotebookCaches() {
+    measuredCalculationHeights.clear();
     env.resetWorkspaceEditors();
     env.navigation.stopTouchInertia();
     clearTypstCache();
@@ -596,10 +604,15 @@ export function createSession(env: SessionEnvironment) {
     // A4 page, which meant the first stroke on a template erased the paper it was drawn on and
     // flattened any page that was not A4.
     activeBackground = snapshot.page.background;
-    activeGeometry = snapshot.page.geometry;
+    // Only the frame takes the measured height; the active snapshot stays as stored, because a
+    // calculation page commits it unchanged.
+    activeGeometry = withMeasuredHeight(snapshot).page.geometry;
     const previousPages = new Map(pageEntries.map((entry) => [entry.id, entry]));
     pageEntries = snapshot.manifest.pages.map((page) => ({
       ...page,
+      geometry: measuredCalculationHeights.has(page.id)
+        ? { ...page.geometry, heightPt: measuredCalculationHeights.get(page.id)! }
+        : page.geometry,
       snapshot:
         page.id === snapshot.page.id
           ? snapshot
@@ -705,7 +718,14 @@ export function createSession(env: SessionEnvironment) {
   function replacePageSnapshot(pageId: string, snapshot: NotebookSnapshot | null) {
     const previous = pageEntries.find((entry) => entry.id === pageId)?.snapshot;
     if (previous && snapshot) notePageSaved(previous, snapshot);
-    pageEntries = pageEntries.map((entry) => entry.id === pageId ? { ...entry, snapshot } : entry);
+    const next = snapshot && withMeasuredHeight(snapshot);
+    pageEntries = pageEntries.map((entry) => entry.id === pageId ? { ...entry, snapshot: next } : entry);
+  }
+
+  function withMeasuredHeight(snapshot: NotebookSnapshot): NotebookSnapshot {
+    const heightPt = snapshot.page.calculation ? measuredCalculationHeights.get(snapshot.page.id) : undefined;
+    if (heightPt === undefined || snapshot.page.geometry.heightPt === heightPt) return snapshot;
+    return { ...snapshot, page: { ...snapshot.page, geometry: { ...snapshot.page.geometry, heightPt } } };
   }
 
   /** A new revision of a loaded page means it saved; loading or evicting it is not a change. */
@@ -1443,8 +1463,11 @@ export function createSession(env: SessionEnvironment) {
   function calculationHeight(pageId: string, heightPt: number, originRoot = root) {
     if (originRoot !== root) return;
     const entry = pageEntries.find(entry => entry.id === pageId);
-    const current = pageId === activePageId ? activeGeometry.heightPt : entry?.snapshot?.page.geometry.heightPt ?? entry?.geometry.heightPt;
-    if (current !== undefined && Math.abs(current - heightPt) < 0.01) return;
+    measuredCalculationHeights.set(pageId, heightPt);
+    // The active page and its entry can disagree while a fresh snapshot is being installed, so
+    // both must already hold this height before there is nothing to do.
+    const same = (value: number | undefined) => value !== undefined && Math.abs(value - heightPt) < 0.01;
+    if ((pageId !== activePageId || same(activeGeometry.heightPt)) && (!entry || same(entry.snapshot?.page.geometry.heightPt ?? entry.geometry.heightPt))) return;
     const anchor = env.pageViewport?.querySelector<HTMLElement>("[data-calculation-cell].selected");
     const top = anchor?.getBoundingClientRect().top;
     if (pageId === activePageId) activeGeometry = { ...activeGeometry, heightPt };
