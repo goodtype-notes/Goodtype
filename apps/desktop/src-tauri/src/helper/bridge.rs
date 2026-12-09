@@ -1955,8 +1955,10 @@ mod change_permission_tests {
 
     #[test]
     fn python_cells_never_also_covers_appending_to_an_existing_page() {
-        let mut p = HelperPermissions::default();
-        p.cells = Permission::Never;
+        let mut p = HelperPermissions {
+            cells: Permission::Never,
+            ..Default::default()
+        };
         let append = json!({"pageType":"python","targetPageId":"page-007"});
         assert!(change_allowed("propose_page", &append, RequestMode::Propose, &p).is_err());
         // A new page is still governed by the new-page category alone.
