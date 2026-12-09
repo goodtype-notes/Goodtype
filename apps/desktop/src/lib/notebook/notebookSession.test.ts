@@ -5,6 +5,9 @@ import { DEFAULT_SETTINGS } from "../settings";
 import { notice } from "../i18n";
 import type { NotebookSnapshot } from "../ipc/types";
 import type { Proposal } from "../ipc/helper";
+import { pageDelta } from "../ipc/pageDelta";
+import * as outline from "../ink/outline";
+import { preparedStrata } from "../ink/prepare";
 import type { Stroke } from "../model";
 import type { ShapeView } from "./pageView";
 import { TakenShapes } from "./InkSurface.svelte";
@@ -55,7 +58,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const session of sessions.splice(0)) session.dispose();
-  vi.useRealTimers(); vi.resetAllMocks(); vi.unstubAllGlobals();
+  vi.useRealTimers(); vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllGlobals();
 });
 
 function snapshot(pageId = "page-001"): NotebookSnapshot {
@@ -494,13 +497,95 @@ describe("preset change notices (P2)", () => {
   });
 });
 
-describe("whole-shape erasing", () => {
-  const stroke: Stroke = {
+const stroke: Stroke = {
     id: "ink-1", zIndex: 1, tool: "pen", color: "#000000", widthPt: 2, pattern: "solid", pressure: false,
     taper: 0, opacity: 1, groupId: null,
     points: [{ x: 10, y: 10, pressure: 0.5, timeMs: 0, tiltX: 0, tiltY: 0 }, { x: 40, y: 10, pressure: 0.5, timeMs: 8, tiltX: 0, tiltY: 0 }],
     transform: { translateX: 0, translateY: 0, scaleX: 1, scaleY: 1, rotation: 0 },
-  };
+};
+
+describe("ink across page replacement", () => {
+  function keepFirstPageNearby(session: ReturnType<typeof createSession>) {
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private callback: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe() { this.callback([{ isIntersecting: true }]); }
+      disconnect() {}
+    });
+    session.observePage({} as HTMLElement, "page-001");
+  }
+
+  it.each(["page switch", "undo"])("preserves the first delta after %s", async (action) => {
+    const { session } = workspace();
+    const page = snapshot();
+    const layer = page.inkLayers[0];
+    layer.strokes = [structuredClone(stroke)];
+    page.inkLayers.push({ ...layer, id: "ink-002",
+      strokes: [{ ...structuredClone(stroke), id: "other-layer" }] });
+    page.page.inkLayers.push({ id: "ink-002", path: "ink/page-001-layer-002.ink" });
+    session.applySnapshot(page);
+    const confirmation = structuredClone(page);
+    if (action === "page switch") {
+      ipc.page.mockImplementation(async (_root, id) => id === page.page.id ? structuredClone(page) : snapshot(id));
+      keepFirstPageNearby(session);
+      await session.activatePage("page-002");
+      expect(session.activePageId).toBe("page-002");
+      const neighbor = session.pageEntries.find(entry => entry.id === page.page.id)!;
+      expect(session.neighborStrokesFor(neighbor)).toHaveLength(2);
+      ipc.focus.mockResolvedValueOnce(result(confirmation));
+      await session.activatePage("page-001");
+      expect(session.activePageId).toBe("page-001");
+    } else {
+      ipc.history.mockResolvedValueOnce(result(confirmation));
+      await session.routeHistory("undo_notebook", "Undo");
+      await session.persist();
+      expect(ipc.history).toHaveBeenCalledOnce();
+    }
+
+    const appended = { ...structuredClone(stroke), id: "new-ink" };
+    session.changeStrokes([...session.strokes, appended], "Ink");
+    await session.persist();
+    const [, saved, base] = ipc.commit.mock.lastCall!;
+    const delta = pageDelta(saved, base);
+    expect(delta.inkLayers.map(layer => layer.strokes)).toEqual([
+      [{ kind: "reuse", id: stroke.id }, { kind: "put", stroke: appended }],
+      [{ kind: "reuse", id: "other-layer" }],
+    ]);
+    expect(JSON.stringify(delta)).toBe(JSON.stringify(pageDelta(saved, structuredClone(confirmation))));
+    for (const [index, layer] of base.inkLayers.entries()) {
+      expect(layer.strokes[0]).toBe(saved.inkLayers[index].strokes[0]);
+    }
+  });
+
+  it("only rebuilds outlines for changed ink when switching away and back", async () => {
+    const { session } = workspace();
+    const page = snapshot();
+    page.inkLayers[0].strokes = [structuredClone(stroke), { ...structuredClone(stroke), id: "edited" }];
+    session.applySnapshot(page);
+    ipc.page.mockImplementation(async (_root, id) => id === page.page.id ? structuredClone(page) : snapshot(id));
+    keepFirstPageNearby(session);
+    const build = vi.spyOn(outline, "outlinePath");
+    const original = await preparedStrata(session.strokes, [], 0);
+    const buildsPerStroke = build.mock.calls.length / 2;
+    expect(buildsPerStroke).toBeGreaterThan(0);
+    build.mockClear();
+
+    await session.activatePage("page-002");
+    const neighbor = session.pageEntries.find(entry => entry.id === page.page.id)!;
+    expect(await preparedStrata(session.neighborStrokesFor(neighbor), [], 0)).toEqual(original);
+    expect(build).not.toHaveBeenCalled();
+
+    const edited = structuredClone(page);
+    edited.inkLayers[0].strokes[1].points[1].y += 15;
+    ipc.focus.mockResolvedValueOnce(result(edited));
+    await session.activatePage(page.page.id);
+    const updated = await preparedStrata(session.strokes, [], 0);
+    expect(build).toHaveBeenCalledTimes(buildsPerStroke);
+    expect(updated).not.toEqual(original);
+    expect(updated).toEqual(await preparedStrata(structuredClone(edited.inkLayers[0].strokes), [], 0));
+  });
+});
+
+describe("whole-shape erasing", () => {
   const shape = (id: string, zIndex: number): ShapeView => ({
     id, x: 100, y: 100, rotation: 0, scale: 1, zIndex, readingOrder: zIndex,
     geometry: { kind: "line", start: { x: 0, y: 0 }, end: { x: 50, y: 0 } },

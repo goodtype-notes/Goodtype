@@ -538,15 +538,30 @@ export function createSession(env: SessionEnvironment) {
     });
   }
 
-  function applySnapshot(snapshot: NotebookSnapshot) {
+  function snapshotWithReusedStrokes(snapshot: NotebookSnapshot, previous: Stroke[]): NotebookSnapshot {
+    if (!previous.length) return snapshot;
+    const reused = reuseStrokeObjects(strokesFromSnapshot(snapshot), previous);
+    let offset = 0;
+    const inkLayers = snapshot.inkLayers.map(layer => {
+      const end = offset + layer.strokes.length;
+      const strokes = reused.slice(offset, end);
+      offset = end;
+      return { ...layer, strokes };
+    });
+    return { ...snapshot, inkLayers };
+  }
+
+  function applySnapshot(incoming: NotebookSnapshot) {
     copiedGroups = [];
     env.selection.endMixedTransform(true);
     env.selection.exitGroup();
     env.selection.groupEdits = new Map();
     pageSession += 1;
-    if (activeSnapshot) notePageSaved(activeSnapshot, snapshot);
-    const previousEntry = pageEntries.find(entry => entry.id === snapshot.page.id);
-    const previousStrokes = snapshot.page.id === activePageId ? strokes : previousEntry ? neighborStrokesFor(previousEntry) : [];
+    if (activeSnapshot) notePageSaved(activeSnapshot, incoming);
+    const previousEntry = pageEntries.find(entry => entry.id === incoming.page.id);
+    const previousStrokes = incoming.page.id === activePageId ? strokes : previousEntry ? neighborStrokesFor(previousEntry) : [];
+    // The save baseline and the renderer must share the same stroke objects.
+    const snapshot = snapshotWithReusedStrokes(incoming, previousStrokes);
     env.selection.lassoObjectIds = [];
     // Whatever was scheduled describes the page being replaced, so it must not fire against the
     // one arriving.
@@ -595,7 +610,7 @@ export function createSession(env: SessionEnvironment) {
     }
     revision = snapshot.page.revision;
     createdAt = snapshot.manifest.createdAt;
-    strokes = reuseStrokeObjects(strokesFromSnapshot(snapshot), previousStrokes);
+    strokes = strokesFromSnapshot(snapshot);
     env.selection.lassoObjectIds = [];
     env.selection.selectedStrokeIds = [];
     shapes = shapeViewsFromSnapshot(snapshot);
@@ -825,7 +840,7 @@ export function createSession(env: SessionEnvironment) {
         try {
           const snapshot = await openPage(requestRoot, outgoing);
           if (!current()) return;
-          replacePageSnapshot(outgoing, snapshot);
+          replacePageSnapshot(outgoing, snapshotWithReusedStrokes(snapshot, strokes));
           // It renders as a neighbour from here on, so let it derive from the fresh bundle.
           dropNeighborStrokes(outgoing);
         } catch {
