@@ -2462,6 +2462,9 @@ export function createSession(env: SessionEnvironment) {
             if (index >= 0) notebookRedoOrder.splice(index, 1);
             notebookUndoOrder.push({ kind: "structure" });
           }
+          // Rust drops every page history on each page-list change, as it did when it was made.
+          notebookUndoOrder = notebookUndoOrder.filter((action) => action.kind !== "page");
+          notebookRedoOrder = notebookRedoOrder.filter((action) => action.kind !== "page");
           resetPageEntries();
           editGeneration += 1;
           applySnapshot(result.snapshot);
@@ -2473,7 +2476,15 @@ export function createSession(env: SessionEnvironment) {
           status = notice("workspace.pageListChange", { "label": label });
           if (announce) env.navigation.announceTouchHistory(command === "undo_page_structure" ? notice("workspace.undo") : notice("workspace.redo"));
         } catch (error) {
-          reportCommitFailure(label, error);
+          if (!nothingToReplay(error)) {
+            reportCommitFailure(label, error);
+            return;
+          }
+          const order = command === "undo_page_structure" ? notebookUndoOrder : notebookRedoOrder;
+          const index = lastStructureActionIndex(order);
+          if (index >= 0) order.splice(index, 1);
+          canUndo = notebookUndoOrder.length > 0;
+          canRedo = notebookRedoOrder.length > 0;
         }
       })
       .finally(() => {

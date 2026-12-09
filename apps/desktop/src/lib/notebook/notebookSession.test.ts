@@ -724,4 +724,34 @@ describe("history that Rust has run out of", () => {
     expect(session.transactionFailed).toBe(false);
     expect(session.canUndo).toBe(false);
   });
+
+  it("drops page entries from Redo when the page list is undone and redone", async () => {
+    const { session } = workspace();
+    const moved = snapshot("page-001");
+    moved.manifest.pages = [moved.manifest.pages[1], moved.manifest.pages[0], moved.manifest.pages[2]];
+    ipc.reorder.mockResolvedValue(result(moved));
+    await session.moveActivePage(1);
+    session.queueCommit("Draw on A");
+    await session.persist();
+    ipc.history.mockImplementation(async (_root, _command, id) => ({ ...result(snapshot(id)), canRedo: true }));
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    ipc.structure.mockResolvedValue({ ...result(snapshot()), canRedo: true });
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(ipc.structure).toHaveBeenLastCalledWith("old", "undo_page_structure", expect.any(String));
+
+    ipc.structure.mockResolvedValue(result(moved));
+    await session.routeHistory("redo_notebook", "Redo");
+    await session.persist();
+    expect(ipc.structure).toHaveBeenLastCalledWith("old", "redo_page_structure", expect.any(String));
+    expect(session.canRedo).toBe(false);
+
+    ipc.history.mockImplementation(nothingLeft);
+    const historyCalls = ipc.history.mock.calls.length;
+    await session.routeHistory("redo_notebook", "Redo");
+    await session.persist();
+    expect(ipc.history).toHaveBeenCalledTimes(historyCalls);
+    expect(session.transactionFailed).toBe(false);
+  });
 });
