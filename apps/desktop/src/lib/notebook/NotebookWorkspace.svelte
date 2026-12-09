@@ -355,7 +355,6 @@
     get queueCommit() { return session.queueCommit; },
     get root() { return session.root; },
     get scheduleInkCommit() { return session.scheduleInkCommit; },
-    get selectedInk() { return selectedInk; },
     get selectedShapes() { return selectedShapes; },
     get settings() { return settings; },
     get shapes() { return session.shapes; },
@@ -930,8 +929,6 @@
 
   /// Which quick controls the pocket carries for the tool in hand. Absent for tools that have
   /// nothing to set, so the rail shrinks back to bare tiles rather than showing an empty tray.
-  /// Whether the pocket edits a selection rather than the pen (specs/qol-wave.md section 2).
-  const selectedInk = $derived(session.strokes.filter((stroke) => selection.selectedStrokeIds.includes(stroke.id)));
   const selectedShape = $derived(session.shapes.find((shape) => shape.id === selection.selectedShapeId) ?? null);
   const selectedShapeCaps = $derived(selectedShape && supportsShapeCaps(selectedShape.geometry) ? {
     startCap: selectedShape.style.startCap,
@@ -948,7 +945,8 @@
   }
 
   const selectedShapes = $derived(session.shapes.filter(shape => shape.id === selection.selectedShapeId || selection.lassoObjectIds.includes(shape.id)));
-  const restyling = $derived(!activeAddonTool && (selectedInk.length > 0 || selectedShapes.length > 0));
+  /// Whether the pocket edits a selection rather than the pen (specs/qol-wave.md section 2).
+  const restyling = $derived(!activeAddonTool && (selection.selectedInk.length > 0 || selectedShapes.length > 0));
   const paletteContext = $derived<"ink" | "eraser" | null>(
     restyling || tool === "pen" || tool === "highlighter" || tool === "shape"
       ? "ink"
@@ -1846,7 +1844,7 @@
    * pick changes the selection while the pen keeps its own settings.
    */
   const selectionStyle = $derived.by(() => {
-    const ink = selectedInk;
+    const ink = selection.selectedInk;
     const shape = selectedShapes;
     const widths = [...ink.map((stroke) => stroke.widthPt), ...shape.map(shape => shape.style.strokeWidthPt)];
     const colors = [...ink.map((stroke) => stroke.color.toLowerCase()), ...shape.map(shape => shape.style.strokeColor.toLowerCase())];
