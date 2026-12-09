@@ -589,6 +589,7 @@ export const de = {
     "codex_crashed": "{{assistant}} wurde unerwartet beendet. Aktualisiere den Status oder versuche es erneut.",
     "invalid_usage_override": "Für diese Anfrage lässt sich das Nutzungsprofil nur von „Sparsam“ auf „Ausgewogen“ ändern.",
     "run_busy": "{{assistant}} ist beschäftigt. Stoppe den aktuellen Lauf oder warte.",
+    "conversation_ended": "Die Unterhaltung war beendet. Sende deine Nachricht erneut, um eine neue zu beginnen.",
     "share_required": "Wähle vor dem Senden Inhalt auf der aktuellen Seite aus.",
     "helper_unavailable": "Der KI-Helfer läuft nicht. Schließe andere Goodtype-Fenster und schalte KI-Helfer in den Einstellungen aus und wieder ein.",
     "search": "Codex Claude Code Assistent App Modell Konto MCP Server experimentell"

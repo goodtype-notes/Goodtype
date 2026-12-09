@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { t, formatNumber, notice, renderMessage, type UiText } from "../i18n";
-  import { helperCancelJob, helperSelectionNeedsPixels, helperRevokePresets, helperRevokeAttachment, helperRevokeNotebook, helperCodexRun, helperCodexStop, helperCodexClose, listenHelper,
+  import { helperCancelJob, helperSelectionNeedsPixels, helperRevokePresets, helperRevokeAttachment, helperRevokeNotebook, helperCodexStop, helperCodexClose, listenHelper,
     type HelperJob, type SharePayload, type CodexStatus, type CodexRunEvent, type CodexToolEvent, type Proposal } from "../ipc/helper";
   import type { AppSettings } from "../settings";
   import { contextReply, type ContextSession } from "./context";
-  import { assistantNames, canSend, codexProblem, pagesForPrompt } from "./codex";
+  import { assistantNames, canSend, codexProblem, pagesForPrompt, startRun } from "./codex";
   import { matchesScope } from "./scope";
   import { sendProposalRevision } from "./proposal";
   import { captureHelperIntent, sameHelperIntent } from "./selection";
@@ -167,7 +167,7 @@
       if (!sameHelperIntent(captured, intent())) {
         error = notice("codex.contextChanged"); return false;
       }
-      const result = await helperCodexRun({ prompt, intent: captured, model, webSearch, conversationId, assistant, ...(usageOverride ? { usageOverride } : {}) });
+      const result = await startRun({ prompt, intent: captured, model, webSearch, conversationId, assistant, ...(usageOverride ? { usageOverride } : {}) });
       conversationId = result.conversationId; requestId = result.requestId; grantedPages = [...new Set([...captured.pageIds,...(captured.selection ? [captured.selection.pageId] : [])])]; grantedPresets = captured.presets;
       if (captured.cells && JSON.stringify(captured.cells) !== JSON.stringify(cells)) {
         await helperRevokeAttachment(conversationId, requestId, "@cells"); info = notice("codex.removedContext");

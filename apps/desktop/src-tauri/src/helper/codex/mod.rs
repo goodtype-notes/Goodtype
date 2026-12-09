@@ -122,6 +122,32 @@ fn problem(code: &str, detail: impl Into<String>) -> UiProblem {
         params: HashMap::from([("detail".into(), detail)]),
     }
 }
+fn admit_conversation(
+    conversations: &HashMap<String, Conversation>,
+    conversation: &str,
+    named: bool,
+    web: bool,
+    model: &Option<String>,
+    assistant: Assistant,
+) -> Result<(), UiProblem> {
+    if let Some(c) = conversations.get(conversation) {
+        if c.busy {
+            return Err(problem("run_busy", "conversation is running"));
+        }
+        if c.web != web || &c.model != model || c.assistant != assistant {
+            return Err(problem(
+                "confinement_failed",
+                "close the conversation before changing assistant, model or web search",
+            ));
+        }
+    } else if named {
+        // Stop and failed runs end their conversation; the panel starts a new one on this code.
+        return Err(problem("conversation_ended", "unknown conversation"));
+    } else if conversations.len() >= 2 {
+        return Err(problem("run_busy", "two conversation limit"));
+    }
+    Ok(())
+}
 fn state(
     app: &tauri::AppHandle,
     run: &str,
@@ -383,22 +409,14 @@ pub async fn helper_codex_run(
     }
     captured.conversation_id = conversation.clone();
     // Validate the conversation before replacing any live authority.
-    if let Some(c) = conversations.get(&conversation) {
-        if c.busy {
-            return Err(problem("run_busy", "conversation is running"));
-        }
-        if c.web != request.web_search || c.model != selected_model || c.assistant != assistant {
-            return Err(problem(
-                "confinement_failed",
-                "close the conversation before changing assistant, model or web search",
-            ));
-        }
-    } else if request.conversation_id.is_some() || conversations.len() >= 2 {
-        return Err(problem(
-            "run_busy",
-            "two conversation limit or unknown conversation",
-        ));
-    }
+    admit_conversation(
+        &conversations,
+        &conversation,
+        request.conversation_id.is_some(),
+        request.web_search,
+        &selected_model,
+        assistant,
+    )?;
     {
         let mut state = helper.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation != capture_generation || !state.settings.enabled || !state.listening {
