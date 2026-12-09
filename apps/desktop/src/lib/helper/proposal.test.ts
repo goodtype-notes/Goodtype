@@ -1,7 +1,8 @@
+import { translate } from "../i18n";
 import { describe, it, expect, vi } from "vitest";
 import { render } from "svelte/server";
 import ProposalCard from "./ProposalCard.svelte";
-import { acceptProposal, applyBlocked, compileDiagnostics, lineDiff, validateProposalPlacement } from "./proposal";
+import { acceptProposal, applyBlocked, compileDiagnostics, decodeProposalFailure, lineDiff, proposalFailureMessage, validateProposalPlacement } from "./proposal";
 import { quickApplicable, sendProposalRevision } from "./proposal";
 import type { Proposal } from "../ipc/helper";
 vi.mock("@tauri-apps/api/core",()=>({invoke:vi.fn()}));
@@ -246,4 +247,11 @@ describe("proposals in the conversation", () => {
     expect(quickApplicable({ ...proposal, batch: { items: [] } })).toBe(false);
     expect(quickApplicable({ ...proposal, status: "stale" })).toBe(false);
   });
+});
+
+it("translates the changed-proposal refusal from insert_helper_proposal", () => {
+  const details = "invalid notebook: proposal changed, wrong destination or already inserted";
+  const failure = decodeProposalFailure({ code: "operation_failed", details });
+  expect(proposalFailureMessage(failure.code, failure.error, false, false, "page", translate))
+    .toBe(translate("helper.detail_changed"));
 });

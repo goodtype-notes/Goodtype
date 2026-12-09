@@ -3,6 +3,7 @@ import type { Assistant, CodexProblem } from "../ipc/helper";
 import { get } from "svelte/store";
 import { codexStatus } from "./state";
 import { notice } from "../i18n";
+import { DEFAULT_SETTINGS } from "../settings";
 
 export const PROMPT_LIMIT = 4000;
 export function canSend(prompt: string, busy = false) {
@@ -24,8 +25,11 @@ const codes = ["codex_not_found", "codex_version_unsupported", "codex_signed_out
 export function codexProblem(problem: CodexProblem | unknown) {
   const value = typeof problem === "object" && problem !== null && "code" in problem ? problem as CodexProblem : null;
   if (value && value.code in cellProblemKeys) return notice(cellProblemKeys[value.code as keyof typeof cellProblemKeys]);
+  if (value?.code === "attachment_limit") {
+    return notice("codex.attachmentLimit", { count: Number(value.params?.count ?? DEFAULT_SETTINGS.aiHelper.pageLimit) });
+  }
   const contextCodes = {
-    attachment_limit: "attachmentLimit", invalid_context_intent: "intentInvalid", invalid_selection: "selectionChanged",
+    invalid_context_intent: "intentInvalid", invalid_selection: "selectionChanged",
     selection_changed: "selectionChanged", selection_too_large: "selectionTooLarge", selection_crop_invalid: "selectionCropInvalid",
     context_root_denied: "contextDenied", context_page_unavailable: "pageUnavailable",
     computational_context_unavailable: "calculationUnavailable", context_dependencies_unavailable: "contextUnavailable",
@@ -34,7 +38,7 @@ export function codexProblem(problem: CodexProblem | unknown) {
   } as const;
   if (value && value.code in contextCodes) {
     const key = contextCodes[value.code as keyof typeof contextCodes];
-    return key === "calculationUnavailable" ? notice("helper.calculationUnavailable") : notice(`codex.${key}`, { ...value.params, count: "8" });
+    return key === "calculationUnavailable" ? notice("helper.calculationUnavailable") : notice(`codex.${key}`, value.params);
   }
   const code = codes.find(code => code === value?.code) ?? "codex_crashed";
   return notice(`codex.${code}`, { ...assistantNames(), ...value?.params });
@@ -51,4 +55,11 @@ export function mentionedPages(prompt: string, pages: readonly { id: string; num
     if (id && !ids.includes(id)) ids.push(id);
   }
   return ids;
+}
+
+/** `@12` in the prompt attaches page 12. Null when the mentions would exceed the page limit: the send is refused, never trimmed. */
+export function pagesForPrompt(prompt: string, pages: Parameters<typeof mentionedPages>[1], selected: string[], pageLimit: number): string[] | null {
+  const mentioned = mentionedPages(prompt, pages).filter(id => !selected.includes(id));
+  if (selected.length + mentioned.length > pageLimit) return null;
+  return mentioned.length ? [...selected, ...mentioned] : selected;
 }

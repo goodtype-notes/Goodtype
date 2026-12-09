@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorReason } from "../../ipc/errors";
   import { t, locale, notice, renderMessage, type UiText } from "../../i18n";
   import { sourceText, handoffSources, type HandoffSource, handoffState, handoffSetFolder, handoffForget, handoffPickFolder, handoffRegistrationStatus, type HandoffState } from "../../ipc/handoff";
   let {addonId,folder,enabled}:{addonId:string;folder:string;enabled:boolean} = $props();
@@ -7,12 +8,12 @@
   let problem = $state<UiText>();
   let busy = $state(false);
   async function refresh() { source = (await handoffSources()).find(s=>s.addonId===addonId); preferences = await handoffState(addonId); const error = await handoffRegistrationStatus(); problem = error ? notice(error === "handoff.foreign" ? "handoff.foreign" : "handoff.error",{error}) : undefined; }
-  async function run(action:()=>Promise<unknown>) { busy=true; try {await action();await refresh();} catch(error) {problem=notice("handoff.error",{error:String(error)});} finally {busy=false;} }
+  async function run(action:()=>Promise<unknown>) { busy=true; try {await action();await refresh();} catch(error) {problem=notice("handoff.error",{error:errorReason(error)});} finally {busy=false;} }
   async function pick() { const chosen = await handoffPickFolder($locale); if(chosen) await handoffSetFolder(addonId,chosen); }
   // The store replaces its addon list every 650 ms; reload only when these values change, and
   // keep the buttons enabled while doing so.
   const inputs = $derived(`${addonId}\n${enabled}\n${folder}`);
-  $effect(()=>{inputs;if("__TAURI_INTERNALS__" in window) void refresh().catch(error=>{problem=notice("handoff.error",{error:String(error)});});});
+  $effect(()=>{inputs;if("__TAURI_INTERNALS__" in window) void refresh().catch(error=>{problem=notice("handoff.error",{error:errorReason(error)});});});
 </script>
 <section aria-label={$t("handoff.folder")}>
   <div class="row"><div class="copy"><h3>{$t("handoff.folder")}</h3><span class="hint">{preferences.folder ?? $t("handoff.defaultFolder",{folder})}</span></div><button disabled={busy} onclick={()=>void run(pick)}>{$t("handoff.pickFolder")}</button></div>

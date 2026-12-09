@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorReason } from "../ipc/errors";
   import HandoffLibraryPicker from "./HandoffLibraryPicker.svelte";
   import { libraryRoot } from "../ipc/library";
   import { relativeHandoffPath } from "../ipc/handoff";
@@ -24,7 +25,7 @@
   const detail = $derived(proposal?.link.details.map(([label,n]) => sourceText(proposal!.source,label,$locale) + (n === null ? "" : ` ${formatNumber(n)}`)).join(" \u00b7 ") ?? "");
   $effect(() => { proposal?.status; panel?.querySelector<HTMLElement>(".add:not(:disabled), button")?.focus(); });
   function failed(raw:unknown) {
-    const [key,folder] = (raw instanceof Error ? raw.message : String(raw)).split("|");
+    const [key,folder] = errorReason(raw).split("|");
     const known = ["outsideLibrary","pdfUnreadable","openFailed","importFailed","rememberFailed","noLibrary","invalid","version","noOwner","missing","timeout","pdf","large","expired","foreign","busy"] as const;
     const name = known.find(name => key === `handoff.${name}`);
     error = name ? notice(`handoff.${name}`,{folder:folder ?? proposal?.folder ?? ""}) : notice("handoff.error",{error:String(raw)});

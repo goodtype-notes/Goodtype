@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
-import { assistantNames, canSend, composerKey, codexProblem, withMcpServer } from "./codex";
+import { assistantNames, canSend, composerKey, codexProblem, pagesForPrompt, withMcpServer } from "./codex";
 import { helperCodexStatus, helperCodexRun, helperCodexStop, helperCodexClose, listenHelper, type CodexStatus, type CodexRunState } from "../ipc/helper";
 import { DEFAULT_SETTINGS } from "../settings";
 import { codexStatus } from "./state";
@@ -173,8 +173,9 @@ it("maps every request-context refusal to translated actionable copy", () => {
 
 it("collapses eight attachments to two chips and keeps all picker entries", () => {
   const pages = Array.from({ length: 10 }, (_, i) => ({ id: `page-${i}`, number: i + 1, title: `Title ${i}`, calculation: i === 9 }));
-  const html = render(PageAttachments, { props: { pages, selected: pages.slice(0, 8).map(page => page.id), currentPageId: "page-0", onToggle() {} } }).body;
+  const html = render(PageAttachments, { props: { pages, pageLimit: 12, selected: pages.slice(0, 8).map(page => page.id), currentPageId: "page-0", onToggle() {} } }).body;
   expect(html).toContain("6 more pages");
+  expect(html).toContain("8 of 12 pages selected");
   expect(html).toContain('class="page-chip more');
   expect(html).not.toContain("<small>Notebook page</small>");
   expect(html.match(/<span class="page-chip/g)).toHaveLength(2);
@@ -257,4 +258,25 @@ describe("@page mentions", () => {
     expect(mentionedPages("(@p1) and @s.24", pages)).toEqual(["a", "c"]);
     expect(mentionedPages("mail me@12 or @99 or 12", pages)).toEqual([]);
   });
+});
+
+it.each([12, 3])("shows the configured attachment limit of %i from Rust", count => {
+  expect(renderMessage(codexProblem({ code: "attachment_limit", params: { count: String(count) } })))
+    .toBe(`Attach up to ${count} pages per request.`);
+});
+
+it("localizes the configured typed range limit", () => {
+  expect(translate("codex.invalidRange", { count: 12, lng: "en" }))
+    .toBe("Choose existing available pages, up to 12 per request.");
+  expect(translate("codex.invalidRange", { count: 3, lng: "de" }))
+    .toBe("Wähle vorhandene verfügbare Seiten, höchstens 3 pro Anfrage.");
+});
+
+it.each([12, 3])("refuses a send when page mentions exceed the configured limit of %i", limit => {
+  const pages = Array.from({ length: limit + 1 }, (_, i) => ({ id: `p${i + 1}`, number: i + 1 }));
+  const selected = ["p1"];
+  const prompt = pages.slice(0, limit).map(page => `@${page.number}`).join(" ");
+  expect(pagesForPrompt(prompt, pages, selected, limit)).toEqual(pages.slice(0, limit).map(page => page.id));
+  expect(pagesForPrompt(`${prompt} @${limit + 1}`, pages, selected, limit)).toBeNull();
+  expect(selected).toEqual(["p1"]);
 });

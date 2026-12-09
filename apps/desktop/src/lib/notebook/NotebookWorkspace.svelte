@@ -25,7 +25,7 @@
   import { createNavigation } from "./viewportNavigation.svelte";
   import { patternLabel, shapeLabel, toolMessage, toolLabel } from "../i18n/labels";
   import { setLanguage, t, locale, formatNumber, displayLocale, notice, renderMessage, type UiText } from "../i18n";
-  import { errorDetails } from "../ipc/errors";
+  import { errorDetails, errorReason } from "../ipc/errors";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { type TypstCompileRequest } from "../ipc/typst";
@@ -2290,8 +2290,7 @@
   function pathFailed(addon: string, error: unknown) {
     const field = (key: string) => typeof error === "object" && error && key in error
       ? String((error as Record<string, unknown>)[key]) : undefined;
-    // Rust wraps host refusals raised under the notebook lock as "invalid notebook: <code>".
-    const problem = (field("message") ?? field("details") ?? String(error)).replace(/^invalid notebook: /, "");
+    const problem = errorReason(error);
     if (problem === "addon-needs-update") window.dispatchEvent(new Event(ADDON_AVAILABILITY_CHANGED));
     const code = field("code");
     const reason = problem === "addon-needs-update" ? "addons.pathNeedsUpdate"

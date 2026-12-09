@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorReason } from "../../ipc/errors";
   import { developerMode } from "../../settings";
   import HandoffSettings from "./HandoffSettings.svelte";
   import { onMount, tick } from "svelte";
@@ -197,7 +198,7 @@
     errors[addon.id] = undefined;
     try { await action(); }
     catch (error) {
-      const reason = String(error);
+      const reason = errorReason(error);
       const minimum = reason.match(/needs-newer-goodtype:([0-9.]*)$/)?.[1];
       errors[addon.id] = reason.includes("handoff-route-conflict") ? {key:"handoff.routeConflict",retry} : reason.startsWith("missing-addon-features:")
         ? { key: "addons.manager.status.missing-features", feature: reason.slice("missing-addon-features:".length), retry }

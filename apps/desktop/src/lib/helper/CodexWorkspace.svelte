@@ -5,7 +5,7 @@
     type HelperJob, type SharePayload, type CodexStatus, type CodexRunEvent, type CodexToolEvent, type Proposal } from "../ipc/helper";
   import type { AppSettings } from "../settings";
   import { contextReply, type ContextSession } from "./context";
-  import { assistantNames, canSend, codexProblem, mentionedPages } from "./codex";
+  import { assistantNames, canSend, codexProblem, pagesForPrompt } from "./codex";
   import { matchesScope } from "./scope";
   import { sendProposalRevision } from "./proposal";
   import { captureHelperIntent, sameHelperIntent } from "./selection";
@@ -117,7 +117,7 @@
         try { await helperRevokeAttachment(conversationId, requestId, id); info = notice("codex.removedContext"); }
         catch (problem) { error = codexProblem(problem); }
       }
-    } else if (pageIds.length >= pageLimit) attachmentNotice = notice("codex.attachmentLimit", { count: String(pageLimit) });
+    } else if (pageIds.length >= pageLimit) attachmentNotice = notice("codex.attachmentLimit", { count: pageLimit });
     else { pageIds = [...pageIds, id]; intentVersion++; }
     if (pageIds.length < pageLimit) attachmentNotice = "";
   }
@@ -146,9 +146,9 @@
   }
   async function send(prompt: string, retry = false) {
     if (!canSend(prompt, busy)) return false;
-    // `@12` in the prompt attaches page 12, within the page limit.
-    const mentioned = mentionedPages(prompt, pages).filter(id => !pageIds.includes(id));
-    if (mentioned.length) { pageIds = [...pageIds, ...mentioned].slice(0, pageLimit); intentVersion++; }
+    const nextPages = pagesForPrompt(prompt, pages, pageIds, pageLimit);
+    if (!nextPages) { error = notice("codex.attachmentLimit", { count: pageLimit }); return false; }
+    if (nextPages !== pageIds) { pageIds = nextPages; intentVersion++; }
     const usageOverride = allowImages ? "balanced" as const : undefined;
     const captured = captureHelperIntent(intent());
     if (captured.cells) captured.cells = { ...captured.cells, cellIds: [...captured.cells.cellIds] };
@@ -301,7 +301,7 @@
 
       {/if}
       <fieldset>
-      <PageAttachments {pages} selected={pageIds} currentPageId={share.pageId} onToggle={id => void togglePage(id)} />
+      <PageAttachments {pages} {pageLimit} selected={pageIds} currentPageId={share.pageId} onToggle={id => void togglePage(id)} />
       {#if presets}<button class="shared-chip" type="button" aria-label={$t("codex.removeShared", { item: $t("codex.presetsChip") })} title={$t("codex.removeShared", { item: $t("codex.presetsChip") })} onclick={() => void togglePresets(false)}>{$t("codex.presetsChip")}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>{/if}
       {#if sharePageNames}<button class="shared-chip" type="button" aria-label={$t("codex.removeShared", { item: $t("codex.pageNamesChip") })} title={$t("codex.removeShared", { item: $t("codex.pageNamesChip") })} onclick={() => void togglePageNames(false)}>{$t("codex.pageNamesChip")}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>{/if}
       </fieldset>
