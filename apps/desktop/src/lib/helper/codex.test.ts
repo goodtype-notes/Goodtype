@@ -280,3 +280,8 @@ it.each([12, 3])("refuses a send when page mentions exceed the configured limit 
   expect(pagesForPrompt(`${prompt} @${limit + 1}`, pages, selected, limit)).toBeNull();
   expect(selected).toEqual(["p1"]);
 });
+
+it("reports an invalid request usage override without treating it as a crash", () => {
+  expect(codexProblem({ code: "invalid_usage_override", params: {} }))
+    .toMatchObject({ key: "codex.invalid_usage_override" });
+});

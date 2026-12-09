@@ -232,13 +232,13 @@
         {#if tool === "pen"}
           {@render toggleRow($t("workspace.pressure"), preset.pressure, () => onChange?.({ ...preset, pressure: !preset.pressure }), $t("workspace.stylusForceVariesTheWidth"))}
           {#if penType(preset.type).taper > 0}
-            <StepSlider name="Maximum taper" value={preset.taperLengthWidths ?? 3} min={0} max={6} step={0.25}
+            <StepSlider name={$t("workspace.maximumTaper")} value={preset.taperLengthWidths ?? 3} min={0} max={6} step={0.25}
               valueText={$t("workspace.lineWidth", { "value1": preset.taperLengthWidths ?? 3 })} label={$t("workspace.maximumTaperLength")}
               spokenValue={$t("workspace.timesLineWidth", { "value1": preset.taperLengthWidths ?? 3 })}
               onInput={(taperLengthWidths) => onChange?.({ ...preset, taperLengthWidths })} />
           {/if}
         {:else}
-          <StepSlider name="Opacity" value={opacity} min={0.1} max={1} step={0.05}
+          <StepSlider name={$t("workspace.strokeOpacity")} value={opacity} min={0.1} max={1} step={0.05}
             valueText={`${Math.round(opacity * 100)}%`} onInput={(next) => onOpacityChange?.(next)} />
           {@render toggleRow($t("workspace.straightenToLines"), straighten, () => onStraightenChange?.(!straighten))}
           {@render toggleRow($t("workspace.drawBehindInk"), behindInk, () => onBehindInkChange?.(!behindInk))}

@@ -21,7 +21,7 @@ export function composerKey(event: Pick<KeyboardEvent, "key" | "shiftKey" | "isC
 export function assistantNames(assistant: Assistant = get(codexStatus)?.assistant ?? "codex") {
   return assistant === "claude" ? { assistant: "Claude Code", vendor: "Anthropic" } : { assistant: "Codex", vendor: "OpenAI" };
 }
-const codes = ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "claude_not_found", "claude_version_unsupported", "claude_signed_out", "confinement_failed", "codex_crashed", "run_busy", "share_required", "helper_unavailable", "model_unavailable", "provider_unreachable", "connection_retrying"] as const;
+const codes = ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "claude_not_found", "claude_version_unsupported", "claude_signed_out", "confinement_failed", "codex_crashed", "run_busy", "share_required", "helper_unavailable", "model_unavailable", "provider_unreachable", "connection_retrying", "invalid_usage_override"] as const;
 export function codexProblem(problem: CodexProblem | unknown) {
   const value = typeof problem === "object" && problem !== null && "code" in problem ? problem as CodexProblem : null;
   if (value && value.code in cellProblemKeys) return notice(cellProblemKeys[value.code as keyof typeof cellProblemKeys]);

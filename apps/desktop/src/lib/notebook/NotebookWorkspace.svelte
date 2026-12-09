@@ -3151,7 +3151,7 @@
                         return;
                       }
                       selection.editingShapeId = editing ? id : null;
-                      session.status = editing ? $t("workspace.editingShapeAnchorPoints") : $t("workspace.shapeSelected");
+                      session.status = notice(editing ? "workspace.editingShapeAnchorPoints" : "workspace.shapeSelected");
                     }}
                     onStrokeFinalized={(stroke) =>
                       active
@@ -3464,7 +3464,7 @@
               eraserSize={settings.eraserSize}
               pattern={addonSlot?.style.pattern ?? (restyling ? selectionStyle.pattern : inkPattern())}
               patternOf={!addonSlot && (tool === "pen" || restyling) ? (width) => patternForWidth(settings.penWidthPatterns, width) : undefined}
-              tag={restyling ? $t("workspace.selection") : undefined}
+              forSelection={restyling}
               matchPattern={restyling}
               expandedEditor={paletteEditor?.adding ? null : paletteEditor?.kind ?? null}
               addingColor={paletteEditor?.kind === "color" && paletteEditor.adding}
