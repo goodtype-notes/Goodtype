@@ -1520,3 +1520,34 @@ fn reinstall_over_a_higher_sideload_offers_the_signed_release() {
     assert_eq!(signed.as_deref(), Some("98.0.0"));
     assert!(select_release(None, addon, signed.as_deref(), false).is_none());
 }
+
+#[test]
+fn a_signed_module_descriptor_must_match_the_installed_package() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().to_path_buf(), &GOODNOTES);
+    let good = package(&GOODNOTES, VERSION, false, None);
+    let archive = home.path().join("good.zip");
+    fs::write(&archive, &good).unwrap();
+    let release: registry::Release = serde_json::from_value(serde_json::json!({
+        "wasm": {"module": "module.wasm", "sha256": "0".repeat(64), "abi": "goodtype-wasm-v0"},
+        "version": VERSION, "api": manifest::API, "target": TARGET,
+        "url": format!("{}/v9.9.9/x.zip", GOODNOTES.release_url()),
+        "size": good.len(), "sha256": sha(&good),
+    }))
+    .unwrap();
+    assert_eq!(
+        // As in `start_install`, the decoder commit comes from the verified descriptor.
+        install_archive(
+            &dir,
+            &archive,
+            &PinnedRelease {
+                decoder_commit: "abc",
+                ..release.pin()
+            },
+            &|_| good_probe(&GOODNOTES)
+        )
+        .unwrap_err(),
+        "signed module descriptor differs from manifest"
+    );
+    assert!(dir.active().is_none());
+}

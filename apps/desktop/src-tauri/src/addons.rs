@@ -1702,14 +1702,7 @@ fn start_install(
                 manager::record_install_approval(&app, tool.id, approved)?;
             }
             let release = candidate
-                .map(|release| PinnedRelease {
-                    wasm: None,
-                    version: &release.version,
-                    url: &release.url,
-                    size: release.size,
-                    sha256: &release.sha256,
-                    decoder_commit: "",
-                })
+                .map(registry::Release::pin)
                 .or(pin)
                 .ok_or("no compatible addon release is available")?;
             problem = InstallProblem::Download;
@@ -1725,7 +1718,6 @@ fn start_install(
                 .map(|release| update::descriptor_for(tool, release))
                 .transpose()?;
             let release = PinnedRelease {
-                wasm: None,
                 decoder_commit: verified
                     .as_ref()
                     .map_or(release.decoder_commit, |descriptor| {

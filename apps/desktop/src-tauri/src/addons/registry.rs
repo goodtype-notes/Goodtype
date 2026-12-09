@@ -179,6 +179,17 @@ impl Release {
             size_bytes: self.size,
         }
     }
+    /// The install pin for this signed entry, with its module descriptor (ADR 0050 §5).
+    pub fn pin(&self) -> super::PinnedRelease<'_> {
+        super::PinnedRelease {
+            wasm: self.wasm.as_ref(),
+            version: &self.version,
+            url: &self.url,
+            size: self.size,
+            sha256: &self.sha256,
+            decoder_commit: "",
+        }
+    }
 }
 
 fn digits(value: &str) -> bool {
