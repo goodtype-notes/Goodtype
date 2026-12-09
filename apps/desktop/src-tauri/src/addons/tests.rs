@@ -1481,3 +1481,42 @@ fn startup_restores_an_interrupted_reinstall_and_sweeps_leftovers() {
     assert_eq!(dir.active().unwrap().0, VERSION);
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
 }
+
+#[test]
+fn reinstall_over_a_higher_sideload_offers_the_signed_release() {
+    let addon = &catalog::GOODNOTES;
+    let pin = addon.pinned.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().to_path_buf(), addon);
+    let fake_install = |version: &str, sideloaded: bool| {
+        let folder = dir.version_dir(version).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(manifest::FILE), b"{}").unwrap();
+        crate::store::write_json(
+            &folder.join(PROVENANCE),
+            &Provenance {
+                archive_sha256: "0".repeat(64),
+                inventory_sha256: "0".repeat(64),
+                sideloaded,
+            },
+            4096,
+        )
+        .unwrap();
+        dir.activate(version).unwrap();
+    };
+    fake_install("99.0.0", true);
+    let reinstall = selection_baseline(&dir, false);
+    assert_eq!(
+        select_release(None, addon, reinstall.as_deref(), false)
+            .unwrap()
+            .view()
+            .version,
+        pin.version
+    );
+    // Updates and signed installs keep the installed version as the downgrade floor.
+    assert_eq!(selection_baseline(&dir, true).as_deref(), Some("99.0.0"));
+    fake_install("98.0.0", false);
+    let signed = selection_baseline(&dir, false);
+    assert_eq!(signed.as_deref(), Some("98.0.0"));
+    assert!(select_release(None, addon, signed.as_deref(), false).is_none());
+}

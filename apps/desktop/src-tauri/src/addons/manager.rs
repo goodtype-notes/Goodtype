@@ -611,7 +611,7 @@ fn local_install_policy_disables_and_restores_without_changing_approval() {
     assert!(local_allowed(false, false));
 }
 
-fn unsigned(path: &Path) -> bool {
+pub(super) fn unsigned(path: &Path) -> bool {
     read_bounded(&path.join(PROVENANCE), 4096)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Provenance>(&bytes).ok())
@@ -761,7 +761,8 @@ pub async fn addon_list(
         let update = active_version
             .and_then(|_| select_release(registry.as_ref(), addon, active_version, true))
             .map(SelectedRelease::view);
-        let release = select_release(registry.as_ref(), addon, active_version, false)
+        let baseline = selection_baseline(&dir, false);
+        let release = select_release(registry.as_ref(), addon, baseline.as_deref(), false)
             .map(SelectedRelease::view);
         let mut status = if !platform_supported() {
             Status::UnsupportedOs
