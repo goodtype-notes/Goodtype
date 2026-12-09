@@ -2568,7 +2568,8 @@ export function createSession(env: SessionEnvironment) {
 
   /** True when an edit finished after the last flush is not yet confirmed by Rust. */
   function unsavedEdits() {
-    return inkPending || typstDirty || pendingTransactions > 0 ||
+    // A calculation page never commits through queueCommit, so its ink flag cannot clear.
+    return (inkPending && !activeSnapshot?.page.calculation) || typstDirty || pendingTransactions > 0 ||
       [...neighborCommitters.values()].some((committer) => committer.pending());
   }
 
