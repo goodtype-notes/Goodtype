@@ -357,17 +357,32 @@ pub(crate) fn set_folder(
     folder: Option<String>,
 ) -> Result<(), String> {
     state(app, id)?;
-    if folder.as_ref().is_some_and(|f| !Path::new(f).is_absolute()) {
-        return Err("handoff.invalid".into());
+    if folder.as_deref().is_some_and(|f| !valid_override(f)) {
+        return Err("handoff.localFolder".into());
     }
     manager::patch(app, |p| {
         p.handoffs.entry(id.into()).or_default().folder = folder;
     })
 }
 
+/// A folder on this computer. Intake reads the override on every link, so a share (`\\server`,
+/// `\\?\UNC\`) would make a link open a network connection, which handoffs never do (ADR 0051).
+fn valid_override(folder: &str) -> bool {
+    Path::new(folder).is_absolute() && !folder.starts_with(r"\\") && !folder.starts_with("//")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_handoff_folder_override_must_be_a_local_absolute_path() {
+        assert!(!valid_override("Downloads"));
+        assert!(!valid_override(r"\\server\share\x"));
+        assert!(!valid_override(r"\\?\UNC\server\share\x"));
+        assert!(!valid_override("//server/share/x"));
+        #[cfg(windows)]
+        assert!(valid_override(r"C:\Users\x\Downloads"));
+    }
     #[test]
     fn handoff_routes_have_only_the_first_owner() {
         let declaration: Declaration = serde_json::from_str(include_str!(

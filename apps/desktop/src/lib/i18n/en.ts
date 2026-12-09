@@ -45,6 +45,7 @@ export const en = {
     "waiting": "Waiting for download…",
     "ready": "Ready to insert",
     "invalid": "Invalid handoff link.",
+    "localFolder": "Choose a folder on this computer. A network folder cannot receive handoffs.",
     "version": "Needs a newer addon or extension.",
     "noOwner": "No addon handles this link. Enable a compatible addon in Settings → Addons.",
     "missing": "File not found in {{folder}}. Your browser may use another download folder.",

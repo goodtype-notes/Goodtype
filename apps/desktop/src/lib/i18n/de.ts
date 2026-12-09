@@ -47,6 +47,7 @@ export const de = {
     "waiting": "Warten auf den Download…",
     "ready": "Bereit zum Einfügen",
     "invalid": "Ungültiger Übergabelink.",
+    "localFolder": "Wähle einen Ordner auf diesem Computer. Ein Netzwerkordner kann keine Übergaben empfangen.",
     "version": "Ein neueres Addon oder eine neuere Erweiterung wird benötigt.",
     "noOwner": "Kein Addon verarbeitet diesen Link. Aktiviere ein kompatibles Addon unter Einstellungen → Addons.",
     "missing": "Datei in {{folder}} nicht gefunden. Dein Browser verwendet möglicherweise einen anderen Downloadordner.",
