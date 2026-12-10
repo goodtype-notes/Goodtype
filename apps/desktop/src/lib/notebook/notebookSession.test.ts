@@ -869,10 +869,58 @@ describe("page input around a failed save and a close", () => {
     expect(await session.persist()).toBe(false);
     expect(session.transactionFailed).toBe(true);
     expect(session.pageInputLocked).toBe(true);
+    // Edits are locked, but the page is not being replaced, so reading stays possible.
+    expect(session.pageReplacing).toBe(false);
 
     await session.reopen();
     expect(session.transactionFailed).toBe(false);
     expect(session.pageInputLocked).toBe(false);
+  });
+
+  const savedStrokeIds = (call: unknown[]) => (call[1] as NotebookSnapshot).inkLayers
+    .flatMap(layer => layer.strokes.map(({ id }) => id));
+
+  it("retries a failed save with the current page against the last confirmed revision", async () => {
+    const { session } = workspace();
+    const confirmed = session.revision;
+    ipc.commit.mockRejectedValueOnce({ code: "operation_failed", details: "disk busy" });
+    session.addStroke(stroke);
+    expect(await session.persist()).toBe(false);
+    expect(session.canRetrySave).toBe(true);
+    expect(session.pageInputLocked).toBe(true);
+
+    expect(await session.retrySave()).toBe(true);
+    expect(ipc.commit).toHaveBeenCalledTimes(2);
+    expect(savedStrokeIds(ipc.commit.mock.calls[1])).toContain("ink-1");
+    expect((ipc.commit.mock.calls[1][1] as NotebookSnapshot).page.revision).toBe(confirmed);
+    expect(session.transactionFailed).toBe(false);
+    expect(session.canRetrySave).toBe(false);
+    expect(session.pageInputLocked).toBe(false);
+  });
+
+  it("locks again with the same notice when the retried save fails", async () => {
+    const { session } = workspace();
+    ipc.commit.mockRejectedValueOnce({ code: "operation_failed", details: "disk busy" });
+    session.queueCommit("Edit A");
+    expect(await session.persist()).toBe(false);
+    const failed = session.status;
+    ipc.commit.mockRejectedValueOnce({ code: "operation_failed", details: "disk busy" });
+    expect(await session.retrySave()).toBe(false);
+    expect(session.transactionFailed).toBe(true);
+    expect(session.pageInputLocked).toBe(true);
+    expect(session.canRetrySave).toBe(true);
+    expect(session.status).toEqual(failed);
+  });
+
+  it("offers no retry for a conflict, which keeps the reopen path", async () => {
+    const { session } = workspace();
+    ipc.commit.mockRejectedValueOnce({ code: "revision_conflict", details: "changed outside" });
+    session.queueCommit("Edit A");
+    expect(await session.persist()).toBe(false);
+    expect(session.canRetrySave).toBe(false);
+    expect(await session.retrySave()).toBe(false);
+    expect(ipc.commit).toHaveBeenCalledTimes(1);
+    expect(session.transactionFailed).toBe(true);
   });
 
   it("locks input and saves a stroke finished while the active tab closes", async () => {
@@ -883,6 +931,7 @@ describe("page input around a failed save and a close", () => {
     const closing = session.closeNotebookTab("old");
     await vi.waitFor(() => expect(ipc.cover).toHaveBeenCalled());
     expect(session.pageInputLocked).toBe(true);
+    expect(session.pageReplacing).toBe(true);
     session.addStroke({ ...stroke, id: "late" });
     cover.resolve(null);
     await closing;

@@ -226,6 +226,10 @@ export function createSession(env: SessionEnvironment) {
   /// and retries the refused local edit, if there was one.
   let recoveryBlock: { retry?: () => void } | null = null;
 
+  /// Set while saving is blocked by an ordinary failure (`operation_failed`, which includes IO
+  /// errors) that Retry save can resolve, holding how to resend the refused edit if it is known.
+  let retryableFailure = $state<{ retry?: () => void } | null>(null);
+
   let transactionQueue: Promise<void> = Promise.resolve();
 
   let typstCommitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -401,6 +405,7 @@ export function createSession(env: SessionEnvironment) {
       root = nextRoot;
       transactionFailed = false;
       recoveryBlock = null;
+      retryableFailure = null;
       conflictDetail = null;
       notebookUndoOrder = [];
       notebookRedoOrder = [];
@@ -975,7 +980,7 @@ export function createSession(env: SessionEnvironment) {
           status = notice("workspace.onPage", { "label": label, "number": number });
         } catch (error) {
           reportCommitFailure(notice("workspace.onPage", { "label": label, "number": number }), error);
-          if (recoveryBlock) recoveryBlock.retry = () => commitNeighborInk(pageId, neighborStrokes[pageId] ?? strokes, label);
+          rememberRetry(() => commitNeighborInk(pageId, neighborStrokes[pageId] ?? strokes, label));
         } finally {
           if (!transactionFailed && !committer?.pending()) {
             pendingNeighborPages = new Set(
@@ -2105,7 +2110,7 @@ export function createSession(env: SessionEnvironment) {
           status = notice("workspace.savedRevision", { "label": label, "revision": revision });
         } catch (error) {
           reportCommitFailure(label, error);
-          if (recoveryBlock) recoveryBlock.retry = () => queueCommit(label);
+          rememberRetry(() => queueCommit(label));
         }
       })
       .finally(() => {
@@ -2120,6 +2125,7 @@ export function createSession(env: SessionEnvironment) {
     const detail = env.message(error);
     const code = notebookFailureCode(error);
     recoveryBlock = code === "recovery_limit" ? {} : null;
+    retryableFailure = code === "operation_failed" ? {} : null;
     if (code === "external_change" || code === "revision_conflict") {
       conflictDetail = detail;
       status = notice("workspace.wasNotSavedTheNotebookChangedOutside", { "label": label });
@@ -2129,6 +2135,25 @@ export function createSession(env: SessionEnvironment) {
     } else {
       status = notice("workspace.couldNotBeSavedReopenToRestore", { "label": label, "detail": detail });
     }
+  }
+
+  /** How the failure just reported resends its refused edit, for Retry save or a resolved recovery. */
+  function rememberRetry(retry: () => void) {
+    if (recoveryBlock) recoveryBlock.retry = retry;
+    if (retryableFailure) retryableFailure.retry = retry;
+  }
+
+  /// Retry after an ordinary save failure: resend the refused edit, or the current page when the
+  /// failure did not say which, against the last confirmed revision. A new failure latches again
+  /// with the same notice; conflicts and the recovery limit keep their own paths.
+  async function retrySave(): Promise<boolean> {
+    const failure = retryableFailure;
+    if (!failure || !transactionFailed || busy || replacingPageCount > 0) return false;
+    retryableFailure = null;
+    transactionFailed = false;
+    if (failure.retry) failure.retry();
+    else queueCommit(notice("workspace.retrySave"), false);
+    return persist();
   }
 
   let reactionTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2783,6 +2808,7 @@ export function createSession(env: SessionEnvironment) {
       }
       transactionFailed = false;
       recoveryBlock = null;
+      retryableFailure = null;
       if (env.collectMetrics) reopenMs = performance.now() - startedAt;
       pageOpen = true;
       status = notice("workspace.reopenedSavedRevision", { "revision": revision });
@@ -2899,6 +2925,7 @@ export function createSession(env: SessionEnvironment) {
     returnToNotebook,
     closeNotebookTab,
     reopen,
+    retrySave,
     markCanonicalEdit() { editGeneration += 1; },
     get editGeneration() { return editGeneration; },
     get revision() { return revision; },
@@ -2932,6 +2959,8 @@ export function createSession(env: SessionEnvironment) {
     get busy() { return busy; },
     set busy(value: typeof busy) { busy = value; },
     get pageInputLocked() { return pageInputLocked; },
+    /** Only a page replacement or a close; a failed save alone leaves the page readable. */
+    get pageReplacing() { return replacingPageCount > 0; },
     get status() { return status; },
     set status(value: typeof status) { status = value; },
     get strokes() { return strokes; },
@@ -2949,6 +2978,7 @@ export function createSession(env: SessionEnvironment) {
     get pendingTransactions() { return pendingTransactions; },
     get unsavedEdits() { return unsavedEdits(); },
     get transactionFailed() { return transactionFailed; },
+    get canRetrySave() { return transactionFailed && retryableFailure !== null; },
     get inkPending() { return inkPending; },
     get typstDirty() { return typstDirty; },
     get pendingNeighborPages() { return pendingNeighborPages; },
