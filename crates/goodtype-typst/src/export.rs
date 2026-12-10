@@ -17,6 +17,12 @@ pub(crate) type ExportSource = (String, Vec<(String, Vec<u8>)>);
 const MAX_PAGE_ITEMS: usize = 10_000;
 const MAX_STROKE_POINTS: usize = 1_000_000;
 const MAX_DIMENSION_PT: f64 = 100_000.0;
+/// On the canvas every block and the Page text is its own document, so its numbering starts at
+/// one. The export includes them all into one document; resetting the standard counters before
+/// each include keeps the printed numbers equal to the canvas.
+const COUNTER_RESETS: &str = "#counter(heading).update(0)#counter(math.equation).update(0)\
+#counter(footnote).update(0)#counter(figure.where(kind: image)).update(0)\
+#counter(figure.where(kind: table)).update(0)#counter(figure.where(kind: raw)).update(0)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportPage {
@@ -130,6 +136,13 @@ pub enum ExportError {
         page_index: usize,
         reason: crate::calculation::CalculationError,
     },
+    /// The combined compile failed and one block (or the Page text, `block_index: None`) fails
+    /// on its own in the same container, so the writer is told where to look.
+    Located {
+        page_index: usize,
+        block_index: Option<usize>,
+        message: String,
+    },
     Io(std::io::Error),
 }
 
@@ -150,6 +163,21 @@ impl std::fmt::Display for ExportError {
             Self::Calculation { page_index, reason } => {
                 write!(formatter, "computational page {}: {reason}", page_index + 1)
             }
+            Self::Located {
+                page_index,
+                block_index: Some(block_index),
+                message,
+            } => write!(
+                formatter,
+                "page {}, block {}: {message}",
+                page_index + 1,
+                block_index + 1
+            ),
+            Self::Located {
+                page_index,
+                block_index: None,
+                message,
+            } => write!(formatter, "page {}, Page text: {message}", page_index + 1),
             Self::Io(error) => error.fmt(formatter),
         }
     }
@@ -227,8 +255,89 @@ fn compile_pdf(
     allow_remote_packages: bool,
 ) -> Result<Vec<u8>, ExportError> {
     let (source, overlay) = compose_with_policy(root, pages, None, allow_remote_packages)?;
-    crate::embedded::export_pdf(root, "page.typ", source, overlay, allow_remote_packages)
-        .map_err(ExportError::CompilerFailed)
+    crate::embedded::export_pdf(root, "page.typ", source, overlay, allow_remote_packages).map_err(
+        |message| {
+            locate_failure(root, pages, allow_remote_packages)
+                .unwrap_or(ExportError::CompilerFailed(message))
+        },
+    )
+}
+
+/// After the combined compile failed: compile each block and each Page text alone, in the same
+/// container the export places it in, and name the first one that fails. A failure that only
+/// exists between blocks (a label defined twice) is not found here and keeps the bare message.
+fn locate_failure(
+    root: &Path,
+    pages: &[ExportPage],
+    allow_remote_packages: bool,
+) -> Option<ExportError> {
+    let alone = |page: &ExportPage| {
+        let (source, overlay) = compose_with_policy(
+            root,
+            std::slice::from_ref(page),
+            None,
+            allow_remote_packages,
+        )
+        .ok()?;
+        crate::embedded::export_document(
+            root,
+            "page.typ",
+            source,
+            overlay,
+            allow_remote_packages,
+            None,
+        )
+        .err()
+    };
+    for (page_index, page) in pages.iter().enumerate() {
+        if page.calculation.is_some() {
+            continue;
+        }
+        // The page's geometry, paper and style without its content; cloned per item so a large
+        // page is never copied whole.
+        let empty = || ExportPage {
+            calculation: None,
+            width_pt: page.width_pt,
+            height_pt: page.height_pt,
+            shared_style: page.shared_style.clone(),
+            background: page.background.clone(),
+            page_text_baseline_grid: page.page_text_baseline_grid,
+            page_typst: None,
+            blocks: Vec::new(),
+            strokes: Vec::new(),
+            shapes: Vec::new(),
+            images: Vec::new(),
+        };
+        if page.page_typst.is_some()
+            && let Some(message) = alone(&ExportPage {
+                page_typst: page.page_typst.clone(),
+                ..empty()
+            })
+        {
+            return Some(ExportError::Located {
+                page_index,
+                block_index: None,
+                message,
+            });
+        }
+        for (block_index, block) in page.blocks.iter().enumerate() {
+            if let Some(message) = alone(&ExportPage {
+                blocks: vec![block.clone()],
+                // Plain paper: only the block is under test, not a PDF background.
+                background: PageBackground::Plain {
+                    color: "#ffffff".to_owned(),
+                },
+                ..empty()
+            }) {
+                return Some(ExportError::Located {
+                    page_index,
+                    block_index: Some(block_index),
+                    message,
+                });
+            }
+        }
+    }
+    None
 }
 
 type Composition = ExportSource;
@@ -589,7 +698,7 @@ fn generated_typst_source(page: &ExportPage, page_index: usize) -> String {
     if page.page_typst.is_some() {
         let layout = page_text_layout(page);
         objects.push((0, 0, format!(
-            "#place(top + left, dx: {}pt, dy: {}pt)[#block(width: {}pt)[#include \"page-text-{page_index}.typ\"]]\n",
+            "#place(top + left, dx: {}pt, dy: {}pt)[#block(width: {}pt)[{COUNTER_RESETS}#include \"page-text-{page_index}.typ\"]]\n",
             layout.x, layout.y, layout.width,
         )));
     }
@@ -598,7 +707,7 @@ fn generated_typst_source(page: &ExportPage, page_index: usize) -> String {
             block.z_index,
             block.order,
             format!(
-                "#place(top + left, dx: {}pt, dy: {}pt)[#rotate({}deg, origin: top + left)[#scale(x: {}%, y: {}%, origin: top + left)[#block(width: {}pt)[#include \"block-{page_index}-{index}.typ\"]]]]\n",
+                "#place(top + left, dx: {}pt, dy: {}pt)[#rotate({}deg, origin: top + left)[#scale(x: {}%, y: {}%, origin: top + left)[#block(width: {}pt)[{COUNTER_RESETS}#include \"block-{page_index}-{index}.typ\"]]]]\n",
                 block.x,
                 block.y,
                 block.rotation_degrees,
@@ -2734,7 +2843,109 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(matches!(error, ExportError::CompilerFailed(_)));
+        assert!(matches!(
+            error,
+            ExportError::Located {
+                page_index: 0,
+                block_index: Some(0),
+                ..
+            }
+        ));
+    }
+
+    fn compiled_page_texts(root: &Path, pages: &[ExportPage]) -> Vec<String> {
+        let (source, files) = compose(root, pages, None).unwrap();
+        let mut world = crate::embedded::BlockWorld::for_main(
+            "page.typ",
+            source,
+            root.canonicalize().unwrap(),
+            false,
+        );
+        for (name, bytes) in files {
+            world.insert_binary(&name, bytes);
+        }
+        let document = crate::embedded::compile_paged(&world)
+            .output
+            .unwrap_or_else(|errors| panic!("{}", crate::embedded::diagnostic_messages(&errors)));
+        document
+            .pages()
+            .iter()
+            .map(|page| {
+                let mut text = String::new();
+                page_text(&page.frame, &mut text);
+                text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn numbering_restarts_in_every_block_and_page_text_as_on_the_canvas() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = page();
+        first.strokes.clear();
+        first.shared_style = Some(
+            "#set math.equation(numbering: \"(1)\")\n#set heading(numbering: \"1.\")".to_owned(),
+        );
+        first.blocks[0].source = "= Alpha\n$ a = b $".to_owned();
+        let mut second_block = first.blocks[0].clone();
+        second_block.source = "= Beta\n$ c = d $\n#figure(table[x], caption: [T])".to_owned();
+        second_block.y = 400.0;
+        second_block.order = 1;
+        first.blocks.push(second_block);
+        first.page_typst = Some("= Gamma\n$ e = f $\n#figure(table[y], caption: [U])".to_owned());
+        let mut second = first.clone();
+        second.page_typst = None;
+        second.blocks.truncate(1);
+        second.blocks[0].source = "= Delta\n$ g = h $".to_owned();
+
+        let texts = compiled_page_texts(root.path(), &[first, second]);
+        let all = texts.concat();
+        for numbered in ["(2)", "2.", "Table\u{a0}2"] {
+            assert!(!all.contains(numbered), "{numbered} in {all:?}");
+        }
+        // Three equations and three headings on page one, one of each on page two.
+        assert_eq!(texts[0].matches("(1)").count(), 3, "{:?}", texts[0]);
+        assert_eq!(texts[1].matches("(1)").count(), 1, "{:?}", texts[1]);
+        assert_eq!(all.matches("Table\u{a0}1").count(), 2, "{all:?}");
+    }
+
+    #[test]
+    fn a_block_the_export_cannot_place_is_named_by_page_and_block() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = page();
+        first.strokes.clear();
+        first.blocks[0].source = "Fine".to_owned();
+        let mut second = first.clone();
+        let mut broken = second.blocks[0].clone();
+        broken.source = "Before\n#set page(width: 50pt)\nAfter".to_owned();
+        second.blocks.push(broken);
+
+        let error =
+            export_pages(root.path(), "located.pdf", &[first.clone(), second], false).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            matches!(
+                &error,
+                ExportError::Located {
+                    page_index: 1,
+                    block_index: Some(1),
+                    ..
+                }
+            ),
+            "{message}"
+        );
+        assert!(message.contains("page 2, block 2"), "{message}");
+        assert!(
+            message.contains("not allowed inside of containers"),
+            "{message}"
+        );
+
+        let mut text_page = first;
+        text_page.page_typst = Some("One\n#pagebreak()\nTwo".to_owned());
+        let message = export_pages(root.path(), "located.pdf", &[text_page], false)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("page 1, Page text"), "{message}");
     }
 
     fn calculation_page(source: &str, split_a4: bool) -> ExportPage {
