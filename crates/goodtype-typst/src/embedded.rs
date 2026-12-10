@@ -10,7 +10,7 @@
 //! never the notebook. A download happens only on a cache miss, only for the
 //! official namespace, and only when the caller allows it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -521,6 +521,9 @@ pub(crate) struct BlockWorld {
     content_package_scope: Option<Vec<String>>,
     /// Generated, in-memory files (the entry document and its helpers) keyed by file id.
     overlay: HashMap<FileId, Bytes>,
+    /// Overlay entries that came from a caller's grant rather than from the host's own
+    /// composition; only these keep the per-file ceilings a disk read has.
+    granted: HashSet<FileId>,
     /// Decoded source cache so repeated `source()` calls during layout stay cheap.
     sources: Mutex<HashMap<FileId, Source>>,
     /// Raw disk bytes are also requested repeatedly by Typst, especially for images and PDFs.
@@ -545,6 +548,7 @@ impl BlockWorld {
             packages: package_loader(allow_remote_packages),
             content_package_scope: PACK_SCOPE.with(|scope| scope.borrow().clone()),
             overlay,
+            granted: HashSet::new(),
             sources: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
         }
@@ -561,6 +565,7 @@ impl BlockWorld {
             for (path, bytes) in files {
                 if VirtualPath::new(path).is_ok() && project_file_id(path) != self.main {
                     self.insert_binary(path, bytes.clone());
+                    self.granted.insert(project_file_id(path));
                 }
             }
         }
@@ -684,7 +689,15 @@ impl World for BlockWorld {
             return Ok(cached);
         }
         let text = if let Some(bytes) = self.overlay.get(&id) {
-            if bytes.len() > crate::MAX_SOURCE_BYTES {
+            // Generated sources are composed by the host from inputs already held to
+            // `MAX_SOURCE_BYTES` each: a shared style plus a block, or the main document of a
+            // long export, legitimately exceed one input's ceiling.
+            let limit = if self.granted.contains(&id) {
+                crate::MAX_SOURCE_BYTES
+            } else {
+                MAX_WORLD_FILE_BYTES
+            };
+            if bytes.len() > limit {
                 return Err(FileError::Other(Some("Typst source exceeds limit".into())));
             }
             std::str::from_utf8(bytes)
@@ -703,7 +716,9 @@ impl World for BlockWorld {
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         if let Some(bytes) = self.overlay.get(&id) {
-            if bytes.len() > MAX_WORLD_FILE_BYTES {
+            // A generated file is already in memory and bounded by the export's work budget (a
+            // storage-maximal page's ink is more than 64 MiB of SVG); a granted one is not.
+            if self.granted.contains(&id) && bytes.len() > MAX_WORLD_FILE_BYTES {
                 return Err(FileError::Other(Some("Typst file exceeds limit".into())));
             }
             return Ok(bytes.clone());
