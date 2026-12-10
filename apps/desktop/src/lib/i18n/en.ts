@@ -794,6 +794,7 @@ export const en = {
     "search": "language Sprache English Deutsch translation German"
   },
   "editor": {
+    "compileTimedOut": "This block took longer than 20 seconds to compile and was stopped waiting. The last valid preview stays visible.",
     "typstColour": "Typst colour",
     "insertAs": "Insert as",
     "textColour": "Text colour",

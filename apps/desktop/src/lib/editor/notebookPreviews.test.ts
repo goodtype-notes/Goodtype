@@ -30,4 +30,23 @@ describe("notebook preview ownership", () => {
     previews.reset(); finish(result);
     expect(await pending).toBeNull();
   });
+
+  it("marks a timed-out block with a translated diagnostic, does not cache it, and drops the late result", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (result: TypstCompileResult) => void;
+      request.mockImplementationOnce(() => new Promise<TypstCompileResult>(resolve => { finish = resolve; })).mockResolvedValue(result);
+      const previews = createNotebookPreviews(true);
+      const context = { root: "notes", pageId: "a", blockId: "text", current: () => true };
+      const pending = previews.compile(context, compileRequest, true);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await pending).toMatchObject({ svg: null, diagnostics: [{ severity: "error", message: expect.stringContaining("20 seconds") }] });
+      finish({ ...result, svg: "<svg>late</svg>" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await previews.compile(context, { ...compileRequest, generation: 2 }, true)).toMatchObject({ svg: "<svg/>", generation: 2 });
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

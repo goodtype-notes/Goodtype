@@ -795,6 +795,7 @@ export const de = {
     "search": "Sprache language Englisch English Deutsch Übersetzung German"
   },
   "editor": {
+    "compileTimedOut": "Das Kompilieren dieses Blocks hat länger als 20 Sekunden gedauert; es wird nicht mehr darauf gewartet. Die letzte gültige Vorschau bleibt sichtbar.",
     "typstColour": "Typst-Farbe",
     "insertAs": "Einfügen als",
     "textColour": "Textfarbe",

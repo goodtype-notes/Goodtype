@@ -7,6 +7,15 @@ type Job = {
   waiters: { current: () => boolean; generation: number; resolve: (result: TypstCompileResult | null) => void; reject: (error: unknown) => void }[];
 };
 
+/** How long one compile may hold the queue before its waiters give up on it. */
+export const COMPILE_TIMEOUT_MS = 20_000;
+
+/** A compile that did not finish before the deadline. Rust cannot interrupt it, so its thread keeps
+ * running and its late result is dropped; the queue moves on to the next preview. */
+export class CompileTimedOut extends Error {
+  constructor() { super("compile timed out"); this.name = "CompileTimedOut"; }
+}
+
 /** One preview at a time; active work overtakes queued prefetch without interrupting a compiler. */
 export function createCompileQueue(run: (root: string, request: TypstCompileRequest) => Promise<TypstCompileResult>) {
   const jobs = new Map<string, Job>();
@@ -25,8 +34,11 @@ export function createCompileQueue(run: (root: string, request: TypstCompileRequ
     }
     if (!next) return;
     running = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await next.run();
+      const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new CompileTimedOut()), COMPILE_TIMEOUT_MS); });
+      // The run's promise stays referenced only by this race; a late settle reaches no waiter.
+      const result = await Promise.race([next.run(), deadline]);
       for (const waiter of next.waiters) waiter.resolve(waiter.current() ? { ...result, generation: waiter.generation } : null);
     } catch (error) {
       for (const waiter of next.waiters) {
@@ -34,6 +46,7 @@ export function createCompileQueue(run: (root: string, request: TypstCompileRequ
         else waiter.resolve(null);
       }
     } finally {
+      clearTimeout(timer);
       jobs.delete(next.key);
       running = false;
       void drain();
