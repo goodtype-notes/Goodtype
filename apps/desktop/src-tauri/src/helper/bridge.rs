@@ -852,8 +852,10 @@ impl Bridge {
                 s.settings.permissions.search == super::types::Permission::Allow
             };
             if allowed {
+                // A selection-only page was searched through its selection alone, so it still counts as elsewhere.
+                let granted: Vec<String> = pages.into_iter().filter(|p| whole_page(p)).collect();
                 value["elsewhere"] = self
-                    .search_elsewhere(&share.root, &query, &pages, other_pdf)
+                    .search_elsewhere(&share.root, &query, &granted, other_pdf)
                     .await?;
             }
             return text_result(value, max_text, hand);

@@ -3214,6 +3214,45 @@ mod request_grants {
     }
 
     #[tokio::test]
+    async fn search_lists_selection_only_destination_page_elsewhere() {
+        let f = Fixture::new(1);
+        let mut intent = f.intent(&[]);
+        intent.selection = Some(SharePayload {
+            root: intent.destination.root.clone(),
+            page_id: f.pages[0].clone(),
+            object_ids: vec!["image-001".into()],
+            stroke_ids: vec![],
+            crop_pt: Rect {
+                x: 60.,
+                y: 170.,
+                width: 150.,
+                height: 100.,
+            },
+            session_ids: None,
+        });
+        let mut captured = f.capture(intent).unwrap();
+        captured.conversation_id = "conversation".into();
+        f.bridge
+            .helper
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut("app")
+            .unwrap()
+            .install_request(captured);
+        let search = f.call("search", json!({"query":"F = m a"})).await.unwrap();
+        let text: Value = serde_json::from_str(search[0]["text"].as_str().unwrap()).unwrap();
+        // The equation lies outside the selection: no text, but the page is reported by number.
+        assert_eq!(text["results"], json!([]), "{text}");
+        assert_eq!(
+            text["elsewhere"],
+            json!([{"page":1,"id":f.pages[0],"matches":1,"in":["block"]}]),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn untrusted_tools_cannot_write_or_supply_their_own_limits_or_inherit_once_scope() {
         let f = Fixture::new(3);
         f.install(&[2]);
