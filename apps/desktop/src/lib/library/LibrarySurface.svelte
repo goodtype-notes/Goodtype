@@ -390,10 +390,15 @@
         $t("library.createdFolder", { "name": name }),
       );
     } else if (pending.kind === "rename") {
-      await mutate(
-        () => renameLibraryEntry(pending.path, name),
-        $t("library.renamedTo", { "name": name }),
-      );
+      let warning: string | null = null;
+      const renamed = await mutate(async () => {
+        warning = (await renameLibraryEntry(pending.path, name)).warning;
+      });
+      if (renamed) {
+        onStatus(warning
+          ? $t("library.favouritesNotUpdated", { "details": warning })
+          : $t("library.renamedTo", { "name": name }));
+      }
     }
   }
 
@@ -416,9 +421,15 @@
   }
 
   async function remove(paths: string[]) {
-    await mutate(async () => {
-      for (const each of paths) await deleteLibraryEntry(each);
-    }, paths.length === 1 ? $t("library.movedToTheTrash") : $t("library.movedItemsToTheTrash", { "length": paths.length }));
+    let warning: string | null = null;
+    const removed = await mutate(async () => {
+      for (const each of paths) warning = (await deleteLibraryEntry(each)) ?? warning;
+    });
+    if (removed) {
+      onStatus(warning
+        ? $t("library.favouritesNotUpdated", { "details": warning })
+        : paths.length === 1 ? $t("library.movedToTheTrash") : $t("library.movedItemsToTheTrash", { "length": paths.length }));
+    }
     picked = null;
   }
 

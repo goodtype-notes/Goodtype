@@ -20,9 +20,11 @@ export type HandoffLookup = {path:string|null;folder:string|null;notebookTitle:s
 export const handoffLinkedNotebook = (addonId:string,group:string,subgroup:string|null) => invoke<HandoffLookup>("handoff_linked_notebook",{addonId,group,subgroup});
 export type HandoffDestination = {kind:"new";parent:string;name:string}|{kind:"existing";path:string};
 export const handoffForget = (addonId:string,group:string) => invoke<void>("handoff_forget",{addonId,group});
-export const handoffPickFolder = (uiLanguage:string) => invoke<string|null>("handoff_pick_folder",{uiLanguage});
+/** Rust stores the folder the user picked; null when the dialog was dismissed. */
+export const handoffPickFolder = (addonId:string,uiLanguage:string) => invoke<string|null>("handoff_pick_folder",{addonId,uiLanguage});
 export const handoffState = (addonId:string) => invoke<HandoffState>("handoff_state",{addonId});
-export const handoffSetFolder = (addonId:string,folder:string|null) => invoke<void>("handoff_set_folder",{addonId,folder});
+/** Clears the folder override; only the native picker can set one. */
+export const handoffResetFolder = (addonId:string) => invoke<void>("handoff_set_folder",{addonId});
 export const handoffSources = () => invoke<HandoffSource[]>("handoff_sources");
 export const listenHandoffProposal = (handler:(p:HandoffProposal)=>void) => listen<HandoffProposal>("handoff-proposal",event=>handler(event.payload));
 export const listenHandoffError = (handler:(error:string)=>void) => listen<string>("handoff-error",event=>handler(event.payload));

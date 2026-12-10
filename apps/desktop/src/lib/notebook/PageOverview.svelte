@@ -308,6 +308,11 @@
 
   function pressMove(event: PointerEvent) {
     if (!press || event.pointerId !== press.pointerId) return;
+    // A mouse released outside the window never reports it; no button down means the press is over.
+    if (press.mouse && (event.buttons & 1) === 0) {
+      stopPress();
+      return;
+    }
     pointer = { x: event.clientX, y: event.clientY };
     const moved = Math.hypot(event.clientX - press.x, event.clientY - press.y);
     if (!press.dragging) {
@@ -332,6 +337,14 @@
       }
       return;
     }
+    stopPress();
+  }
+
+  /** Before the drag captures it, a mouse released off its tile is seen only by the window. */
+  function pressGone(event: PointerEvent) {
+    if (!press || event.pointerId !== press.pointerId) return;
+    // A pen or finger's implicit capture on a child moving to the tile is not an end.
+    if (event.type === "lostpointercapture" && event.target !== press.node) return;
     stopPress();
   }
 
@@ -400,6 +413,8 @@
   }
 </script>
 
+<svelte:window onpointerup={pressGone} onpointercancel={pressGone} />
+
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <aside
   {id}
@@ -463,6 +478,7 @@
         onpointermove={pressMove}
         onpointerup={pressEnd}
         onpointercancel={() => stopPress()}
+        onlostpointercapture={pressGone}
         oncontextmenu={(event) => event.preventDefault()}
       >
         <span class="paper" style:aspect-ratio={`${Math.max(page.widthPt, 1)} / ${Math.max(page.heightPt, 1)}`}>

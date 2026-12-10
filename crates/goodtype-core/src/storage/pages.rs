@@ -504,9 +504,9 @@ fn create_calculation_page_inner(
     let fresh = fresh_page_identifiers(&root, &guard.manifest, crate::CALCULATION_SCHEMA_VERSION);
     let part_id = format!("part-{}", fresh.id);
     let previous = continue_page_id
-        .map(|page_id| open_page(&root, page_id))
+        .map(|page_id| open_loaded(&root, Some(page_id)))
         .transpose()?;
-    let (source_path, document) = if let Some(previous) = &previous {
+    let (source_path, document) = if let Some((previous, _)) = &previous {
         let reference = previous
             .page
             .calculation
@@ -606,7 +606,7 @@ fn create_calculation_page_inner(
     };
     validate_snapshot(&root, &snapshot)?;
     guard.ensure_unchanged("adding a computational page")?;
-    if let Some(previous) = previous {
+    if let Some((previous, files)) = previous {
         // The new view is unreferenced until the existing recovery transaction publishes the manifest.
         write_json(&root, &fresh.page_path, &snapshot.page)?;
         let mut candidate = previous.clone();
@@ -617,7 +617,7 @@ fn create_calculation_page_inner(
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid_error("page revision overflow"))?;
-        super::write::save_transactional(&root, &previous, &candidate)?;
+        super::write::save_transactional(&root, &previous, &files, &candidate)?;
     } else {
         guard.commit_snapshot(&snapshot, "adding a computational page")?;
     }
@@ -1007,11 +1007,15 @@ pub fn delete_page(
     manifest.pages.remove(index);
     manifest.modified_at = modified_at.to_owned();
 
-    let manifest = guard.commit("deleting a page")?;
+    // Load the surviving page against the proposed list first, so a damaged page refuses the
+    // delete instead of failing after the manifest is published.
     let neighbor = manifest.pages[index.min(manifest.pages.len() - 1)]
         .id
         .clone();
-    open_page(&root, &neighbor)
+    validate_manifest_files(&root, manifest)?;
+    let snapshot = load_page(&root, manifest.clone(), &neighbor)?;
+    guard.commit("deleting a page")?;
+    Ok(snapshot)
 }
 
 /// Remove several page references in one manifest write, so they are one step to undo. As with
@@ -1051,7 +1055,6 @@ pub fn delete_pages(
         .retain(|page| !doomed.contains(page.id.as_str()));
     manifest.modified_at = modified_at.to_owned();
 
-    let manifest = guard.commit("deleting pages")?;
     let open = if manifest.pages.iter().any(|page| page.id == active_page_id) {
         active_page_id.to_owned()
     } else {
@@ -1059,7 +1062,10 @@ pub fn delete_pages(
             .id
             .clone()
     };
-    open_page(&root, &open)
+    validate_manifest_files(&root, manifest)?;
+    let snapshot = load_page(&root, manifest.clone(), &open)?;
+    guard.commit("deleting pages")?;
+    Ok(snapshot)
 }
 
 /// Reorder the manifest page list. `ordered_ids` must be a permutation of the current page IDs;
@@ -1091,8 +1097,10 @@ pub fn reorder_pages(
         .collect();
     manifest.modified_at = modified_at.to_owned();
 
+    validate_manifest_files(&root, manifest)?;
+    let snapshot = load_page(&root, manifest.clone(), active_page_id)?;
     guard.commit("reordering pages")?;
-    open_page(&root, active_page_id)
+    Ok(snapshot)
 }
 
 #[derive(Clone, Debug)]
@@ -2311,6 +2319,55 @@ fixture",
         )
         .unwrap();
         assert_eq!(moved.page.id, "page-003");
+    }
+
+    #[test]
+    fn page_list_changes_refuse_a_damaged_destination_before_publishing() {
+        let temporary = tempfile::tempdir().unwrap();
+        let notebook_root = temporary.path().join("notebook");
+        create_notebook(&notebook_root, &snapshot()).unwrap();
+        create_page(
+            &notebook_root,
+            "2026-12-09T10:00:00Z",
+            &PagePosition::Last,
+            None,
+            None,
+        )
+        .unwrap();
+        std::fs::write(notebook_root.join("pages/page-002.json"), b"{").unwrap();
+        let manifest_path = notebook_root.join(crate::layout::MANIFEST);
+        let manifest = std::fs::read(&manifest_path).unwrap();
+
+        assert!(delete_page(&notebook_root, "page-001", "2026-12-09T10:01:00Z").is_err());
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+        assert!(
+            delete_pages(
+                &notebook_root,
+                &["page-001".into()],
+                "2026-12-09T10:02:00Z",
+                "page-001",
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+        assert!(
+            reorder_pages(
+                &notebook_root,
+                &["page-001".into(), "page-002".into()],
+                "2026-12-09T10:03:00Z",
+                "page-002",
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+        assert_eq!(
+            open_page(&notebook_root, "page-001")
+                .unwrap()
+                .manifest
+                .pages
+                .len(),
+            2
+        );
     }
 
     #[test]

@@ -1433,3 +1433,121 @@ fn portable_wasm_install_checks_module_without_executable_and_keeps_previous_on_
     assert!(manager::installed(addon, &path, "1.2.3", true).is_ok());
     assert!(!path.join(addon.executable()).exists());
 }
+
+#[test]
+fn startup_restores_an_interrupted_reinstall_and_sweeps_leftovers() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().join("goodnotes-importer"), &GOODNOTES);
+    fs::create_dir(&dir.0).unwrap();
+    let good = package(&GOODNOTES, VERSION, false, None);
+    let archive = home.path().join("good.zip");
+    fs::write(&archive, &good).unwrap();
+    install_archive(&dir, &archive, &pin(&GOODNOTES, &good), &|_| {
+        good_probe(&GOODNOTES)
+    })
+    .unwrap();
+    // Killed between the two renames of a same-version reinstall, after an earlier interrupted
+    // download and removal.
+    let (_, installed) = dir.active().unwrap();
+    fs::rename(&installed, dir.scratch("retired-")).unwrap();
+    assert!(dir.active().is_none());
+    let part = dir.scratch("download-").with_extension("part");
+    fs::write(&part, b"partial").unwrap();
+    let removed = dir.0.with_extension(format!("removed-{}", unique_suffix()));
+    fs::create_dir(&removed).unwrap();
+    fs::write(removed.join("old.exe"), b"old").unwrap();
+    let unrelated = home.path().join("other-importer.removed-1-1");
+    fs::create_dir(&unrelated).unwrap();
+
+    manager::discard_staging(&dir).unwrap();
+
+    assert_eq!(dir.active().unwrap(), (VERSION.to_owned(), installed));
+    assert!(manager::installed(&GOODNOTES, &dir.active().unwrap().1, VERSION, true).is_ok());
+    let left: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        left.iter()
+            .all(|name| name == "versions" || name == "active.json"),
+        "{left:?}"
+    );
+    assert!(!removed.exists());
+    assert!(unrelated.exists());
+
+    // A complete install keeps its directory; a stale retired copy is only swept.
+    fs::create_dir(dir.scratch("retired-")).unwrap();
+    manager::discard_staging(&dir).unwrap();
+    assert_eq!(dir.active().unwrap().0, VERSION);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[test]
+fn reinstall_over_a_higher_sideload_offers_the_signed_release() {
+    let addon = &catalog::GOODNOTES;
+    let pin = addon.pinned.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().to_path_buf(), addon);
+    let fake_install = |version: &str, sideloaded: bool| {
+        let folder = dir.version_dir(version).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(manifest::FILE), b"{}").unwrap();
+        crate::store::write_json(
+            &folder.join(PROVENANCE),
+            &Provenance {
+                archive_sha256: "0".repeat(64),
+                inventory_sha256: "0".repeat(64),
+                sideloaded,
+            },
+            4096,
+        )
+        .unwrap();
+        dir.activate(version).unwrap();
+    };
+    fake_install("99.0.0", true);
+    let reinstall = selection_baseline(&dir, false);
+    assert_eq!(
+        select_release(None, addon, reinstall.as_deref(), false)
+            .unwrap()
+            .view()
+            .version,
+        pin.version
+    );
+    // Updates and signed installs keep the installed version as the downgrade floor.
+    assert_eq!(selection_baseline(&dir, true).as_deref(), Some("99.0.0"));
+    fake_install("98.0.0", false);
+    let signed = selection_baseline(&dir, false);
+    assert_eq!(signed.as_deref(), Some("98.0.0"));
+    assert!(select_release(None, addon, signed.as_deref(), false).is_none());
+}
+
+#[test]
+fn a_signed_module_descriptor_must_match_the_installed_package() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().to_path_buf(), &GOODNOTES);
+    let good = package(&GOODNOTES, VERSION, false, None);
+    let archive = home.path().join("good.zip");
+    fs::write(&archive, &good).unwrap();
+    let release: registry::Release = serde_json::from_value(serde_json::json!({
+        "wasm": {"module": "module.wasm", "sha256": "0".repeat(64), "abi": "goodtype-wasm-v0"},
+        "version": VERSION, "api": manifest::API, "target": TARGET,
+        "url": format!("{}/v9.9.9/x.zip", GOODNOTES.release_url()),
+        "size": good.len(), "sha256": sha(&good),
+    }))
+    .unwrap();
+    assert_eq!(
+        // As in `start_install`, the decoder commit comes from the verified descriptor.
+        install_archive(
+            &dir,
+            &archive,
+            &PinnedRelease {
+                decoder_commit: "abc",
+                ..release.pin()
+            },
+            &|_| good_probe(&GOODNOTES)
+        )
+        .unwrap_err(),
+        "signed module descriptor differs from manifest"
+    );
+    assert!(dir.active().is_none());
+}

@@ -484,3 +484,29 @@ fn issue_launch_refuses_a_revoked_request() {
     assert_eq!(result.unwrap_err().code, "stale_request");
     assert!(helper.inner.lock().unwrap().pending_launches.is_empty());
 }
+
+#[test]
+fn an_unknown_conversation_is_not_reported_as_busy() {
+    let live = |busy| Conversation {
+        cancelled: Default::default(),
+        run: "run".into(),
+        busy,
+        model: None,
+        web: false,
+        assistant: Assistant::Codex,
+        control: mpsc::channel().0,
+    };
+    let mut conversations = HashMap::new();
+    // Stop and failed runs remove their conversation; the panel may still hold the old ID.
+    let ended = admit_conversation(&conversations, "gone", true, false, &None, Assistant::Codex);
+    assert_eq!(ended.unwrap_err().code, "conversation_ended");
+    assert!(
+        admit_conversation(&conversations, "new", false, false, &None, Assistant::Codex).is_ok()
+    );
+    conversations.insert("a".into(), live(true));
+    conversations.insert("b".into(), live(false));
+    let limit = admit_conversation(&conversations, "new", false, false, &None, Assistant::Codex);
+    assert_eq!(limit.unwrap_err().code, "run_busy");
+    let busy = admit_conversation(&conversations, "a", true, false, &None, Assistant::Codex);
+    assert_eq!(busy.unwrap_err().code, "run_busy");
+}

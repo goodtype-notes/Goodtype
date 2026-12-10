@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { checkCandidate, mergedPullRequest, nextDevVersion, promotion, sha256, signReleaseManifest } from './release.mjs';
+import { checkCandidate, checkDevHead, mergedPullRequest, nextDevVersion, promotion, sha256, signReleaseManifest } from './release.mjs';
 
 test('release signatures bind exact manifest bytes to the app public key', () => {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -31,6 +31,14 @@ test('a retry reuses the tag for its commit even after a newer candidate', () =>
   const tags = [tag('v0.3.2'), tag('v0.3.1', 'current')];
   assert.equal(nextDevVersion('0.3.1', tags, 'current'), '0.3.1');
   assert.throws(() => nextDevVersion('0.3.1', [...tags, tag('v0.3.3', 'current')], 'current'), /Multiple release tags/);
+});
+
+test('an untagged commit that is no longer the dev head cannot publish a new version', () => {
+  const older = 'a'.repeat(40);
+  const head = 'b'.repeat(40);
+  checkDevHead(head, head, false);
+  checkDevHead(older, head, true);
+  assert.throws(() => checkDevHead(older, head, false), /no longer the head of dev/);
 });
 
 test('base versions reject paths and invalid SemVer', () => {
@@ -79,4 +87,12 @@ test('only the one PR merged into the branch as this commit counts as its source
   assert.equal(mergedPullRequest([pr(1, 'dev', 'other'), pr(2, 'dev', 'merge', false)], 'merge', 'dev'), null);
   assert.equal(mergedPullRequest([pr(1, 'dev'), pr(2, 'dev')], 'merge', 'dev'), null);
   assert.equal(mergedPullRequest([], 'merge', 'main'), null);
+});
+
+test('every workflow action is pinned to a full commit, since built packages get signed', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const workflow = await readFile(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const uses = [...workflow.matchAll(/^\s*-?\s*uses:\s*(\S+)/gm)].map((match) => match[1]);
+  assert.ok(uses.length > 0);
+  for (const action of uses) assert.match(action, /@[0-9a-f]{40}$/, `${action} must be pinned to a commit SHA.`);
 });

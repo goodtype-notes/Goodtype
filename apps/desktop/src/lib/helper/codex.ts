@@ -1,5 +1,5 @@
-import { cellProblemKeys } from "../ipc/helper";
-import type { Assistant, CodexProblem } from "../ipc/helper";
+import { cellProblemKeys, helperCodexRun } from "../ipc/helper";
+import type { Assistant, CodexProblem, CodexRunRequest } from "../ipc/helper";
 import { get } from "svelte/store";
 import { codexStatus } from "./state";
 import { notice } from "../i18n";
@@ -21,7 +21,15 @@ export function composerKey(event: Pick<KeyboardEvent, "key" | "shiftKey" | "isC
 export function assistantNames(assistant: Assistant = get(codexStatus)?.assistant ?? "codex") {
   return assistant === "claude" ? { assistant: "Claude Code", vendor: "Anthropic" } : { assistant: "Codex", vendor: "OpenAI" };
 }
-const codes = ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "claude_not_found", "claude_version_unsupported", "claude_signed_out", "confinement_failed", "codex_crashed", "run_busy", "share_required", "helper_unavailable", "model_unavailable", "provider_unreachable", "connection_retrying", "invalid_usage_override"] as const;
+const codes = ["codex_not_found", "codex_version_unsupported", "codex_signed_out", "codex_not_chatgpt", "claude_not_found", "claude_version_unsupported", "claude_signed_out", "confinement_failed", "codex_crashed", "run_busy", "conversation_ended", "share_required", "helper_unavailable", "model_unavailable", "provider_unreachable", "connection_retrying", "invalid_usage_override"] as const;
+/** Rust ends the conversation on Stop and on a failed run. A send that still names it starts a new one, once. */
+export async function startRun(request: CodexRunRequest) {
+  try { return await helperCodexRun(request); }
+  catch (problem) {
+    if (request.conversationId && (problem as CodexProblem | null)?.code === "conversation_ended") return helperCodexRun({ ...request, conversationId: null });
+    throw problem;
+  }
+}
 export function codexProblem(problem: CodexProblem | unknown) {
   const value = typeof problem === "object" && problem !== null && "code" in problem ? problem as CodexProblem : null;
   if (value && value.code in cellProblemKeys) return notice(cellProblemKeys[value.code as keyof typeof cellProblemKeys]);

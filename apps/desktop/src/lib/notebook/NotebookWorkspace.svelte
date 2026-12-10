@@ -386,7 +386,7 @@
     get directObjectInput() { return selection.directObjectInput; },
     set directObjectInput(value) { selection.directObjectInput = value; },
     get notebookManifest() { return session.notebookManifest; },
-    get openContextMenu() { return selection.openContextMenu; },
+    get openContextMenu() { return session.pageInputLocked ? () => {} : selection.openContextMenu; },
     get pageFrame() { return pageFrame; },
     set pageFrame(value) { pageFrame = value; },
     get pageOpen() { return session.pageOpen; },
@@ -394,7 +394,7 @@
     set pageViewport(value) { pageViewport = value; },
     get routeHistory() { return session.routeHistory; },
     // While stamping, a navigating finger pans or places; it never grabs the object under it.
-    get routeObjectPointer() { return shapeStamp ? () => {} : selection.routeObjectPointer; },
+    get routeObjectPointer() { return shapeStamp || session.pageInputLocked ? () => {} : selection.routeObjectPointer; },
     get scheduleFocus() { return session.scheduleFocus; },
     get scheduleResidency() { return session.scheduleResidency; },
     get settings() { return settings; },
@@ -1252,6 +1252,14 @@
   }
 
   function surroundPointerDown(event: PointerEvent) {
+    // A failed save leaves the page read-only until Retry save or Reopen: a navigating finger
+    // still pans and pinches, every other press stops here. Wheel, scroll bars and zoom stay.
+    if (session.transactionFailed) {
+      if (event.pointerType === "touch" && !navigation.fingerDraws(event)) navigation.workspacePointerDown(event);
+      else event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (event.target instanceof Element && event.target.closest(".stretch-handles")) return;
     selection.noteCanvasPointer(event);
     if (groupPointer) {
@@ -1292,6 +1300,27 @@
       }
     }
     navigation.workspacePointerDown(event);
+  }
+
+  /// An in-page editor that kept focus through a failed save still reads, selects and copies, but
+  /// takes no typing, cut, paste or drop until Retry save or Reopen.
+  const READING_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown",
+    "Tab", "Escape", "Shift", "Control", "Alt", "Meta"]);
+  function blockFailedSaveTyping(event: Event) {
+    if (!session.transactionFailed) return;
+    if (!(event.target instanceof Element) || !event.target.closest(".cm-editor, input, textarea, [contenteditable=true]")) return;
+    if (event instanceof KeyboardEvent && (READING_KEYS.has(event.key) ||
+      ((event.ctrlKey || event.metaKey) && !event.altKey && ["c", "a"].includes(event.key.toLowerCase())))) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  /// A click follows even a prevented press, so the page's own buttons (selection actions, page
+  /// arrows, cell controls) stop here too while a failed save is unresolved.
+  function blockFailedSaveClick(event: MouseEvent) {
+    if (!session.transactionFailed) return;
+    event.preventDefault();
+    event.stopPropagation();
   }
 
   function surroundPointerMove(event: PointerEvent) {
@@ -1424,7 +1453,7 @@
   let destroyed = false;
   const windowClose = createWindowCloseHandler({
     saveSettings: flushSettings,
-    saveNotebook: session.persist,
+    saveNotebook: session.persistForClose,
     rememberPage: async () => {
       if (session.notebookChosen && session.root) {
         await recordNotebookPage(session.root, session.activePageId).catch(() => {});
@@ -1432,6 +1461,8 @@
     },
     destroy: async () => { await getCurrentWindow().destroy(); },
     failed: error => { session.status = notice("workspace.theNotebookIsSafeButTheWindow", { value1: message(error) }); },
+    holdInput: session.holdPageInput,
+    unsaved: () => session.unsavedEdits,
   });
 
   onMount(() => {
@@ -2431,7 +2462,9 @@
       return;
     }
     // Every shortcut below edits, navigates or replaces the page; none may race a replacing reply.
-    if (session.pageInputLocked) return;
+    if (session.pageReplacing) return;
+    // After a failed save only reading shortcuts stay: tabs, zoom, settings, search and copy.
+    const readOnly = session.transactionFailed;
     if (event.ctrlKey || event.metaKey) {
       if (event.key === "Tab") {
         const next = cycledTab(session.openTabs, session.root, event.shiftKey ? -1 : 1);
@@ -2462,6 +2495,20 @@
         settingsOpen = !settingsOpen;
         return;
       }
+    }
+    if (readOnly) {
+      const key = event.key.toLowerCase();
+      const inText = event.target instanceof Element &&
+        event.target.closest(".cm-editor, input, textarea, select, [contenteditable=true]");
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || inText) return;
+      if (key === "f") {
+        event.preventDefault();
+        searchOpen = true;
+      } else if (key === "c" && selection.hasCopyableSelection()) {
+        event.preventDefault();
+        void selection.copySelection();
+      }
+      return;
     }
     // Deliberately above the text-editing guard: promoting an in-canvas edit to the full-height
     // source view has to work while the caret is inside the editor, which is exactly when the
@@ -2572,15 +2619,15 @@
       return;
     }
     if (!(event.ctrlKey || event.metaKey)) return;
-    if (event.key.toLowerCase() === "z" && event.shiftKey && session.canRedo) {
+    // Decide the direction from the keys first: Ctrl+Shift+Z with nothing to redo does nothing.
+    const key = event.key.toLowerCase();
+    const redo = key === "y" || (key === "z" && event.shiftKey);
+    if (redo && session.canRedo) {
       event.preventDefault();
       session.redo();
-    } else if (event.key.toLowerCase() === "z" && session.canUndo) {
+    } else if (key === "z" && !event.shiftKey && session.canUndo) {
       event.preventDefault();
       session.undo();
-    } else if (event.key.toLowerCase() === "y" && session.canRedo) {
-      event.preventDefault();
-      session.redo();
     }
   }
 
@@ -2909,8 +2956,10 @@
 
   <PythonInstall workspace={calculations} />
   {#if session.pageOpen}
-    <div class="workspace-split" class:panel-right={settings.sideEditorDock === "right"} inert={session.pageInputLocked}>
+    <div class="workspace-split" class:panel-right={settings.sideEditorDock === "right"} inert={session.pageReplacing}>
     {#if sideEditorOpen}
+      <!-- Typst source is locked with every other edit while a failed save is unresolved. -->
+      <div class="side-editor-lock" inert={session.pageInputLocked}>
       {#snippet calculationEditor()}
         {#if calculations.selected?.pageId === session.activePageId}
           <div use:mountCalculationEditor></div>
@@ -2967,13 +3016,21 @@
         onPageTextLineWrapChange={(pageTextLineWrap) =>
           changeSettings({ ...settings, pageTextLineWrap })}
       />
+      </div>
     {/if}
     <section
       class="workspace-surround"
       bind:this={workspace}
       aria-label={$t("workspace.fixedPageWorkspace")}
       onpointerdowncapture={surroundPointerDown}
-      oncontextmenu={selection.canvasContextMenu}
+      oncontextmenu={event => { if (session.transactionFailed) event.preventDefault(); else selection.canvasContextMenu(event); }}
+      onkeydowncapture={blockFailedSaveTyping}
+      onbeforeinputcapture={blockFailedSaveTyping}
+      oncutcapture={blockFailedSaveTyping}
+      onpastecapture={blockFailedSaveTyping}
+      ondropcapture={blockFailedSaveTyping}
+      onclickcapture={blockFailedSaveClick}
+      ondblclickcapture={blockFailedSaveClick}
       onpointermovecapture={surroundPointerMove}
       onpointerupcapture={surroundPointerEnd}
       onpointercancelcapture={surroundPointerEnd}
@@ -3635,7 +3692,8 @@
     pageNumber={session.activePageNumber()} pageCount={session.notebookManifest?.pages.length ?? 1} {zoom}
     {saveNeedsAttention} {savePending} onZoom={navigation.changeZoom}
     {overviewOpen} overviewId={OVERVIEW_ID} onToggleOverview={() => void toggleOverview()}
-    onSave={() => void session.persist()} />
+    onSave={() => void session.persist()}
+    canRetrySave={session.canRetrySave} onRetrySave={() => void session.retrySave()} />
 
   {#if searchOpen}
     <SearchOverlay
@@ -3876,6 +3934,8 @@
     overflow: hidden;
   }
   @media (min-width: 900px) { .workspace-app.ai-open .workspace-split { margin-right: 400px; } }
+
+  .side-editor-lock { display: contents; }
 
   .workspace-split.panel-right {
     flex-direction: row-reverse;

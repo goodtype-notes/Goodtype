@@ -493,3 +493,167 @@ fn untouched_ink_is_staged_once_and_still_recovers() {
         }
     }
 }
+
+/// The page as it is after its Typst block was removed and saved; the source file stays on disk.
+fn commit_without_block(root: &Path, history: &mut NotebookHistory) -> NotebookSnapshot {
+    let observed = observe_notebook(root, history).unwrap();
+    let mut removed = observed.clone();
+    removed
+        .page
+        .objects
+        .retain(|object| !matches!(object, crate::PageObject::Typst { .. }));
+    removed.page.reading_order.retain(|id| id != "typst-001");
+    removed.page.objects[0].fields_mut().reading_order = 0;
+    removed.blocks.clear();
+    commit_notebook(root, history, removed).unwrap();
+    observed
+}
+
+/// Undo brings back a source the current page no longer references. An outside edit made to it
+/// meanwhile is a conflict, never something the retained bytes silently replace.
+#[test]
+fn undo_keeps_an_outside_edit_to_a_removed_blocks_source() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("notebook");
+    create_notebook(&root, &snapshot()).unwrap();
+    let mut history = NotebookHistory::default();
+    commit_without_block(&root, &mut history);
+    fs::write(root.join(BLOCK), "$ outside $").unwrap();
+
+    let error = undo_notebook(&root, &mut history).unwrap_err();
+    assert!(
+        matches!(error, StorageError::ExternalChange(_)),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(root.join(BLOCK)).unwrap(), b"$ outside $");
+    assert_eq!(
+        open_notebook(&root).unwrap().page.revision,
+        2,
+        "nothing was published"
+    );
+}
+
+/// Goodtype's own later write to the same path (a new block reusing the number) is not an
+/// outside edit, so undoing back past it still restores the original source.
+#[test]
+fn undo_restores_a_removed_source_that_goodtype_itself_reused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("notebook");
+    create_notebook(&root, &snapshot()).unwrap();
+    let mut history = NotebookHistory::default();
+    let mut readded = commit_without_block(&root, &mut history);
+    readded.page.revision = 2;
+    readded.blocks[0].bytes = b"$ new $".to_vec();
+    commit_notebook(&root, &mut history, readded).unwrap();
+
+    undo_notebook(&root, &mut history).unwrap();
+    let restored = undo_notebook(&root, &mut history).unwrap();
+    assert_eq!(restored.snapshot.blocks[0].bytes, b"$ F = m a $");
+    assert_eq!(fs::read(root.join(BLOCK)).unwrap(), b"$ F = m a $");
+}
+
+/// A calculation write is built from the document it loaded. An outside replacement of the
+/// shared `.ipynb` after that load is a conflict, not the base the older candidate lands on.
+#[test]
+fn calculation_writes_refuse_an_outside_edit_made_after_their_load() {
+    type Write = fn(&Path, &NotebookSnapshot) -> Result<(), StorageError>;
+    let cases: [(&str, Write); 2] = [
+        ("cell edit", |root, page| {
+            edit_calculation(
+                root,
+                &page.page.id,
+                &mut CalculationHistory::default(),
+                CellOperation::Rename {
+                    title: "Renamed".into(),
+                },
+                "2026-12-09T10:01:00Z",
+            )
+            .map(|_| ())
+        }),
+        ("continuation", |root, page| {
+            create_calculation_page(
+                root,
+                "2026-12-09T10:01:00Z",
+                &PagePosition::Last,
+                "Part two",
+                Some(&page.page.id),
+            )
+            .map(|_| ())
+        }),
+    ];
+    for (name, write) in cases {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("notebook");
+        create_notebook(&root, &snapshot()).unwrap();
+        let page = create_calculation_page(
+            &root,
+            "2026-12-09T10:00:00Z",
+            &PagePosition::Last,
+            "Task",
+            None,
+        )
+        .unwrap();
+        let source = root.join(&page.calculations[0].path);
+        let mut outside = fs::read(&source).unwrap();
+        outside.extend_from_slice(b"\n");
+        let expected = outside.clone();
+        let target = source.clone();
+        let _hook = Hooked::set(move |stage| {
+            if stage == "loaded" {
+                fs::write(&target, &outside).unwrap();
+            }
+            Ok(())
+        });
+
+        let error = write(&root, &page).unwrap_err();
+        assert!(
+            matches!(error, StorageError::ExternalChange(_)),
+            "{name}: {error:?}"
+        );
+        assert_eq!(fs::read(&source).unwrap(), expected, "{name}");
+    }
+}
+
+/// Removing the recovery intent can fail after the revision is published, for instance while
+/// another process holds the file open without delete sharing. The revision is committed, so the
+/// save reports success and records its undo step; the leftover intent resolves as committed
+/// once the file can be removed, and the session keeps saving.
+#[test]
+fn a_failed_intent_cleanup_after_publication_still_acknowledges_the_save() {
+    use std::{cell::RefCell, rc::Rc};
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("notebook");
+    create_notebook(&root, &snapshot()).unwrap();
+    let mut history = NotebookHistory::default();
+    let mut changed = observe_notebook(&root, &mut history).unwrap();
+    changed.page.objects[1].fields_mut().x = 144.0;
+
+    let intent = root.join(layout::PENDING_TRANSACTION);
+    let held = Rc::new(RefCell::new(None));
+    let hook = (intent.clone(), held.clone());
+    let guard = Hooked::set(move |stage| {
+        if stage == format!("published:{}", layout::MANIFEST) {
+            let (intent, held) = &hook;
+            *held.borrow_mut() = Some(fs::read(intent).unwrap());
+            fs::remove_file(intent).unwrap();
+            // A directory in its place makes the removal fail on every platform.
+            fs::create_dir(intent).unwrap();
+        }
+        Ok(())
+    });
+    let committed = commit_notebook(&root, &mut history, changed).unwrap();
+    drop(guard);
+    assert_eq!(committed.snapshot.page.revision, 2);
+    assert!(committed.can_undo);
+
+    // The lock clears and leaves the intent behind.
+    fs::remove_dir(&intent).unwrap();
+    fs::write(&intent, held.borrow().as_ref().unwrap()).unwrap();
+    let mut next = committed.snapshot.clone();
+    next.page.objects[1].fields_mut().x = 200.0;
+    let next = commit_notebook(&root, &mut history, next).unwrap();
+    assert_eq!(next.snapshot.page.revision, 3);
+    assert!(!intent.exists());
+    let undone = undo_notebook(&root, &mut history).unwrap();
+    assert_eq!(undone.snapshot.page.objects[1].fields().x, 144.0);
+}

@@ -717,7 +717,10 @@
       localStrokes = gesture.initial;
       if (gesture.kind === "erase") localSelection = gesture.initialSelection;
     }
+    const erasing = gesture.kind === "erase";
     finishPointer(event.pointerId);
+    // A cancelled erase still ends the eraser engagement, like a finished one does.
+    if (erasing) onEraseEnd?.();
   }
 
   function pointerLeave(): void {

@@ -239,13 +239,27 @@ pub(crate) async fn on_page<T: Send + 'static>(
     + 'static,
 ) -> Result<T, NotebookError> {
     on_notebook(roots, histories, root, move |root, store| {
-        let history = store
-            .pages
-            .entry((root.to_path_buf(), page_id.clone()))
-            .or_default();
-        operation(root, &page_id, history).map_err(NotebookError::from)
+        with_page_history(store, root, &page_id, operation).map_err(NotebookError::from)
     })
     .await
+}
+
+fn with_page_history<T>(
+    store: &mut HistoryStore,
+    root: &Path,
+    page_id: &str,
+    operation: impl FnOnce(&Path, &str, &mut NotebookHistory) -> Result<T, storage::StorageError>,
+) -> Result<T, storage::StorageError> {
+    let key = (root.to_path_buf(), page_id.to_owned());
+    if let Some(history) = store.pages.get_mut(&key) {
+        return operation(root, page_id, history);
+    }
+    // The page ID comes from the webview and storage validates it inside `operation`; keep a new
+    // history only once that succeeded, so refused IDs cannot accumulate entries.
+    let mut history = NotebookHistory::default();
+    let result = operation(root, page_id, &mut history)?;
+    store.pages.insert(key, history);
+    Ok(result)
 }
 
 /// For the operations that touch no history at all, and so need no lock: reads, and the derived
@@ -1493,6 +1507,24 @@ pub async fn import_calculation_notebook(
 #[cfg(test)]
 mod proposal_error_tests {
     use super::*;
+    #[test]
+    fn a_refused_page_id_leaves_no_history_entry() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/notebooks/minimal");
+        let mut store = HistoryStore::default();
+        for page_id in ["../outside", "missing-page"] {
+            let result = with_page_history(&mut store, &fixture, page_id, |root, id, history| {
+                storage::observe_page(root, id, history)
+            });
+            assert!(result.is_err());
+        }
+        assert!(store.pages.is_empty());
+        with_page_history(&mut store, &fixture, "page-001", |root, id, history| {
+            storage::observe_page(root, id, history)
+        })
+        .unwrap();
+        assert_eq!(store.pages.len(), 1);
+    }
     #[test]
     fn maps_proposal_errors() {
         assert_eq!(

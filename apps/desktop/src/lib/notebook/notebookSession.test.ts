@@ -16,7 +16,7 @@ const ipc = vi.hoisted(() => ({
   open: vi.fn(), page: vi.fn(), focus: vi.fn(), commit: vi.fn(), history: vi.fn(), structure: vi.fn(),
   move: vi.fn(), add: vi.fn(), close: vi.fn(), reorder: vi.fn(), presets: vi.fn(),
   prepareReaction: vi.fn(), applyReaction: vi.fn(),
-  insertProposal: vi.fn(),
+  insertProposal: vi.fn(), restore: vi.fn(), discard: vi.fn(), cover: vi.fn(),
 }));
 vi.mock("../ipc/helper", async original => ({ ...await original<typeof import("../ipc/helper")>(),
   helperInsertProposal: ipc.insertProposal,
@@ -35,8 +35,9 @@ vi.mock("../ipc/workspace", () => ({
   closeNotebookSession: ipc.close,
 }));
 vi.mock("../ipc/presets", () => ({ listTypstPresets: ipc.presets }));
-vi.mock("../ipc/recovery", () => ({ listRecoveryCandidates: async () => [] }));
-vi.mock("../library/cover", () => ({ notebookCover: async () => null }));
+vi.mock("../ipc/recovery", () => ({ listRecoveryCandidates: async () => [],
+  restoreRecoveryCandidate: ipc.restore, discardRecoveryCandidate: ipc.discard }));
+vi.mock("../library/cover", () => ({ notebookCover: ipc.cover }));
 vi.mock("../pdf/document", () => ({ releasePdfDocuments: async () => {} }));
 
 const sessions: ReturnType<typeof createSession>[] = [];
@@ -54,6 +55,7 @@ beforeEach(() => {
   ipc.add.mockResolvedValue(result(snapshot()));
   ipc.close.mockResolvedValue(undefined);
   ipc.presets.mockResolvedValue([]);
+  ipc.cover.mockResolvedValue(null);
   ipc.commit.mockImplementation(async (_root, value) => result(value));
 });
 afterEach(() => {
@@ -535,6 +537,8 @@ describe("ink across page replacement", () => {
       await session.activatePage("page-001");
       expect(session.activePageId).toBe("page-001");
     } else {
+      session.queueCommit("Edit");
+      await session.persist();
       ipc.history.mockResolvedValueOnce(result(confirmation));
       await session.routeHistory("undo_notebook", "Undo");
       await session.persist();
@@ -660,5 +664,279 @@ describe("whole-shape erasing", () => {
     expect(session.shapes).toBe(shapesBefore);
     expect(session.inkPending).toBe(false);
     expect(ipc.commit).not.toHaveBeenCalled();
+  });
+});
+
+describe("history that Rust has run out of", () => {
+  /** Rust's answer when the requested stack is empty (history.rs). */
+  const nothingLeft = () => Promise.reject({ code: "operation_failed", details: "invalid notebook: nothing to undo or redo" });
+
+  it("keeps page-scope Undo off on a page whose own history is used up", async () => {
+    const { session, env } = workspace();
+    env.settings.undoScope = "page";
+    session.queueCommit("Edit A");
+    await session.persist();
+    await session.activatePage("page-002");
+    session.queueCommit("Edit B");
+    await session.persist();
+    expect(session.canUndo).toBe(true);
+
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(ipc.history).toHaveBeenLastCalledWith("old", "undo_notebook", "page-002");
+    expect(session.canUndo).toBe(false);
+
+    ipc.history.mockImplementation(nothingLeft);
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(session.transactionFailed).toBe(false);
+  });
+
+  it("does nothing when Redo meets a stroke that has not been saved yet", async () => {
+    const { session } = workspace();
+    session.queueCommit("Edit 1");
+    session.queueCommit("Edit 2");
+    await session.persist();
+    ipc.history.mockImplementation(async (_root, _command, id) => ({ ...result(snapshot(id)), canUndo: true, canRedo: true }));
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(session.canRedo).toBe(true);
+
+    ipc.history.mockImplementation(nothingLeft);
+    session.addStroke({ ...stroke, id: "late" });
+    await session.routeHistory("redo_notebook", "Redo");
+    await session.persist();
+    expect(session.transactionFailed).toBe(false);
+    expect(ipc.history).toHaveBeenCalledTimes(1);
+    expect(session.canRedo).toBe(false);
+    const commits = ipc.commit.mock.calls.length;
+    session.queueCommit("Edit 3");
+    expect(await session.persist()).toBe(true);
+    expect(ipc.commit).toHaveBeenCalledTimes(commits + 1);
+  });
+
+  it("treats Rust's empty history as a no-op that turns the flags off", async () => {
+    const { session, env } = workspace();
+    env.settings.undoScope = "page";
+    ipc.focus.mockResolvedValueOnce({ ...result(snapshot("page-002")), canUndo: true });
+    await session.activatePage("page-002");
+    ipc.history.mockImplementation(nothingLeft);
+    await session.routeHistory("undo_notebook", "Undo");
+    expect(await session.persist()).toBe(true);
+    expect(session.transactionFailed).toBe(false);
+    expect(session.canUndo).toBe(false);
+  });
+
+  it("drops page entries from Redo when the page list is undone and redone", async () => {
+    const { session } = workspace();
+    const moved = snapshot("page-001");
+    moved.manifest.pages = [moved.manifest.pages[1], moved.manifest.pages[0], moved.manifest.pages[2]];
+    ipc.reorder.mockResolvedValue(result(moved));
+    await session.moveActivePage(1);
+    session.queueCommit("Draw on A");
+    await session.persist();
+    ipc.history.mockImplementation(async (_root, _command, id) => ({ ...result(snapshot(id)), canRedo: true }));
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    ipc.structure.mockResolvedValue({ ...result(snapshot()), canRedo: true });
+    await session.routeHistory("undo_notebook", "Undo");
+    await session.persist();
+    expect(ipc.structure).toHaveBeenLastCalledWith("old", "undo_page_structure", expect.any(String));
+
+    ipc.structure.mockResolvedValue(result(moved));
+    await session.routeHistory("redo_notebook", "Redo");
+    await session.persist();
+    expect(ipc.structure).toHaveBeenLastCalledWith("old", "redo_page_structure", expect.any(String));
+    expect(session.canRedo).toBe(false);
+
+    ipc.history.mockImplementation(nothingLeft);
+    const historyCalls = ipc.history.mock.calls.length;
+    await session.routeHistory("redo_notebook", "Redo");
+    await session.persist();
+    expect(ipc.history).toHaveBeenCalledTimes(historyCalls);
+    expect(session.transactionFailed).toBe(false);
+  });
+
+  it.each(["discard", "restore"] as const)("resumes saving after the user resolves a recovery limit by %s", async action => {
+    const { session } = workspace();
+    ipc.commit.mockRejectedValueOnce({ code: "recovery_limit", details: "recovered work must be handled first" });
+    session.queueCommit("Edit A");
+    expect(await session.persist()).toBe(false);
+    expect(session.transactionFailed).toBe(true);
+
+    ipc.discard.mockResolvedValue(undefined);
+    ipc.restore.mockResolvedValue(result(snapshot()));
+    if (action === "discard") await session.discardRecovery("copy.json");
+    else await session.restoreRecovery("copy.json");
+    await session.persist();
+    expect(session.transactionFailed).toBe(false);
+    if (action === "discard") expect(ipc.commit).toHaveBeenCalledTimes(2);
+
+    const commits = ipc.commit.mock.calls.length;
+    session.queueCommit("Edit B");
+    expect(await session.persist()).toBe(true);
+    expect(ipc.commit).toHaveBeenCalledTimes(commits + 1);
+  });
+});
+
+describe("measured calculation page heights", () => {
+  function calculationPage(id: string): NotebookSnapshot {
+    const value = snapshot(id);
+    if (id === "page-002") {
+      value.page.calculation = { id: "calc-001", sourcePath: "calculations/calc-001.ipynb", partId: "part-001" };
+      value.page.geometry = { ...value.page.geometry, heightPt: 84 };
+    }
+    value.manifest.pages = value.manifest.pages.map(page => page.id === "page-002"
+      ? { ...page, geometry: { ...page.geometry, heightPt: 84 } } : page);
+    return value;
+  }
+  const height = (session: ReturnType<typeof createSession>) => {
+    const entry = session.pageEntries.find(page => page.id === "page-002")!;
+    return { entry: entry.geometry.heightPt, snapshot: entry.snapshot?.page.geometry.heightPt };
+  };
+
+  /** Keeps the calculation page in view, so it stays loaded as the neighbour of the page above. */
+  function inView(session: ReturnType<typeof createSession>) {
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private callback: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe() { this.callback([{ isIntersecting: true }]); }
+      disconnect() {}
+    });
+    session.observePage({} as HTMLElement, "page-002");
+  }
+
+  beforeEach(() => {
+    ipc.page.mockImplementation(async (_root, id) => calculationPage(id));
+    ipc.focus.mockImplementation(async (_root, id) => result(calculationPage(id)));
+  });
+
+  it("keeps the measured height when focus moves to the page above", async () => {
+    const { session } = workspace();
+    session.applySnapshot(calculationPage("page-001"));
+    inView(session);
+    await session.activatePage("page-002");
+    session.calculationHeight("page-002", 900);
+    // The outgoing page is re-opened with its stored 84 pt and re-reports what it measured while
+    // it is still active, before Rust answers the focus request. Nothing re-reports after that.
+    ipc.focus.mockImplementationOnce(async (_root, id) => {
+      session.calculationHeight("page-002", 900);
+      return result(calculationPage(id));
+    });
+    await session.activatePage("page-001");
+    expect(session.activePageId).toBe("page-001");
+    expect(height(session)).toEqual({ entry: 900, snapshot: 900 });
+  });
+
+  it("keeps the measured height for an evicted page across a page switch", async () => {
+    const { session } = workspace();
+    session.applySnapshot(calculationPage("page-001"));
+    await session.activatePage("page-002");
+    session.calculationHeight("page-002", 900);
+    await session.activatePage("page-001");
+    expect(height(session).snapshot).toBeUndefined();
+    await session.activatePage("page-003");
+    expect(height(session).entry).toBe(900);
+  });
+
+  it("shows the measured height on return but leaves the stored page unchanged", async () => {
+    const { session } = workspace();
+    session.applySnapshot(calculationPage("page-001"));
+    await session.activatePage("page-002");
+    session.calculationHeight("page-002", 900);
+    await session.activatePage("page-001");
+    await session.activatePage("page-002");
+    expect(session.activeGeometry.heightPt).toBe(900);
+    expect(session.activeSnapshot?.page.geometry.heightPt).toBe(84);
+  });
+
+  it("still applies a height that really changed", async () => {
+    const { session } = workspace();
+    session.applySnapshot(calculationPage("page-001"));
+    inView(session);
+    await session.activatePage("page-002");
+    session.calculationHeight("page-002", 900);
+    await session.activatePage("page-001");
+    session.calculationHeight("page-002", 400);
+    expect(height(session)).toEqual({ entry: 400, snapshot: 400 });
+  });
+});
+
+describe("page input around a failed save and a close", () => {
+  it("locks page input while a failed save waits for Reopen", async () => {
+    const { session } = workspace();
+    ipc.commit.mockRejectedValueOnce({ code: "operation_failed", details: "disk busy" });
+    session.queueCommit("Edit A");
+    expect(await session.persist()).toBe(false);
+    expect(session.transactionFailed).toBe(true);
+    expect(session.pageInputLocked).toBe(true);
+    // Edits are locked, but the page is not being replaced, so reading stays possible.
+    expect(session.pageReplacing).toBe(false);
+
+    await session.reopen();
+    expect(session.transactionFailed).toBe(false);
+    expect(session.pageInputLocked).toBe(false);
+  });
+
+  const savedStrokeIds = (call: unknown[]) => (call[1] as NotebookSnapshot).inkLayers
+    .flatMap(layer => layer.strokes.map(({ id }) => id));
+
+  it("retries a failed save with the current page against the last confirmed revision", async () => {
+    const { session } = workspace();
+    const confirmed = session.revision;
+    ipc.commit.mockRejectedValueOnce({ code: "operation_failed", details: "disk busy" });
+    session.addStroke(stroke);
+    expect(await session.persist()).toBe(false);
+    expect(session.canRetrySave).toBe(true);
+    expect(session.pageInputLocked).toBe(true);
+
+    expect(await session.retrySave()).toBe(true);
+    expect(ipc.commit).toHaveBeenCalledTimes(2);
+    expect(savedStrokeIds(ipc.commit.mock.calls[1])).toContain("ink-1");
+    expect((ipc.commit.mock.calls[1][1] as NotebookSnapshot).page.revision).toBe(confirmed);
+    expect(session.transactionFailed).toBe(false);
+    expect(session.canRetrySave).toBe(false);
+    expect(session.pageInputLocked).toBe(false);
+  });
+
+  it("locks again with the same notice when the retried save fails", async () => {
+    const { session } = workspace();
+    ipc.commit.mockRejectedValueOnce({ code: "operation_failed", details: "disk busy" });
+    session.queueCommit("Edit A");
+    expect(await session.persist()).toBe(false);
+    const failed = session.status;
+    ipc.commit.mockRejectedValueOnce({ code: "operation_failed", details: "disk busy" });
+    expect(await session.retrySave()).toBe(false);
+    expect(session.transactionFailed).toBe(true);
+    expect(session.pageInputLocked).toBe(true);
+    expect(session.canRetrySave).toBe(true);
+    expect(session.status).toEqual(failed);
+  });
+
+  it("offers no retry for a conflict, which keeps the reopen path", async () => {
+    const { session } = workspace();
+    ipc.commit.mockRejectedValueOnce({ code: "revision_conflict", details: "changed outside" });
+    session.queueCommit("Edit A");
+    expect(await session.persist()).toBe(false);
+    expect(session.canRetrySave).toBe(false);
+    expect(await session.retrySave()).toBe(false);
+    expect(ipc.commit).toHaveBeenCalledTimes(1);
+    expect(session.transactionFailed).toBe(true);
+  });
+
+  it("locks input and saves a stroke finished while the active tab closes", async () => {
+    const { session } = workspace();
+    const cover = deferred<null>();
+    session.openTabs = [...session.openTabs, { root: "next", title: "Next" }];
+    ipc.cover.mockReturnValueOnce(cover.promise);
+    const closing = session.closeNotebookTab("old");
+    await vi.waitFor(() => expect(ipc.cover).toHaveBeenCalled());
+    expect(session.pageInputLocked).toBe(true);
+    expect(session.pageReplacing).toBe(true);
+    session.addStroke({ ...stroke, id: "late" });
+    cover.resolve(null);
+    await closing;
+    const saved = ipc.commit.mock.calls.map(([, value]) => (value as NotebookSnapshot).inkLayers
+      .flatMap(layer => layer.strokes.map(({ id }) => id))).flat();
+    expect(saved).toContain("late");
   });
 });

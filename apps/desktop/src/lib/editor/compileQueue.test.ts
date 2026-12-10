@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { createCompileQueue } from "./compileQueue";
+import { COMPILE_TIMEOUT_MS, CompileTimedOut, createCompileQueue } from "./compileQueue";
 import type { TypstCompileResult } from "./typst";
 
 it("does not share page-text jobs across paper or baseline-grid contexts", async () => {
@@ -37,4 +37,29 @@ it("coalesces identical work, stamps each generation, prioritizes active work an
   expect(run.mock.calls.map(call => call[1].source)).toEqual(["a", "foreground", "background"]);
   expect(results[1]?.generation).toBe(7);
   expect(results[3]).toBeNull();
+});
+
+it("gives up on a compile that never settles after 20 s and runs the next job", async () => {
+  vi.useFakeTimers();
+  try {
+    const answer: TypstCompileResult = { generation: 1, svg: "valid", widthPt: 1, heightPt: 1, padPt: 0, diagnostics: [] };
+    let late!: (result: TypstCompileResult) => void;
+    const run = vi.fn().mockImplementationOnce(() => new Promise(resolve => { late = resolve; })).mockResolvedValue(answer);
+    const schedule = createCompileQueue(run);
+    const stuck = schedule("root", { source: "#range(300000000)", widthPt: 200, generation: 1 }, () => true);
+    const stuckSettled = stuck.then(() => "resolved", (error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    const next = schedule("root", { source: "next", widthPt: 200, generation: 2 }, () => true);
+    await vi.advanceTimersByTimeAsync(COMPILE_TIMEOUT_MS - 1);
+    expect(run).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await stuckSettled).toBeInstanceOf(CompileTimedOut);
+    expect((await next)?.generation).toBe(2);
+    expect(run.mock.calls.map(call => call[1].source)).toEqual(["#range(300000000)", "next"]);
+    late({ ...answer, svg: "late" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });

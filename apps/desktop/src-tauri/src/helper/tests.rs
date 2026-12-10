@@ -1773,7 +1773,12 @@ mod request_grants {
                 .join("styles")
                 .join(&p.preset.as_ref().unwrap().filename);
             std::fs::write(&target, "ORIGINAL_COLLISION").unwrap();
-            assert!(f.preset_install(&p).is_err());
+            let installed = f.preset_install(&p).unwrap();
+            assert!(installed.wrote);
+            assert_ne!(
+                installed.path,
+                format!("styles/{}", p.preset.as_ref().unwrap().filename)
+            );
             assert_eq!(
                 std::fs::read_to_string(&target).unwrap(),
                 "ORIGINAL_COLLISION"
@@ -1909,6 +1914,57 @@ mod request_grants {
         );
     }
     #[tokio::test]
+    async fn ask_mode_refuses_propose_preset_after_a_preview() {
+        let f = Fixture::new(1);
+        f.install(&[0]);
+        let source = "#set text(size: 12pt)";
+        let preview = f
+            .call("preset_preview", json!({"source":source}))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(preview[0]["text"].as_str().unwrap()).unwrap();
+        let ask = |f: &Fixture| {
+            let mut s = f.bridge.helper.inner.lock().unwrap();
+            let request = s.sessions.get_mut("app").unwrap().request.as_mut().unwrap();
+            Arc::make_mut(request).mode = types::RequestMode::Ask;
+        };
+        ask(&f);
+        let args = json!({"source":source,"name":"Notes","candidateHash":preview["candidateHash"]});
+        let refused = f.call("propose_preset", args).await.unwrap_err();
+        assert!(refused.contains("Ask mode"), "{refused}");
+        assert!(
+            f.bridge.helper.inner.lock().unwrap().sessions["app"]
+                .proposals
+                .is_empty()
+        );
+        // Previews only read, so Ask mode keeps them.
+        assert!(
+            f.call("preset_preview", json!({"source":source}))
+                .await
+                .is_ok()
+        );
+    }
+    #[tokio::test]
+    async fn second_preset_installs_under_a_free_name_without_a_presets_grant() {
+        let f = Fixture::new(1);
+        f.install(&[0]);
+        let first = f.preset_proposal("#set text(size: 12pt)").await;
+        let second = f.preset_proposal("#set text(size: 13pt)").await;
+        let a = f.preset_install(&first).unwrap();
+        let b = f.preset_install(&second).unwrap();
+        assert!(a.wrote && b.wrote);
+        assert_ne!(a.path, b.path);
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(&a.path)).unwrap(),
+            "#set text(size: 12pt)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(&b.path)).unwrap(),
+            "#set text(size: 13pt)"
+        );
+        assert_eq!(f.preset_install(&second).unwrap().path, b.path);
+    }
+    #[tokio::test]
     async fn preset_install_refuses_wrong_hash_version_owner_and_changed_dependencies() {
         let f = Fixture::new(1);
         f.install(&[0]);
@@ -1953,15 +2009,17 @@ mod request_grants {
             };
             std::fs::write(&target, bytes).unwrap();
             let result = f.preset_install(&p);
+            let result = result.unwrap();
             if exact {
-                let result = result.unwrap();
                 assert!(!result.wrote);
                 assert_eq!(result.status, "already_installed");
             } else {
-                assert!(result.is_err());
+                // The unrelated file is kept; the preset goes to the next free name.
+                assert!(result.wrote);
+                assert_ne!(result.path, format!("styles/{}", preset.filename));
                 assert_eq!(
-                    f.bridge.helper.inner.lock().unwrap().sessions["app"].proposals[&p.id].status,
-                    "pending"
+                    std::fs::read_to_string(f.root.join(&result.path)).unwrap(),
+                    preset.source
                 );
             }
             assert_eq!(std::fs::read_to_string(target).unwrap(), bytes);
@@ -3152,6 +3210,45 @@ mod request_grants {
                 .await
                 .unwrap_err()
                 .contains("changed")
+        );
+    }
+
+    #[tokio::test]
+    async fn search_lists_selection_only_destination_page_elsewhere() {
+        let f = Fixture::new(1);
+        let mut intent = f.intent(&[]);
+        intent.selection = Some(SharePayload {
+            root: intent.destination.root.clone(),
+            page_id: f.pages[0].clone(),
+            object_ids: vec!["image-001".into()],
+            stroke_ids: vec![],
+            crop_pt: Rect {
+                x: 60.,
+                y: 170.,
+                width: 150.,
+                height: 100.,
+            },
+            session_ids: None,
+        });
+        let mut captured = f.capture(intent).unwrap();
+        captured.conversation_id = "conversation".into();
+        f.bridge
+            .helper
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut("app")
+            .unwrap()
+            .install_request(captured);
+        let search = f.call("search", json!({"query":"F = m a"})).await.unwrap();
+        let text: Value = serde_json::from_str(search[0]["text"].as_str().unwrap()).unwrap();
+        // The equation lies outside the selection: no text, but the page is reported by number.
+        assert_eq!(text["results"], json!([]), "{text}");
+        assert_eq!(
+            text["elsewhere"],
+            json!([{"page":1,"id":f.pages[0],"matches":1,"in":["block"]}]),
+            "{text}"
         );
     }
 

@@ -546,13 +546,11 @@ pub async fn handoff_state(app: tauri::AppHandle, addon_id: String) -> Result<De
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub async fn handoff_set_folder(
-    app: tauri::AppHandle,
-    addon_id: String,
-    folder: Option<String>,
-) -> Result<(), String> {
+/// Clear an addon's folder override. Setting one goes only through [`handoff_pick_folder`], so the
+/// webview can never name a folder the user did not choose in the native dialog.
+pub async fn handoff_set_folder(app: tauri::AppHandle, addon_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::addons::handoffs::set_folder(&app, &addon_id, folder)
+        crate::addons::handoffs::set_folder(&app, &addon_id, None)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -564,13 +562,17 @@ pub async fn handoff_sources(app: tauri::AppHandle) -> Result<Vec<Source>, Strin
         .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+/// Let the user choose an addon's handoff folder in the native dialog and store it here, in Rust.
 pub async fn handoff_pick_folder(
     app: tauri::AppHandle,
+    addon_id: String,
     ui_language: Option<String>,
 ) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     tauri::async_runtime::spawn_blocking(move || {
-        app.dialog()
+        crate::addons::handoffs::state(&app, &addon_id)?;
+        let Some(file) = app
+            .dialog()
             .file()
             .set_title(crate::settings::dialog_label(
                 ui_language.as_deref(),
@@ -578,12 +580,16 @@ pub async fn handoff_pick_folder(
                 "Übergabeordner auswählen",
             ))
             .blocking_pick_folder()
-            .map(|file| {
-                file.into_path()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .map_err(|e| e.to_string())
-            })
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        let folder = file
+            .into_path()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        crate::addons::handoffs::set_folder(&app, &addon_id, Some(folder.clone()))?;
+        Ok(Some(folder))
     })
     .await
     .map_err(|e| e.to_string())?

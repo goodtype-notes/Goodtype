@@ -14,9 +14,28 @@ use crate::MAX_SOURCE_BYTES;
 
 pub(crate) type ExportSource = (String, Vec<(String, Vec<u8>)>);
 
-const MAX_PAGE_ITEMS: usize = 10_000;
-const MAX_STROKE_POINTS: usize = 1_000_000;
+/// The whole export's work: every page, page item and stroke sample counts one unit. Storage
+/// bounds a page per ink layer and per file, not as a whole, so the export does not cap a page on
+/// its own terms; it caps the total. The combined compile holds everything at once and peaks
+/// near 0.33 KiB per ink sample, so 8 M units is about 2.6 GiB and 36 s at worst. That fits a
+/// storage-maximal page (770 k units) ten times, 1,000 handwritten pages of 7,500 samples each,
+/// and a 1,000-page imported PDF (a few thousand units).
+pub const EXPORT_WORK_BUDGET: usize = 8_000_000;
+const _: () = assert!(
+    EXPORT_WORK_BUDGET
+        >= 10
+            * (goodtype_core::storage::MAX_INK_STROKES_PER_LAYER
+                + goodtype_core::storage::MAX_INK_POINTS_PER_LAYER)
+);
+/// Ink sorts after every object of equal z-index; object order is an index, far below this.
+const INK_ORDER_OFFSET: usize = usize::MAX / 2;
 const MAX_DIMENSION_PT: f64 = 100_000.0;
+/// On the canvas every block and the Page text is its own document, so its numbering starts at
+/// one. The export includes them all into one document; resetting the standard counters before
+/// each include keeps the printed numbers equal to the canvas.
+const COUNTER_RESETS: &str = "#counter(heading).update(0)#counter(math.equation).update(0)\
+#counter(footnote).update(0)#counter(figure.where(kind: image)).update(0)\
+#counter(figure.where(kind: table)).update(0)#counter(figure.where(kind: raw)).update(0)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportPage {
@@ -130,6 +149,13 @@ pub enum ExportError {
         page_index: usize,
         reason: crate::calculation::CalculationError,
     },
+    /// The combined compile failed and one block (or the Page text, `block_index: None`) fails
+    /// on its own in the same container, so the writer is told where to look.
+    Located {
+        page_index: usize,
+        block_index: Option<usize>,
+        message: String,
+    },
     Io(std::io::Error),
 }
 
@@ -150,6 +176,21 @@ impl std::fmt::Display for ExportError {
             Self::Calculation { page_index, reason } => {
                 write!(formatter, "computational page {}: {reason}", page_index + 1)
             }
+            Self::Located {
+                page_index,
+                block_index: Some(block_index),
+                message,
+            } => write!(
+                formatter,
+                "page {}, block {}: {message}",
+                page_index + 1,
+                block_index + 1
+            ),
+            Self::Located {
+                page_index,
+                block_index: None,
+                message,
+            } => write!(formatter, "page {}, Page text: {message}", page_index + 1),
             Self::Io(error) => error.fmt(formatter),
         }
     }
@@ -162,8 +203,6 @@ impl From<std::io::Error> for ExportError {
         Self::Io(error)
     }
 }
-
-const MAX_EXPORT_PAGES: usize = 500;
 
 /// Export ordered pages as one PDF. Each page keeps its own physical geometry, ink stays
 /// vector, and Typst text stays selectable. Page order is the caller's (manifest) order.
@@ -183,11 +222,12 @@ pub fn export_pages(
         return Err(ExportError::InvalidRoot(root));
     }
     validate_output_name(output_name)?;
-    if pages.is_empty() || pages.len() > MAX_EXPORT_PAGES {
-        return Err(ExportError::InvalidPage(format!(
-            "export needs between 1 and {MAX_EXPORT_PAGES} pages"
-        )));
+    if pages.is_empty() {
+        return Err(ExportError::InvalidPage(
+            "export needs at least one page".to_owned(),
+        ));
     }
+    check_work_budget(pages, EXPORT_WORK_BUDGET)?;
     for page in pages {
         validate_page(&root, page, None)?;
     }
@@ -214,6 +254,7 @@ pub fn render_page_pdf(notebook_root: &Path, page: &ExportPage) -> Result<Vec<u8
     if !root.is_dir() {
         return Err(ExportError::InvalidRoot(root));
     }
+    check_work_budget(std::slice::from_ref(page), EXPORT_WORK_BUDGET)?;
     validate_page(&root, page, None)?;
     // Optional library previews never trigger background package downloads.
     compile_pdf(&root, std::slice::from_ref(page), false)
@@ -227,8 +268,89 @@ fn compile_pdf(
     allow_remote_packages: bool,
 ) -> Result<Vec<u8>, ExportError> {
     let (source, overlay) = compose_with_policy(root, pages, None, allow_remote_packages)?;
-    crate::embedded::export_pdf(root, "page.typ", source, overlay, allow_remote_packages)
-        .map_err(ExportError::CompilerFailed)
+    crate::embedded::export_pdf(root, "page.typ", source, overlay, allow_remote_packages).map_err(
+        |message| {
+            locate_failure(root, pages, allow_remote_packages)
+                .unwrap_or(ExportError::CompilerFailed(message))
+        },
+    )
+}
+
+/// After the combined compile failed: compile each block and each Page text alone, in the same
+/// container the export places it in, and name the first one that fails. A failure that only
+/// exists between blocks (a label defined twice) is not found here and keeps the bare message.
+fn locate_failure(
+    root: &Path,
+    pages: &[ExportPage],
+    allow_remote_packages: bool,
+) -> Option<ExportError> {
+    let alone = |page: &ExportPage| {
+        let (source, overlay) = compose_with_policy(
+            root,
+            std::slice::from_ref(page),
+            None,
+            allow_remote_packages,
+        )
+        .ok()?;
+        crate::embedded::export_document(
+            root,
+            "page.typ",
+            source,
+            overlay,
+            allow_remote_packages,
+            None,
+        )
+        .err()
+    };
+    for (page_index, page) in pages.iter().enumerate() {
+        if page.calculation.is_some() {
+            continue;
+        }
+        // The page's geometry, paper and style without its content; cloned per item so a large
+        // page is never copied whole.
+        let empty = || ExportPage {
+            calculation: None,
+            width_pt: page.width_pt,
+            height_pt: page.height_pt,
+            shared_style: page.shared_style.clone(),
+            background: page.background.clone(),
+            page_text_baseline_grid: page.page_text_baseline_grid,
+            page_typst: None,
+            blocks: Vec::new(),
+            strokes: Vec::new(),
+            shapes: Vec::new(),
+            images: Vec::new(),
+        };
+        if page.page_typst.is_some()
+            && let Some(message) = alone(&ExportPage {
+                page_typst: page.page_typst.clone(),
+                ..empty()
+            })
+        {
+            return Some(ExportError::Located {
+                page_index,
+                block_index: None,
+                message,
+            });
+        }
+        for (block_index, block) in page.blocks.iter().enumerate() {
+            if let Some(message) = alone(&ExportPage {
+                blocks: vec![block.clone()],
+                // Plain paper: only the block is under test, not a PDF background.
+                background: PageBackground::Plain {
+                    color: "#ffffff".to_owned(),
+                },
+                ..empty()
+            }) {
+                return Some(ExportError::Located {
+                    page_index,
+                    block_index: Some(block_index),
+                    message,
+                });
+            }
+        }
+    }
+    None
 }
 
 type Composition = ExportSource;
@@ -254,6 +376,9 @@ fn compose_with_policy(
             // `#set page` then applies to the fresh empty page.
             main.push_str("#pagebreak()\n");
         }
+        // Each page in its own scope: a top-level `#set page` otherwise wraps every later page,
+        // nesting the document one level per page until a long export overflows the stack.
+        main.push_str("#[\n");
         if let Some(calculation) = &page.calculation {
             if files.is_some() {
                 return Err(ExportError::InvalidPage(
@@ -268,10 +393,12 @@ fn compose_with_policy(
             )
             .map_err(|reason| ExportError::Calculation { page_index, reason })?;
             main.push_str(&source);
+            main.push_str("]\n");
             overlay.extend(files);
             continue;
         }
         main.push_str(&generated_typst_source(page, page_index));
+        main.push_str("]\n");
         if let Some(page_text) = &page.page_typst {
             let source = compose_page_text(root, page, page_text, files, allow_remote_packages)
                 .map_err(ExportError::CompilerFailed)?
@@ -316,6 +443,34 @@ fn validate_output_name(name: &str) -> Result<(), ExportError> {
     Ok(())
 }
 
+/// Refuse an export whose total work exceeds `budget` ([`EXPORT_WORK_BUDGET`]), before any of it is
+/// composed, and say what made it large.
+fn check_work_budget(pages: &[ExportPage], budget: usize) -> Result<(), ExportError> {
+    let (mut items, mut points) = (0usize, 0usize);
+    for page in pages {
+        items = items.saturating_add(
+            page.blocks.len()
+                + page.strokes.len()
+                + page.shapes.len()
+                + page.images.len()
+                + usize::from(page.page_typst.is_some()),
+        );
+        for stroke in &page.strokes {
+            points = points.saturating_add(stroke.points.len());
+        }
+    }
+    let work = pages.len().saturating_add(items).saturating_add(points);
+    if work > budget {
+        return Err(ExportError::InvalidPage(format!(
+            "export is too large: {} pages with {items} strokes and objects and {points} ink \
+             points add up to {work} units, over the limit of {budget}; export fewer \
+             pages at a time",
+            pages.len()
+        )));
+    }
+    Ok(())
+}
+
 fn validate_page(
     root: &Path,
     page: &ExportPage,
@@ -336,15 +491,6 @@ fn validate_page(
             "computational page has free objects or a non-A4 width".to_owned(),
         ));
     }
-    if page.blocks.len()
-        + page.strokes.len()
-        + page.shapes.len()
-        + page.images.len()
-        + usize::from(page.page_typst.is_some())
-        > MAX_PAGE_ITEMS
-    {
-        return Err(ExportError::InvalidPage("too many page items".to_owned()));
-    }
     if page
         .shared_style
         .as_ref()
@@ -354,13 +500,13 @@ fn validate_page(
             "shared Typst style is too large".to_owned(),
         ));
     }
-    if page.page_typst.as_ref().is_some_and(|source| {
-        source.len() > MAX_SOURCE_BYTES
-            || page
-                .shared_style
-                .as_ref()
-                .is_some_and(|style| style.len() + source.len() > MAX_SOURCE_BYTES)
-    }) {
+    // Storage bounds the shared style and each source file separately, so the export does too;
+    // their sum is not a stored file and is not capped.
+    if page
+        .page_typst
+        .as_ref()
+        .is_some_and(|source| source.len() > MAX_SOURCE_BYTES)
+    {
         return Err(ExportError::InvalidPage(
             "page Typst source is too large".to_owned(),
         ));
@@ -409,31 +555,13 @@ fn validate_page(
                 "Typst block source is too large".to_owned(),
             ));
         }
-        if page
-            .shared_style
-            .as_ref()
-            .is_some_and(|style| style.len() + block.source.len() > MAX_SOURCE_BYTES)
-        {
-            return Err(ExportError::InvalidPage(
-                "combined Typst style and block source is too large".to_owned(),
-            ));
-        }
     }
 
-    let mut point_count = 0usize;
     for stroke in &page.strokes {
         if !valid_color(&stroke.color) {
             return Err(ExportError::InvalidPage("invalid stroke color".to_owned()));
         }
         valid_positive_dimension(stroke.width_pt, "stroke width")?;
-        point_count = point_count
-            .checked_add(stroke.points.len())
-            .ok_or_else(|| ExportError::InvalidPage("too many stroke points".to_owned()))?;
-        if point_count > MAX_STROKE_POINTS {
-            return Err(ExportError::InvalidPage(
-                "too many stroke points".to_owned(),
-            ));
-        }
         for point in &stroke.points {
             valid_position(point.x, point.y)?;
         }
@@ -589,7 +717,7 @@ fn generated_typst_source(page: &ExportPage, page_index: usize) -> String {
     if page.page_typst.is_some() {
         let layout = page_text_layout(page);
         objects.push((0, 0, format!(
-            "#place(top + left, dx: {}pt, dy: {}pt)[#block(width: {}pt)[#include \"page-text-{page_index}.typ\"]]\n",
+            "#place(top + left, dx: {}pt, dy: {}pt)[#block(width: {}pt)[{COUNTER_RESETS}#include \"page-text-{page_index}.typ\"]]\n",
             layout.x, layout.y, layout.width,
         )));
     }
@@ -598,7 +726,7 @@ fn generated_typst_source(page: &ExportPage, page_index: usize) -> String {
             block.z_index,
             block.order,
             format!(
-                "#place(top + left, dx: {}pt, dy: {}pt)[#rotate({}deg, origin: top + left)[#scale(x: {}%, y: {}%, origin: top + left)[#block(width: {}pt)[#include \"block-{page_index}-{index}.typ\"]]]]\n",
+                "#place(top + left, dx: {}pt, dy: {}pt)[#rotate({}deg, origin: top + left)[#scale(x: {}%, y: {}%, origin: top + left)[#block(width: {}pt)[{COUNTER_RESETS}#include \"block-{page_index}-{index}.typ\"]]]]\n",
                 block.x,
                 block.y,
                 block.rotation_degrees,
@@ -686,7 +814,7 @@ fn ink_strata(page: &ExportPage) -> Vec<InkStratum<'_>> {
                     z_index: stroke.z_index,
                     // Object order is always below this offset, so an equal z-index keeps ink
                     // after the object just as the screen DOM does.
-                    order: MAX_PAGE_ITEMS + stroke_order,
+                    order: INK_ORDER_OFFSET + stroke_order,
                     strokes: vec![stroke],
                 },
             ));
@@ -2734,7 +2862,281 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(matches!(error, ExportError::CompilerFailed(_)));
+        assert!(matches!(
+            error,
+            ExportError::Located {
+                page_index: 0,
+                block_index: Some(0),
+                ..
+            }
+        ));
+    }
+
+    fn compiled_page_texts(root: &Path, pages: &[ExportPage]) -> Vec<String> {
+        let (source, files) = compose(root, pages, None).unwrap();
+        let mut world = crate::embedded::BlockWorld::for_main(
+            "page.typ",
+            source,
+            root.canonicalize().unwrap(),
+            false,
+        );
+        for (name, bytes) in files {
+            world.insert_binary(&name, bytes);
+        }
+        let document = crate::embedded::compile_paged(&world)
+            .output
+            .unwrap_or_else(|errors| panic!("{}", crate::embedded::diagnostic_messages(&errors)));
+        document
+            .pages()
+            .iter()
+            .map(|page| {
+                let mut text = String::new();
+                page_text(&page.frame, &mut text);
+                text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn numbering_restarts_in_every_block_and_page_text_as_on_the_canvas() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = page();
+        first.strokes.clear();
+        first.shared_style = Some(
+            "#set math.equation(numbering: \"(1)\")\n#set heading(numbering: \"1.\")".to_owned(),
+        );
+        first.blocks[0].source = "= Alpha\n$ a = b $".to_owned();
+        let mut second_block = first.blocks[0].clone();
+        second_block.source = "= Beta\n$ c = d $\n#figure(table[x], caption: [T])".to_owned();
+        second_block.y = 400.0;
+        second_block.order = 1;
+        first.blocks.push(second_block);
+        first.page_typst = Some("= Gamma\n$ e = f $\n#figure(table[y], caption: [U])".to_owned());
+        let mut second = first.clone();
+        second.page_typst = None;
+        second.blocks.truncate(1);
+        second.blocks[0].source = "= Delta\n$ g = h $".to_owned();
+
+        let texts = compiled_page_texts(root.path(), &[first, second]);
+        let all = texts.concat();
+        for numbered in ["(2)", "2.", "Table\u{a0}2"] {
+            assert!(!all.contains(numbered), "{numbered} in {all:?}");
+        }
+        // Three equations and three headings on page one, one of each on page two.
+        assert_eq!(texts[0].matches("(1)").count(), 3, "{:?}", texts[0]);
+        assert_eq!(texts[1].matches("(1)").count(), 1, "{:?}", texts[1]);
+        assert_eq!(all.matches("Table\u{a0}1").count(), 2, "{all:?}");
+    }
+
+    #[test]
+    fn a_block_the_export_cannot_place_is_named_by_page_and_block() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = page();
+        first.strokes.clear();
+        first.blocks[0].source = "Fine".to_owned();
+        let mut second = first.clone();
+        let mut broken = second.blocks[0].clone();
+        broken.source = "Before\n#set page(width: 50pt)\nAfter".to_owned();
+        second.blocks.push(broken);
+
+        let error =
+            export_pages(root.path(), "located.pdf", &[first.clone(), second], false).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            matches!(
+                &error,
+                ExportError::Located {
+                    page_index: 1,
+                    block_index: Some(1),
+                    ..
+                }
+            ),
+            "{message}"
+        );
+        assert!(message.contains("page 2, block 2"), "{message}");
+        assert!(
+            message.contains("not allowed inside of containers"),
+            "{message}"
+        );
+
+        let mut text_page = first;
+        text_page.page_typst = Some("One\n#pagebreak()\nTwo".to_owned());
+        let message = export_pages(root.path(), "located.pdf", &[text_page], false)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("page 1, Page text"), "{message}");
+    }
+
+    /// A page whose ink is `strokes` pressure strokes of `points` samples, laid out in rows.
+    fn storage_maximal_page_shape(strokes: usize, points: usize) -> ExportPage {
+        let mut page = page();
+        let template = page.strokes[0].clone();
+        page.strokes = (0..strokes)
+            .map(|index| {
+                let row = (index / 100) as f64;
+                let column = (index % 100) as f64;
+                ExportStroke {
+                    pressure: true,
+                    taper: 0.2,
+                    points: (0..points)
+                        .map(|step| ExportPoint {
+                            x: 5.0 + column * 5.8 + step as f64 * 0.12,
+                            y: 5.0 + (row * 4.1) % 830.0 + (step as f64 * 0.7).sin(),
+                            pressure: 0.3 + 0.5 * ((step % 7) as f64 / 7.0),
+                        })
+                        .collect(),
+                    transform: ExportTransform {
+                        translate_x: 0.0,
+                        translate_y: 0.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_degrees: 0.0,
+                    },
+                    ..template.clone()
+                }
+            })
+            .collect();
+        page
+    }
+
+    /// The largest page storage accepts in one ink layer: 20,000 strokes holding 750,000
+    /// pressure samples, a 1 MiB block under a 1 MiB shared style, and 1 MiB of Page text.
+    fn storage_maximal_page() -> ExportPage {
+        use goodtype_core::storage::{MAX_INK_POINTS_PER_LAYER, MAX_INK_STROKES_PER_LAYER};
+        let mut page = page();
+        let filler = |marker: &str, bytes: usize| {
+            let mut source = format!("{marker}\n");
+            while source.len() + 64 <= bytes {
+                source.push_str("// a comment line that only takes up the stored size ....\n");
+            }
+            source
+        };
+        page.shared_style = Some(filler("#set text(size: 10pt)", crate::MAX_SOURCE_BYTES));
+        page.blocks[0].source = filler("Block body", crate::MAX_SOURCE_BYTES);
+        page.page_typst = Some(filler("Page text body", crate::MAX_SOURCE_BYTES));
+        page.strokes = storage_maximal_page_shape(
+            MAX_INK_STROKES_PER_LAYER,
+            MAX_INK_POINTS_PER_LAYER / MAX_INK_STROKES_PER_LAYER,
+        )
+        .strokes;
+        let mut extra = MAX_INK_POINTS_PER_LAYER % MAX_INK_STROKES_PER_LAYER;
+        for stroke in &mut page.strokes {
+            if extra == 0 {
+                break;
+            }
+            let last = *stroke.points.last().unwrap();
+            stroke.points.push(last);
+            extra -= 1;
+        }
+        assert_eq!(
+            page.strokes.iter().map(|s| s.points.len()).sum::<usize>(),
+            MAX_INK_POINTS_PER_LAYER
+        );
+        page
+    }
+
+    /// Release build on the development machine: 6.4 s and a 447 MiB peak working set.
+    #[test]
+    fn storage_maximal_page_exports() {
+        let root = tempfile::tempdir().unwrap();
+        let page = storage_maximal_page();
+        let started = std::time::Instant::now();
+        let result = export_pages(root.path(), "maximal.pdf", &[page], false).unwrap();
+        let bytes = fs::read(result.output_path).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        println!(
+            "storage-maximal page exported in {:?}, {} bytes",
+            started.elapsed(),
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn the_export_budget_counts_the_whole_export_not_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let mut blank = page();
+        blank.blocks.clear();
+        blank.strokes.clear();
+        let pages = vec![blank; 600];
+        // Past the old 500-page cap, and one PDF page per notebook page with no blank ones between.
+        assert_eq!(compiled_page_texts(root.path(), &pages).len(), 600);
+        export_pages(root.path(), "six-hundred.pdf", &pages, false).unwrap();
+
+        // Three pages and one item each, against a budget of five units.
+        let mut small = page();
+        small.blocks.clear();
+        let error = check_work_budget(&[small.clone(), small.clone(), small], 5)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "export is too large: 3 pages with 3 strokes and objects and 6 ink points"
+            ) && error.contains("12 units, over the limit of 5"),
+            "{error}"
+        );
+    }
+
+    /// A dense handwritten page: `strokes` strokes of 40 samples each, one block, no style.
+    fn handwritten_page(strokes: usize) -> ExportPage {
+        let mut page = storage_maximal_page_shape(strokes, 40);
+        page.shared_style = None;
+        page.page_typst = None;
+        page.blocks[0].source = "= Lecture notes\n$ integral_0^1 x dif x = 1/2 $".to_owned();
+        page
+    }
+
+    #[test]
+    #[ignore = "measurement: GOODTYPE_EXPORT_PAGES / GOODTYPE_EXPORT_STROKES, --release"]
+    fn ordinary_notebook_exports() {
+        let env = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let pages = vec![
+            handwritten_page(env("GOODTYPE_EXPORT_STROKES", 400));
+            env("GOODTYPE_EXPORT_PAGES", 1000)
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let result = export_pages(root.path(), "ordinary.pdf", &pages, false).unwrap();
+        let bytes = fs::metadata(result.output_path).unwrap().len();
+        println!(
+            "{} pages exported in {:?}, {bytes} bytes",
+            pages.len(),
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    #[ignore = "measurement: a 1,000-page imported PDF, --release"]
+    fn long_imported_pdf_exports() {
+        let root = tempfile::tempdir().unwrap();
+        let mut lecture = page();
+        lecture.strokes.clear();
+        lecture.blocks[0].source = "= Slide\nSome lecture text with $x^2$.".to_owned();
+        let source = export_pages(root.path(), "lecture.pdf", &vec![lecture; 1000], false).unwrap();
+        fs::create_dir(root.path().join("references")).unwrap();
+        fs::copy(
+            source.output_path,
+            root.path().join("references/lecture.pdf"),
+        )
+        .unwrap();
+        let pages: Vec<ExportPage> = (1..=1000)
+            .map(|number| {
+                let mut page = page();
+                page.blocks.clear();
+                page.background = PageBackground::Pdf {
+                    source_path: "references/lecture.pdf".to_owned(),
+                    page: number,
+                };
+                page
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        export_pages(root.path(), "imported.pdf", &pages, false).unwrap();
+        println!("1000-page imported PDF exported in {:?}", started.elapsed());
     }
 
     fn calculation_page(source: &str, split_a4: bool) -> ExportPage {
@@ -2822,7 +3224,7 @@ mod tests {
         for (name, bytes) in files {
             world.insert_binary(&name, bytes);
         }
-        let document = typst::compile::<typst_layout::PagedDocument>(&world)
+        let document = crate::embedded::compile_paged(&world)
             .output
             .unwrap_or_else(|errors| panic!("{}", crate::embedded::diagnostic_messages(&errors)));
         let pages_out = document.pages();
@@ -2974,6 +3376,7 @@ pub fn render_page_png_granted(
     scale: Option<f64>,
 ) -> Result<RenderedPng, ExportError> {
     let (crop, scale) = render_bounds(page, crop, scale)?;
+    check_work_budget(std::slice::from_ref(page), EXPORT_WORK_BUDGET)?;
     validate_page(root, page, Some(files))?;
     let (source, overlay) = compose(root, std::slice::from_ref(page), Some(files))?;
     let document =

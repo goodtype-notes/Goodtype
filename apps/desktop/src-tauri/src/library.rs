@@ -25,13 +25,15 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::settings::{StoredLibrary, read_library, relocate_recent_roots, write_library};
 use crate::store::read_bounded;
-use crate::workspace::{AllowedRoots, allow_root, path_string};
+use crate::workspace::{AllowedRoots, LibraryRoot, allow_root, path_string};
 
 /// A notebook's manifest can be large; a listing only needs the page count out of it. Reading
 /// more than this means the file is not a manifest we wrote.
 // These commands used to execute serially on the window thread. Keep their
 // read/modify/write actions serialized after moving them to blocking workers.
 static LIBRARY_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The chosen library for this process. Its grant is separate from the notebook allowlist.
+static LIBRARY: LibraryRoot = LibraryRoot::new();
 
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -91,6 +93,15 @@ pub struct LibraryMoveResult {
     root_moves: Vec<LibraryRootMove>,
     /// Navigation metadata is non-canonical. A failure to rewrite it must not make a completed
     /// filesystem move look as though it failed and tempt the frontend to retry it.
+    warning: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRenameResult {
+    path: String,
+    /// Set when the rename succeeded but its favourite could not be dropped from the shelf. The
+    /// entry has already moved, so this must not read as a failed rename.
     warning: Option<String>,
 }
 
@@ -407,26 +418,38 @@ pub async fn rename_library_entry(
     roots: tauri::State<'_, AllowedRoots>,
     path: String,
     name: String,
-) -> Result<String, String> {
+) -> Result<LibraryRenameResult, String> {
     let roots = AllowedRoots(roots.0.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let root = current_root(&app, &roots)?;
-        let source = resolve(&root, &path)?;
-        reject_notebook_internals(&root, &source)?;
-        reject_open_notebooks(
+        rename_entry(
+            &root,
             &crate::settings::recent_session(&app)?.0,
-            &source,
-            "renaming",
-        )?;
-        let parent = parent_of(&path);
-        let target = free_child(&root, parent, &name)?;
-        fs::rename(&source, &target).map_err(|error| error.to_string())?;
-        forget_favourite(&root, &path)?;
-        Ok(relative_child(parent, &name))
+            &path,
+            &name,
+        )
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn rename_entry(
+    root: &Path,
+    open_roots: &[String],
+    path: &str,
+    name: &str,
+) -> Result<LibraryRenameResult, String> {
+    let source = resolve(root, path)?;
+    reject_notebook_internals(root, &source)?;
+    reject_open_notebooks(open_roots, &source, "renaming")?;
+    let parent = parent_of(path);
+    let target = free_child(root, parent, name)?;
+    fs::rename(&source, &target).map_err(|error| error.to_string())?;
+    Ok(LibraryRenameResult {
+        path: relative_child(parent, name),
+        warning: forget_favourite(root, path).err(),
+    })
 }
 
 /// Validate a shelf move completely before changing the filesystem, then roll back any completed
@@ -519,16 +542,19 @@ fn move_entries(
 
     // Path-based favourites below every moved folder become stale. If their atomic preferences
     // write fails, restore the filesystem too so the whole user action still fails together.
-    let mut shelf = read_shelf(root);
-    let before = shelf.favourites.len();
-    shelf.favourites.retain(|favourite| {
-        !source_paths
-            .iter()
-            .any(|path| favourite == path || favourite.starts_with(&format!("{path}/")))
+    let forgotten = read_shelf_for_update(root).and_then(|mut shelf| {
+        let before = shelf.favourites.len();
+        shelf.favourites.retain(|favourite| {
+            !source_paths
+                .iter()
+                .any(|path| favourite == path || favourite.starts_with(&format!("{path}/")))
+        });
+        if shelf.favourites.len() == before {
+            return Ok(());
+        }
+        write_shelf(root, &shelf)
     });
-    if shelf.favourites.len() != before
-        && let Err(error) = write_shelf(root, &shelf)
-    {
+    if let Err(error) = forgotten {
         let mut rollback_failed = false;
         for (_, original, moved, _) in planned.iter().rev() {
             rollback_failed |= fs::rename(moved, original).is_err();
@@ -651,7 +677,7 @@ pub async fn delete_library_entry(
     app: tauri::AppHandle,
     roots: tauri::State<'_, AllowedRoots>,
     path: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let roots = AllowedRoots(roots.0.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
@@ -683,8 +709,9 @@ pub async fn delete_library_entry(
             return Err("a trash entry with that name already exists".to_owned());
         }
         fs::rename(&source, target).map_err(|error| error.to_string())?;
-        forget_favourite(&root, &path)?;
-        Ok(())
+        // The entry is in the trash now. A shelf that could not be updated is a warning, as for
+        // a rename, never a failure the frontend would retry.
+        Ok(forget_favourite(&root, &path).err())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -737,6 +764,32 @@ fn read_shelf(root: &Path) -> Shelf {
         .unwrap_or_default()
 }
 
+/// The shelf for a read-modify-write. A shelf that will not parse or is oversized is set aside
+/// first, so the write that follows cannot replace favourites someone may still want back; one
+/// that cannot be read at all is refused rather than written over.
+fn read_shelf_for_update(root: &Path) -> Result<Shelf, String> {
+    let Ok(path) = internal_file(root, SHELF_FILE, false) else {
+        return Ok(Shelf::default());
+    };
+    let damaged = match goodtype_core::storage::files::read_bounded(&path, MAX_SHELF_BYTES) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(shelf) => return Ok(shelf),
+            Err(error) => error.to_string(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Shelf::default());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => error.to_string(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let kept = crate::store::set_aside(&path)?;
+    eprintln!(
+        "the library shelf is damaged ({damaged}); kept as {}",
+        kept.display()
+    );
+    Ok(Shelf::default())
+}
+
 fn write_shelf(root: &Path, shelf: &Shelf) -> Result<(), String> {
     // Atomically, like every other store-owned file: a starred shelf is cheap to lose track of
     // and annoying to rebuild, and a plain write left a truncated file after a hard power-off.
@@ -754,7 +807,7 @@ fn write_shelf(root: &Path, shelf: &Shelf) -> Result<(), String> {
 /// folder — the star is dropped. Losing a star on a rename is a small surprise; a Favoriten view
 /// full of entries that no longer exist is a broken one.
 fn forget_favourite(root: &Path, path: &str) -> Result<(), String> {
-    let mut shelf = read_shelf(root);
+    let mut shelf = read_shelf_for_update(root)?;
     let before = shelf.favourites.len();
     shelf
         .favourites
@@ -877,19 +930,23 @@ pub async fn set_library_favourite(
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let root = current_root(&app, &roots)?;
-        // Resolve even when un-starring: a path the library cannot vouch for has no business being
-        // written into its preferences.
-        resolve(&root, &path)?;
-        let mut shelf = read_shelf(&root);
-        shelf.favourites.retain(|existing| existing != &path);
-        if favourite {
-            shelf.favourites.push(path);
-        }
-        write_shelf(&root, &shelf)?;
-        Ok(shelf.favourites)
+        set_favourite(&root, path, favourite)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn set_favourite(root: &Path, path: String, favourite: bool) -> Result<Vec<String>, String> {
+    // Resolve even when un-starring: a path the library cannot vouch for has no business being
+    // written into its preferences.
+    resolve(root, &path)?;
+    let mut shelf = read_shelf_for_update(root)?;
+    shelf.favourites.retain(|existing| existing != &path);
+    if favourite {
+        shelf.favourites.push(path);
+    }
+    write_shelf(root, &shelf)?;
+    Ok(shelf.favourites)
 }
 
 /// Every favourite that still exists, as full entries ready for the shelf.
@@ -941,14 +998,10 @@ pub async fn list_library_favourites(
 
 /// The library the writer chose, if they have chosen one.
 ///
-/// Re-admits it to the allowlist on the way out: the path outlives the process, the allowlist
-/// does not, so the first read after a restart is what puts it back.
+/// Re-admits it as this process's library on the way out: the path outlives the process, the
+/// grant does not, so the first read after a restart is what puts it back.
 #[tauri::command]
-pub async fn library_root(
-    app: tauri::AppHandle,
-    roots: tauri::State<'_, AllowedRoots>,
-) -> Result<Option<String>, String> {
-    let roots = AllowedRoots(roots.0.clone());
+pub async fn library_root(app: tauri::AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let Some(root) = read_library(&app)?.root else {
@@ -958,7 +1011,7 @@ pub async fn library_root(
         if !path.is_dir() {
             return Ok(None);
         }
-        allow_root(&roots, path)?;
+        LIBRARY.admit(path)?;
         Ok(Some(root))
     })
     .await
@@ -973,10 +1026,8 @@ pub async fn library_root(
 #[tauri::command]
 pub async fn pick_library_root(
     app: tauri::AppHandle,
-    roots: tauri::State<'_, AllowedRoots>,
     ui_language: Option<String>,
 ) -> Result<Option<String>, String> {
-    let roots = AllowedRoots(roots.0.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let Some(picked) = app
@@ -992,7 +1043,7 @@ pub async fn pick_library_root(
             return Ok(None);
         };
         let picked = picked.into_path().map_err(|error| error.to_string())?;
-        let root = path_string(allow_root(&roots, &picked)?)?;
+        let root = path_string(LIBRARY.admit(&picked)?)?;
         write_library(
             &app,
             &StoredLibrary {
@@ -1035,26 +1086,37 @@ pub async fn open_library_notebook(
     tauri::async_runtime::spawn_blocking(move || {
         let _library_io = LIBRARY_IO.lock().map_err(|error| error.to_string())?;
         let root = current_root(&app, &roots)?;
-        let notebook = resolve(&root, &path)?;
-        if !is_notebook(&notebook) {
-            return Err("that folder is not a notebook".to_owned());
-        }
-        path_string(allow_root(&roots, &notebook)?)
+        admit_library_notebook(&roots, &root, &path)
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-/// The chosen library, verified against the allowlist so a stale settings file cannot widen what
-/// this process will touch.
+/// Admit one notebook below the library. This is the only way a path inside the library
+/// becomes a notebook root; the library itself never does.
+fn admit_library_notebook(
+    roots: &AllowedRoots,
+    library: &Path,
+    path: &str,
+) -> Result<String, String> {
+    let notebook = resolve(library, path)?;
+    if !is_notebook(&notebook) {
+        return Err("that folder is not a notebook".to_owned());
+    }
+    path_string(allow_root(roots, &notebook)?)
+}
+
+/// The chosen library, verified against this process's library grant so a stale settings file
+/// cannot widen what this process will touch. `_roots` stays in the signature for the callers that
+/// go on to admit a notebook; the library is never looked up in it.
 pub(crate) fn current_root(
     app: &tauri::AppHandle,
-    roots: &AllowedRoots,
+    _roots: &AllowedRoots,
 ) -> Result<PathBuf, String> {
     let root = read_library(app)?
         .root
         .ok_or("no library has been chosen yet")?;
-    crate::workspace::ensure_allowed(roots, &root)
+    LIBRARY.ensure(&root)
 }
 
 /// Handoff destinations are existing notebooks contained by the selected library.
@@ -1128,6 +1190,24 @@ mod tests {
         assert!(
             reject_open_notebooks(&open, &Path::new("library").join("Other"), "renaming").is_ok()
         );
+    }
+
+    #[test]
+    fn the_library_root_never_passes_as_a_notebook_root() {
+        let shelf = library();
+        let roots = AllowedRoots::default();
+        let library = LibraryRoot::new();
+        let admitted = library.admit(shelf.path()).unwrap();
+        let admitted_text = admitted.to_str().unwrap();
+        assert!(crate::workspace::ensure_allowed(&roots, admitted_text).is_err());
+        assert_eq!(library.ensure(admitted_text).unwrap(), admitted);
+
+        // A plain folder below the library is no notebook either.
+        assert!(admit_library_notebook(&roots, &admitted, "Semester 3").is_err());
+        let notebook =
+            admit_library_notebook(&roots, &admitted, "Semester 3/Thermodynamik").unwrap();
+        assert!(crate::workspace::ensure_allowed(&roots, &notebook).is_ok());
+        assert!(crate::workspace::ensure_allowed(&roots, admitted_text).is_err());
     }
 
     fn library() -> tempfile::TempDir {
@@ -1447,6 +1527,70 @@ mod tests {
         forget_favourite(root.path(), "Semester 3").unwrap();
 
         assert_eq!(read_shelf(root.path()).favourites, vec!["Semester 30"]);
+    }
+
+    #[test]
+    fn a_malformed_shelf_is_set_aside_before_the_next_star_is_written() {
+        let root = library();
+        let internal = root.path().join(INTERNAL_DIR);
+        fs::write(internal.join(SHELF_FILE), b"{broken").unwrap();
+
+        let favourites = set_favourite(root.path(), "Semester 3".to_owned(), true).unwrap();
+
+        assert_eq!(favourites, vec!["Semester 3"]);
+        let kept: Vec<_> = fs::read_dir(&internal)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("shelf.json.corrupt-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(internal.join(&kept[0])).unwrap(), b"{broken");
+    }
+
+    /// The rename has happened once the filesystem says so; a shelf that cannot be rewritten
+    /// afterwards is a warning, not a failure that leaves the tile pointing at nothing.
+    #[test]
+    fn a_rename_reports_success_when_only_the_shelf_write_fails() {
+        let root = library();
+        write_shelf(
+            root.path(),
+            &Shelf {
+                favourites: vec!["Semester 3/Altklausuren".to_owned()],
+            },
+        )
+        .unwrap();
+        let shelf = root.path().join(INTERNAL_DIR).join(SHELF_FILE);
+        let mut permissions = fs::metadata(&shelf).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&shelf, permissions.clone()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                root.path().join(INTERNAL_DIR),
+                fs::Permissions::from_mode(0o555),
+            )
+            .unwrap();
+        }
+
+        let renamed = rename_entry(root.path(), &[], "Semester 3/Altklausuren", "Klausuren");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                root.path().join(INTERNAL_DIR),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&shelf, permissions).unwrap();
+        let renamed = renamed.unwrap();
+        assert_eq!(renamed.path, "Semester 3/Klausuren");
+        assert!(renamed.warning.is_some());
+        assert!(root.path().join("Semester 3/Klausuren").is_dir());
     }
 
     /// Preferences must never be the reason a library will not open.

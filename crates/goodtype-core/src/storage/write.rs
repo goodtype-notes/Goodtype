@@ -63,6 +63,7 @@ impl<'a> FileSet<'a> {
     }
 
     /// Read the set as it currently sits on disk.
+    #[cfg(test)]
     fn read(&self, root: &Path) -> Result<LoadedFiles, StorageError> {
         let files = self
             .files
@@ -202,7 +203,8 @@ impl LoadedFiles {
         Ok(Self { files })
     }
 
-    /// The set as it sits on disk now, for a caller that did not load it.
+    /// The set as it sits on disk now, for a test that did not load it.
+    #[cfg(test)]
     pub(crate) fn read(root: &Path, snapshot: &NotebookSnapshot) -> Result<Self, StorageError> {
         FileSet::of(snapshot)?.read(root)
     }
@@ -221,6 +223,13 @@ impl LoadedFiles {
             })
             .collect::<Vec<_>>();
         Ok(fingerprint_files(&entries))
+    }
+
+    /// Also guard a file outside the page's set, with the bytes just read from disk, so the late
+    /// check refuses an outside edit to it too. Only for a set whose fingerprint was already
+    /// checked: the added file is not part of the page's fingerprint.
+    pub(crate) fn guard_also(&mut self, path: String, maximum: usize, bytes: Vec<u8>) {
+        self.files.push((path, maximum, bytes));
     }
 
     fn get(&self, path: &str) -> Option<&[u8]> {
@@ -444,17 +453,19 @@ fn prepare_binary_ink_write(
     Ok(())
 }
 
+/// `files` holds the bytes `previous` was loaded from, so the late guard protects the state the
+/// candidate was built from rather than whatever is on disk by now.
 pub(super) fn save_transactional(
     root: &Path,
     previous: &NotebookSnapshot,
+    files: &LoadedFiles,
     candidate: &NotebookSnapshot,
 ) -> Result<u64, StorageError> {
+    reach("loaded")?;
     validate_snapshot(root, candidate)?;
-    // These callers loaded `previous` themselves. The files read here are the base the late
-    // guard protects; nothing proves they decode to `previous`, so every layer is encoded.
-    let files = LoadedFiles::read(root, previous)?;
+    // Ink is encoded again rather than reused from `files`; these callers never change it.
     let base = Base {
-        files: &files,
+        files,
         decoded: false,
         untouched_ink: &HashSet::new(),
     };
@@ -516,7 +527,9 @@ fn commit_transaction(
             ..WriteOptions::default()
         },
     )?;
-    remove_pending_transaction(root)?;
+    // The revision is published, so the save has succeeded. An intent that cannot be removed now
+    // (another process holding it open) resolves as committed on the next open or save.
+    let _ = remove_pending_transaction(root);
     reach("intent-removed")?;
     Ok(Committed {
         fingerprint,
@@ -1463,7 +1476,13 @@ mod tests {
         let before = tree_bytes(&root);
         let manifest = fs::read(root.join(crate::layout::MANIFEST)).unwrap();
         assert!(super::save_to_root_inner(&canonical, &candidate, skip_content()).is_err());
-        assert!(super::save_transactional(&canonical, &previous, &candidate).is_err());
+        assert!(
+            super::LoadedFiles::read(&canonical, &previous)
+                .and_then(|files| super::save_transactional(
+                    &canonical, &previous, &files, &candidate
+                ))
+                .is_err()
+        );
         assert_eq!(fs::read_to_string(&outside).unwrap(), "OUTSIDE");
         assert_eq!(
             fs::read(root.join(crate::layout::MANIFEST)).unwrap(),
@@ -1568,7 +1587,9 @@ mod tests {
         other.strokes[0].points[0].x = 1.0;
         fs::write(&ink, crate::ink_codec::encode(&other).unwrap()).unwrap();
 
-        let fingerprint = super::save_transactional(&canonical, &previous, &candidate).unwrap();
+        let files = super::LoadedFiles::read(&canonical, &previous).unwrap();
+        let fingerprint =
+            super::save_transactional(&canonical, &previous, &files, &candidate).unwrap();
         assert_eq!(fs::read(&block).unwrap(), candidate.blocks[0].bytes);
         assert_eq!(fs::read(&ink).unwrap(), canonical_ink);
         assert_eq!(fingerprint, canonical_fingerprint_of(&root));

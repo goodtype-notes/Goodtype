@@ -48,6 +48,6 @@ async function renderedPage(bytes: ArrayBuffer, widthPx: number, heightPx: numbe
     await page.render({ canvas, canvasContext: context, viewport }).promise;
     return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
   } finally {
-    await pdf.destroy();
+    await pdf.loadingTask.destroy();
   }
 }

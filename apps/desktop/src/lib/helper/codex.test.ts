@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
-import { assistantNames, canSend, composerKey, codexProblem, pagesForPrompt, withMcpServer } from "./codex";
+import { assistantNames, canSend, composerKey, codexProblem, pagesForPrompt, startRun, withMcpServer } from "./codex";
 import { helperCodexStatus, helperCodexRun, helperCodexStop, helperCodexClose, listenHelper, type CodexStatus, type CodexRunState } from "../ipc/helper";
 import { DEFAULT_SETTINGS } from "../settings";
 import { codexStatus } from "./state";
@@ -284,4 +284,29 @@ it.each([12, 3])("refuses a send when page mentions exceed the configured limit 
 it("reports an invalid request usage override without treating it as a crash", () => {
   expect(codexProblem({ code: "invalid_usage_override", params: {} }))
     .toMatchObject({ key: "codex.invalid_usage_override" });
+});
+
+describe("Codex run after the conversation ended", () => {
+  const share = { root: "notes", pageId: "p", objectIds: ["a"], strokeIds: [], cropPt: { x: 1, y: 2, width: 30, height: 40 }, sessionIds: null };
+  const request = { prompt: "again", share, model: null, webSearch: false, conversationId: "old" };
+  it("starts a new conversation once when Rust no longer knows the old one", async () => {
+    invoke.mockRejectedValueOnce({ code: "conversation_ended", params: {} }).mockResolvedValueOnce({ runId: "r2", requestId: "q2", conversationId: "c2" });
+    expect(await startRun(request)).toEqual({ runId: "r2", requestId: "q2", conversationId: "c2" });
+    expect(invoke.mock.calls).toEqual([["helper_codex_run", { request }], ["helper_codex_run", { request: { ...request, conversationId: null } }]]);
+  });
+  it("does not retry other problems or a conversation that was never named", async () => {
+    invoke.mockRejectedValueOnce({ code: "run_busy", params: {} });
+    await expect(startRun(request)).rejects.toEqual({ code: "run_busy", params: {} });
+    invoke.mockRejectedValueOnce({ code: "conversation_ended", params: {} });
+    await expect(startRun({ ...request, conversationId: null })).rejects.toEqual({ code: "conversation_ended", params: {} });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it("localizes the problem", () => {
+    for (const lang of ["en", "de"] as const) {
+      setLanguage(lang);
+      const text = renderMessage(codexProblem({ code: "conversation_ended", params: {} }), translate);
+      expect(text).not.toBe(renderMessage(codexProblem({ code: "codex_crashed", params: {} }), translate)); expect(text.length).toBeGreaterThan(15);
+    }
+    setLanguage("en");
+  });
 });

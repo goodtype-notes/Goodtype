@@ -1,15 +1,15 @@
 <script lang="ts">
   import { errorReason } from "../../ipc/errors";
   import { t, locale, notice, renderMessage, type UiText } from "../../i18n";
-  import { sourceText, handoffSources, type HandoffSource, handoffState, handoffSetFolder, handoffForget, handoffPickFolder, handoffRegistrationStatus, type HandoffState } from "../../ipc/handoff";
+  import { sourceText, handoffSources, type HandoffSource, handoffState, handoffResetFolder, handoffForget, handoffPickFolder, handoffRegistrationStatus, type HandoffState } from "../../ipc/handoff";
   let {addonId,folder,enabled}:{addonId:string;folder:string;enabled:boolean} = $props();
   let preferences = $state<HandoffState>({folder:null,targets:{}});
   let source = $state<HandoffSource>();
   let problem = $state<UiText>();
   let busy = $state(false);
   async function refresh() { source = (await handoffSources()).find(s=>s.addonId===addonId); preferences = await handoffState(addonId); const error = await handoffRegistrationStatus(); problem = error ? notice(error === "handoff.foreign" ? "handoff.foreign" : "handoff.error",{error}) : undefined; }
-  async function run(action:()=>Promise<unknown>) { busy=true; try {await action();await refresh();} catch(error) {problem=notice("handoff.error",{error:errorReason(error)});} finally {busy=false;} }
-  async function pick() { const chosen = await handoffPickFolder($locale); if(chosen) await handoffSetFolder(addonId,chosen); }
+  async function run(action:()=>Promise<unknown>) { busy=true; try {await action();await refresh();} catch(error) {const reason=errorReason(error);problem=reason==="handoff.localFolder"?notice("handoff.localFolder"):notice("handoff.error",{error:reason});} finally {busy=false;} }
+  async function pick() { await handoffPickFolder(addonId,$locale); }
   // The store replaces its addon list every 650 ms; reload only when these values change, and
   // keep the buttons enabled while doing so.
   const inputs = $derived(`${addonId}\n${enabled}\n${folder}`);
@@ -17,7 +17,7 @@
 </script>
 <section aria-label={$t("handoff.folder")}>
   <div class="row"><div class="copy"><h3>{$t("handoff.folder")}</h3><span class="hint">{preferences.folder ?? $t("handoff.defaultFolder",{folder})}</span></div><button disabled={busy} onclick={()=>void run(pick)}>{$t("handoff.pickFolder")}</button></div>
-  <div class="row"><span class="hint">{$t("handoff.defaultFolder",{folder})}</span><button disabled={busy || !preferences.folder} onclick={()=>void run(()=>handoffSetFolder(addonId,null))}>{$t("handoff.resetFolder")}</button></div>
+  <div class="row"><span class="hint">{$t("handoff.defaultFolder",{folder})}</span><button disabled={busy || !preferences.folder} onclick={()=>void run(()=>handoffResetFolder(addonId))}>{$t("handoff.resetFolder")}</button></div>
   <h3>{$t("handoff.targets")}</h3>
   {#each Object.entries(preferences.targets) as [group,target]}
     <div class="row"><div class="copy"><strong>{target.groupTitle || target.group || group}{target.subgroupLabel && source ? ` \u00b7 ${sourceText(source,target.subgroupLabel,$locale)}` : ""}</strong><span class="hint">{target.notebookTitle ?? target.root.split(/[\\/]/).pop()}</span></div><button disabled={busy} onclick={()=>void run(()=>handoffForget(addonId,group))}>{$t("handoff.remove")}</button></div>

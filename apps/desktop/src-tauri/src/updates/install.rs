@@ -321,7 +321,14 @@ fn activate(dir: &Path, update: bool, root: &Path, old: &Manifest, new: &Manifes
         .and_then(|s| s.to_str())
         .ok_or("invalid staging name")?;
     let marker = root.join(MARKER);
+    let control = File::open(file_at(dir, "control.lock")?)?;
+    control.try_lock()?;
     if update {
+        // A managed file changed since staging is refused before the marker exists: nothing has
+        // been replaced, so the refusal must not leave every later launch in recovery.
+        for &name in FILES {
+            verified_file(root, name, old)?;
+        }
         let mut file = NamedTempFile::new_in(root)?;
         file.write_all(name.as_bytes())?;
         file.as_file().sync_all()?;
@@ -330,8 +337,6 @@ fn activate(dir: &Path, update: bool, root: &Path, old: &Manifest, new: &Manifes
     if bounded_file(root, MARKER, 128)? != name.as_bytes() {
         return Err("different update active".into());
     }
-    let control = File::open(file_at(dir, "control.lock")?)?;
-    control.try_lock()?;
     #[cfg(windows)]
     wait_for_exit(&exe)?;
     if !update {
@@ -340,10 +345,16 @@ fn activate(dir: &Path, update: bool, root: &Path, old: &Manifest, new: &Manifes
         Command::new(exe).spawn()?;
         return Ok(());
     }
-    let attempt = (|| -> Result<bool> {
-        for &name in FILES {
-            verified_file(root, name, old)?;
+    // Recheck after the wait. A file changed meanwhile is still refused before any replacement,
+    // so the transaction ends here instead of in a rollback that would refuse the same file.
+    for &name in FILES {
+        if let Err(error) = verified_file(root, name, old) {
+            fs::remove_file(&marker)?;
+            Command::new(exe).spawn()?;
+            return Err(error);
         }
+    }
+    let attempt = (|| -> Result<bool> {
         replace(root, &next, old, new)?;
         // Child acknowledges completed Tauri setup via its private inherited stdout pipe.
         let mut child = Command::new(&exe)
@@ -585,6 +596,26 @@ mod tests {
         assert!(replace(&root, &old, &after, &before).is_err());
         assert_eq!(fs::read(root.join("NOTICE")).unwrap(), b"local changes");
         verified_file(&root, "tinymist.exe", &after).unwrap();
+    }
+
+    /// A managed file changed between staging and restart is refused before anything is
+    /// replaced, so it must not leave the marker that sends every later launch into recovery.
+    #[test]
+    fn a_package_changed_after_staging_is_refused_without_entering_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("portable");
+        let stage = root.join(".goodtype-update-changed");
+        let old = package(&stage.join("previous"), "0.3.2");
+        let new = package(&stage.join("next"), "0.3.3");
+        package(&root, "0.3.2");
+        File::create_new(stage.join("control.lock")).unwrap();
+        fs::write(root.join("NOTICE"), "local changes").unwrap();
+
+        assert!(activate(&stage, true, &root, &old, &new).is_err());
+
+        assert!(!root.join(MARKER).exists());
+        assert_eq!(fs::read(root.join("NOTICE")).unwrap(), b"local changes");
+        verified_file(&root, "Goodtype.exe", &old).unwrap();
     }
 
     #[test]

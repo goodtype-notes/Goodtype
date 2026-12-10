@@ -1516,14 +1516,15 @@ pub async fn importer_status(
     let registry = registry::current(&app).ok();
     let checks = app.state::<registry::Checks>();
     let view = checks.view(registry.as_ref());
-    let active_version = install_dir(&app, tool)?
-        .active()
-        .map(|(version, _)| version);
+    let dir = install_dir(&app, tool)?;
+    let active_version = dir.active().map(|(version, _)| version);
     let active = active_version.as_deref();
     let update = active
         .and_then(|_| select_release(registry.as_ref(), tool, active, true))
         .map(SelectedRelease::view);
-    let release = select_release(registry.as_ref(), tool, active, false).map(SelectedRelease::view);
+    let baseline = selection_baseline(&dir, false);
+    let release = select_release(registry.as_ref(), tool, baseline.as_deref(), false)
+        .map(SelectedRelease::view);
     Ok(ImporterStatus {
         platform_supported: platform_supported(),
         release,
@@ -1641,6 +1642,14 @@ fn select_release<'a>(
         })
 }
 
+/// The installed version that a new release must not fall below. A reinstall over a local
+/// (sideloaded) build ignores it, so the signed release is offered again (ADR 0053 §3).
+fn selection_baseline(dir: &InstallDir, updating: bool) -> Option<String> {
+    dir.active()
+        .filter(|(_, path)| updating || !manager::unsigned(path))
+        .map(|(version, _)| version)
+}
+
 fn start_install(
     app: tauri::AppHandle,
     importers: tauri::State<'_, Importers>,
@@ -1663,7 +1672,7 @@ fn start_install(
     let dir = install_dir(&app, tool)?;
     importer.begin(Activity::Installing)?;
     let registry = registry::current(&app).ok();
-    let active = dir.active().map(|(version, _)| version);
+    let active = selection_baseline(&dir, updating);
     let (candidate, pin, size) =
         match select_release(registry.as_ref(), tool, active.as_deref(), updating) {
             Some(SelectedRelease::Signed(release)) => (Some(release.clone()), None, release.size),
@@ -1693,14 +1702,7 @@ fn start_install(
                 manager::record_install_approval(&app, tool.id, approved)?;
             }
             let release = candidate
-                .map(|release| PinnedRelease {
-                    wasm: None,
-                    version: &release.version,
-                    url: &release.url,
-                    size: release.size,
-                    sha256: &release.sha256,
-                    decoder_commit: "",
-                })
+                .map(registry::Release::pin)
                 .or(pin)
                 .ok_or("no compatible addon release is available")?;
             problem = InstallProblem::Download;
@@ -1716,7 +1718,6 @@ fn start_install(
                 .map(|release| update::descriptor_for(tool, release))
                 .transpose()?;
             let release = PinnedRelease {
-                wasm: None,
                 decoder_commit: verified
                     .as_ref()
                     .map_or(release.decoder_commit, |descriptor| {

@@ -10,7 +10,7 @@
 //! never the notebook. A download happens only on a cache miss, only for the
 //! official namespace, and only when the caller allows it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -80,6 +80,18 @@ fn content_package(
     system.obtain(spec)
 }
 
+/// The only way this crate compiles Typst. comemo keeps every memoized result (modules, layouts,
+/// decoded images) until evicted and nothing in Typst evicts, so each compile ages the cache and
+/// drops what the last 10 compiles did not use, as the Typst CLI watcher does. The output is the
+/// same; only cache hits change.
+pub(crate) fn compile_paged(
+    world: &dyn World,
+) -> typst::diag::Warned<typst::diag::SourceResult<PagedDocument>> {
+    let compiled = typst::compile::<PagedDocument>(world);
+    typst::comemo::evict(10);
+    compiled
+}
+
 /// Compile a single wrapped block source in-process and render its first page to SVG.
 pub(crate) fn compile_block(
     root: &Path,
@@ -92,7 +104,7 @@ pub(crate) fn compile_block(
     let mut world = BlockWorld::for_main("main.typ", wrapper, root.to_path_buf(), false)
         .with_packages(packages);
     world.grant(files);
-    let compiled = typst::compile::<PagedDocument>(&world);
+    let compiled = compile_paged(&world);
 
     let mut diagnostics: Vec<Diagnostic> = compiled
         .warnings
@@ -184,7 +196,7 @@ pub(crate) fn export_document(
         world.insert_binary(&name, bytes);
     }
 
-    let compiled = typst::compile::<PagedDocument>(&world);
+    let compiled = compile_paged(&world);
     let document = compiled
         .output
         .map_err(|errors| diagnostic_messages(&errors))?;
@@ -417,7 +429,7 @@ pub(crate) fn binds_preset_function(
     )
     .with_packages(packages);
     world.grant(files);
-    let errors = typst::compile::<PagedDocument>(&world).output.err()?;
+    let errors = compile_paged(&world).output.err()?;
     errors.iter().find_map(|error| {
         let message = error.message.as_str();
         let found = &message[message.find(PROBE_MARKER)? + PROBE_MARKER.len()..];
@@ -509,6 +521,9 @@ pub(crate) struct BlockWorld {
     content_package_scope: Option<Vec<String>>,
     /// Generated, in-memory files (the entry document and its helpers) keyed by file id.
     overlay: HashMap<FileId, Bytes>,
+    /// Overlay entries that came from a caller's grant rather than from the host's own
+    /// composition; only these keep the per-file ceilings a disk read has.
+    granted: HashSet<FileId>,
     /// Decoded source cache so repeated `source()` calls during layout stay cheap.
     sources: Mutex<HashMap<FileId, Source>>,
     /// Raw disk bytes are also requested repeatedly by Typst, especially for images and PDFs.
@@ -533,6 +548,7 @@ impl BlockWorld {
             packages: package_loader(allow_remote_packages),
             content_package_scope: PACK_SCOPE.with(|scope| scope.borrow().clone()),
             overlay,
+            granted: HashSet::new(),
             sources: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
         }
@@ -549,6 +565,7 @@ impl BlockWorld {
             for (path, bytes) in files {
                 if VirtualPath::new(path).is_ok() && project_file_id(path) != self.main {
                     self.insert_binary(path, bytes.clone());
+                    self.granted.insert(project_file_id(path));
                 }
             }
         }
@@ -672,7 +689,15 @@ impl World for BlockWorld {
             return Ok(cached);
         }
         let text = if let Some(bytes) = self.overlay.get(&id) {
-            if bytes.len() > crate::MAX_SOURCE_BYTES {
+            // Generated sources are composed by the host from inputs already held to
+            // `MAX_SOURCE_BYTES` each: a shared style plus a block, or the main document of a
+            // long export, legitimately exceed one input's ceiling.
+            let limit = if self.granted.contains(&id) {
+                crate::MAX_SOURCE_BYTES
+            } else {
+                MAX_WORLD_FILE_BYTES
+            };
+            if bytes.len() > limit {
                 return Err(FileError::Other(Some("Typst source exceeds limit".into())));
             }
             std::str::from_utf8(bytes)
@@ -691,7 +716,9 @@ impl World for BlockWorld {
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         if let Some(bytes) = self.overlay.get(&id) {
-            if bytes.len() > MAX_WORLD_FILE_BYTES {
+            // A generated file is already in memory and bounded by the export's work budget (a
+            // storage-maximal page's ink is more than 64 MiB of SVG); a granted one is not.
+            if self.granted.contains(&id) && bytes.len() > MAX_WORLD_FILE_BYTES {
                 return Err(FileError::Other(Some("Typst file exceeds limit".into())));
             }
             return Ok(bytes.clone());

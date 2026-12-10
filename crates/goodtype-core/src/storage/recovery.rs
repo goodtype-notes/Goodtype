@@ -945,7 +945,9 @@ pub fn restore_recovery_candidate(
         ),
     )?;
     history.advance(current, &restored);
-    discard_recovery_candidate(&root, file_name)?;
+    // The restore is committed. A candidate that cannot be removed now stays listed to discard
+    // later; restoring it again only writes the same content as a newer revision.
+    let _ = discard_recovery_candidate(&root, file_name);
     Ok(history_result(restored.snapshot, history))
 }
 
@@ -1046,7 +1048,8 @@ mod tests {
             staged[0]
         );
 
-        save_transactional(&canonical, &previous, &candidate).unwrap();
+        let files = super::super::write::LoadedFiles::read(&canonical, &previous).unwrap();
+        save_transactional(&canonical, &previous, &files, &candidate).unwrap();
         assert_eq!(
             fs::read(root.join(&candidate.page.ink_layers[0].path)).unwrap(),
             staged[0]

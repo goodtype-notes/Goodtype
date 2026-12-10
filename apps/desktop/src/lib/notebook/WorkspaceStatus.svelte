@@ -1,13 +1,15 @@
 <script lang="ts">
   import { developerMode } from "../settings";
   import { t, renderMessage, type UiText } from "../i18n";
-  let { status, transactionFailed, pageNumber, pageCount, zoom, saveNeedsAttention, savePending, overviewOpen, overviewId, onZoom, onToggleOverview, onSave }: {
+  let { status, transactionFailed, pageNumber, pageCount, zoom, saveNeedsAttention, savePending, overviewOpen, overviewId, onZoom, onToggleOverview, onSave, canRetrySave = false, onRetrySave }: {
     /** Still accepted so callers compile; the slim bar no longer shows the active tool. */
     toolLabel?: string; toolDetail?: string;
     status: UiText; transactionFailed: boolean;
     pageNumber: number; pageCount: number; zoom: number; saveNeedsAttention: boolean; savePending: boolean;
     overviewOpen: boolean; overviewId: string;
     onZoom: (zoom: number) => void; onToggleOverview: () => void; onSave: () => void;
+    /** Offered after an ordinary save failure; a conflict keeps the Reopen path. */
+    canRetrySave?: boolean; onRetrySave?: () => void;
   } = $props();
 
   /**
@@ -31,6 +33,7 @@
   <footer class="status-strip">
     {#if problemText}
       <div class="problem" class:failure={transactionFailed} role="status" title={problemText}>{problemText}</div>
+      {#if canRetrySave && onRetrySave}<button type="button" class="retry-save" onclick={onRetrySave}>{$t("workspace.retrySave")}</button>{/if}
     {:else}
       <div class="spacer"></div>
     {/if}
@@ -80,7 +83,8 @@
   .status-strip button { padding: 4px 8px; border-radius: var(--radius); background: transparent; color: var(--muted); cursor: pointer; transition: background var(--fast) ease, color var(--fast) ease; }
   .status-strip button:hover { background: var(--wash); color: var(--text); }
   .status-strip button:active { background: var(--wash-strong); }
-  .local-state { flex: none; }
+  .local-state, .status-strip .retry-save { flex: none; }
+  .status-strip .retry-save { color: var(--text); }
 
   .page-count { font-variant-numeric: tabular-nums; }
   .status-strip button.page-count.open { background: var(--accent-fill); color: var(--text); }

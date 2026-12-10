@@ -40,6 +40,34 @@ pub fn ensure_allowed(roots: &AllowedRoots, root: &str) -> Result<PathBuf, Strin
     }
 }
 
+/// The library folder the user chose, held apart from [`AllowedRoots`] (ADR 0044 §1).
+///
+/// A library may be a whole home folder, so it must never pass as a notebook root for storage,
+/// compilation or the analyzer. Notebooks below it join `AllowedRoots` one at a time, after Rust
+/// has checked that the folder holds a manifest.
+pub struct LibraryRoot(Mutex<Option<PathBuf>>);
+
+impl LibraryRoot {
+    pub const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub fn admit(&self, root: &Path) -> Result<PathBuf, String> {
+        let canonical = fs::canonicalize(root).map_err(|error| error.to_string())?;
+        *self.0.lock().map_err(|error| error.to_string())? = Some(canonical.clone());
+        Ok(canonical)
+    }
+
+    pub fn ensure(&self, root: &str) -> Result<PathBuf, String> {
+        let canonical = fs::canonicalize(Path::new(root)).map_err(|error| error.to_string())?;
+        if self.0.lock().map_err(|error| error.to_string())?.as_ref() == Some(&canonical) {
+            Ok(canonical)
+        } else {
+            Err("this directory was not selected as the library".to_owned())
+        }
+    }
+}
+
 /// A real path as the string the frontend and the recents file carry.
 ///
 /// One conversion rather than the five that had accumulated, each with its own wording for the
