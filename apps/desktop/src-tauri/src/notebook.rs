@@ -570,18 +570,11 @@ pub async fn import_pdf_pages(
                     .consume_import(id, root, &request.source_path)
                     .map_err(NotebookError::other)
             })
-            .transpose()?;
+            .transpose()?
+            .flatten();
         let (result, warning) = import_pdf_pages_commit(root, store, &request, || {
-            if let Some(confirmation) = confirmation
-                && let Some(target) = confirmation.target
-            {
-                crate::addons::handoffs::remember(
-                    &app,
-                    &confirmation.addon_id,
-                    confirmation.group,
-                    target,
-                    confirmation.last_folder,
-                )?;
+            if let Some(link) = confirmation {
+                crate::addons::handoffs::link(&app, link)?;
             }
             Ok(())
         })?;
@@ -589,7 +582,7 @@ pub async fn import_pdf_pages(
         // retry of the page transaction and duplicate the imported pages.
         if let Some(error) = warning {
             use tauri::Emitter;
-            eprintln!("Could not remember imported handoff target: {error}");
+            eprintln!("Could not link handoff folder: {error}");
             let _ = app.emit("handoff-error", "handoff.rememberFailed");
         }
         Ok(result)
@@ -1644,7 +1637,7 @@ pub async fn apply_helper_page_proposal(
 mod handoff_tests {
     use super::*;
     #[test]
-    fn handoff_failed_page_import_preserves_previous_target() {
+    fn handoff_links_only_after_successful_page_import() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("book");
         let fixture =
@@ -1661,12 +1654,10 @@ mod handoff_tests {
         let mut target = crate::handoff::DeviceState::default();
         target.targets.insert(
             "group".into(),
-            crate::handoff::Target {
-                root: "previous-notebook".into(),
-                group_title: "Group".into(),
-                notebook_title: String::new(),
-                ..Default::default()
-            },
+            serde_json::from_value(serde_json::json!({
+                "folder": "previous-folder", "groupTitle": "Group"
+            }))
+            .unwrap(),
         );
         crate::store::write_json(&policy_path, &target, 65536).unwrap();
         let before = std::fs::read(&policy_path).unwrap();
@@ -1682,7 +1673,7 @@ mod handoff_tests {
         };
         let mut history = HistoryStore::default();
         let result = import_pdf_pages_commit(&root, &mut history, &request, || {
-            target.targets.get_mut("group").unwrap().root = root.to_string_lossy().into_owned();
+            target.targets.get_mut("group").unwrap().folder = Some("new-folder".into());
             crate::store::write_json(&policy_path, &target, 65536)
         });
         assert!(result.is_err());
@@ -1694,7 +1685,7 @@ mod handoff_tests {
         // The same callback is reached only after a valid transaction publishes pages.
         request.geometries.push(initial.page.geometry);
         let result = import_pdf_pages_commit(&root, &mut history, &request, || {
-            target.targets.get_mut("group").unwrap().root = root.to_string_lossy().into_owned();
+            target.targets.get_mut("group").unwrap().folder = Some("new-folder".into());
             crate::store::write_json(&policy_path, &target, 65536)
         })
         .unwrap();

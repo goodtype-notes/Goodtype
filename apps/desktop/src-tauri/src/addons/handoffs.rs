@@ -72,7 +72,20 @@ pub struct Declaration {
     pub title: Option<Text>,
     #[serde(default)]
     pub details: Vec<Detail>,
+    /// Subgroups that share another subgroup's folder link while the user's switch is on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followers: Vec<Follower>,
     pub label: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Follower {
+    pub subgroup: String,
+    pub follows: String,
+    /// String key for the settings switch.
+    pub label: String,
+    /// String key naming both subgroups together, used while they share a link.
+    pub combined_label: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Tables {
@@ -132,6 +145,14 @@ fn optional_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Te
     Text::deserialize(input).map(Some)
 }
 impl Declaration {
+    /// Subgroup values and their string keys, from the enum detail the subgroup names.
+    pub fn subgroups(&self) -> Option<&BTreeMap<String, String>> {
+        let param = &self.subgroup.as_ref()?.param;
+        self.details.iter().find_map(|d| match d {
+            Detail::Enum(e) if &e.param == param => Some(&e.r#enum),
+            _ => None,
+        })
+    }
     pub fn valid(&self, strings: &Tables) -> bool {
         let key = |key: &str| {
             manifest::string_key(key)
@@ -175,6 +196,23 @@ impl Declaration {
                     .any(|d| matches!(d,Detail::Enum(e) if e.param == s.param))
             })
             && self.details.len() <= 4
+            && self.followers.len() <= 4
+            && self.followers.iter().all(|f| {
+                self.subgroups().is_some_and(|values| {
+                    f.subgroup != f.follows
+                        && values.contains_key(&f.subgroup)
+                        && values.contains_key(&f.follows)
+                        && !self.followers.iter().any(|g| g.subgroup == f.follows)
+                }) && key(&f.label)
+                    && key(&f.combined_label)
+            })
+            && self
+                .followers
+                .iter()
+                .map(|f| &f.subgroup)
+                .collect::<HashSet<_>>()
+                .len()
+                == self.followers.len()
             && self.details.iter().all(|d| match d {
                 Detail::Enum(d) => {
                     param(&d.param)
@@ -298,57 +336,91 @@ pub(crate) fn state(
         .remove(id)
         .unwrap_or_default())
 }
-pub(crate) fn remember(
+/// Device state with legacy notebook links migrated (persisted once) and links outside the
+/// current library hidden.
+pub(crate) fn library_state(
     app: &tauri::AppHandle,
     id: &str,
-    group: String,
-    target: crate::handoff::Target,
-    last_folder: Option<String>,
-) -> Result<(), String> {
+    library: &Path,
+) -> Result<crate::handoff::DeviceState, String> {
+    let mut state = state(app, id)?;
+    if state.migrate_targets(library) {
+        let targets = state.targets.clone();
+        manager::patch(app, |p| {
+            if let Some(stored) = p.handoffs.get_mut(id) {
+                stored.targets = targets;
+            }
+        })?;
+    }
+    state.retain_valid_targets(library);
+    Ok(state)
+}
+pub(crate) fn link(app: &tauri::AppHandle, link: crate::handoff::FolderLink) -> Result<(), String> {
     manager::patch(app, |p| {
         // Removal/disable may race a confirmed page transaction; never revive its state.
-        if !p.addons.get(id).is_some_and(|pref| pref.enabled) {
+        if !p
+            .addons
+            .get(&link.addon_id)
+            .is_some_and(|pref| pref.enabled)
+        {
             return;
         }
-        if target.subgroup.is_none()
-            && p.handoffs
-                .get(id)
-                .and_then(|state| state.targets.get(&target.group))
-                .is_some_and(|old| old.group.is_empty())
-        {
-            p.handoffs
-                .get_mut(id)
-                .unwrap()
-                .targets
-                .remove(&target.group);
+        p.handoffs
+            .entry(link.addon_id)
+            .or_default()
+            .targets
+            .insert(link.key, link.target);
+    })
+}
+pub(crate) fn forget(app: &tauri::AppHandle, id: &str, key: &str) -> Result<(), String> {
+    manager::patch(app, |p| {
+        if let Some(state) = p.handoffs.get_mut(id) {
+            state.targets.remove(key);
         }
-        if let Some(folder) = last_folder {
-            p.handoffs.entry(id.into()).or_default().last_folder = folder;
+    })
+}
+pub(crate) fn change_link(
+    app: &tauri::AppHandle,
+    id: &str,
+    key: &str,
+    folder: String,
+) -> Result<(), String> {
+    let library = crate::library::current_root(app, &app.state())?;
+    crate::handoff::validate_folder(&library, &folder)?;
+    library_state(app, id, &library)?
+        .targets
+        .get(key)
+        .ok_or("handoff.expired")?;
+    manager::patch(app, |p| {
+        if let Some(target) = p.handoffs.get_mut(id).and_then(|s| s.targets.get_mut(key)) {
+            target.folder = Some(folder);
         }
+    })
+}
+pub(crate) fn set_follower(
+    app: &tauri::AppHandle,
+    id: &str,
+    subgroup: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let source = sources(app, true)?
+        .into_iter()
+        .find(|s| s.addon_id == id)
+        .ok_or("handoff.noOwner")?;
+    if !source
+        .declaration
+        .followers
+        .iter()
+        .any(|f| f.subgroup == subgroup)
+    {
+        return Err("handoff.invalid".into());
+    }
+    manager::patch(app, |p| {
         p.handoffs
             .entry(id.into())
             .or_default()
-            .targets
-            .insert(group, target);
-    })
-}
-#[cfg(windows)]
-pub(crate) fn set_last_folder(
-    app: &tauri::AppHandle,
-    id: &str,
-    folder: String,
-) -> Result<(), String> {
-    manager::patch(app, |p| {
-        if p.addons.get(id).is_some_and(|p| p.enabled) {
-            p.handoffs.entry(id.into()).or_default().last_folder = folder;
-        }
-    })
-}
-pub(crate) fn forget(app: &tauri::AppHandle, id: &str, group: &str) -> Result<(), String> {
-    manager::patch(app, |p| {
-        if let Some(state) = p.handoffs.get_mut(id) {
-            state.targets.remove(group);
-        }
+            .followers
+            .insert(subgroup, enabled);
     })
 }
 pub(crate) fn set_folder(

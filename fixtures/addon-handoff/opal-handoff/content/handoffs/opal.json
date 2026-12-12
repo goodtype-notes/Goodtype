@@ -41,6 +41,14 @@
       "label": "number"
     }
   ],
+  "followers": [
+    {
+      "subgroup": "solution",
+      "follows": "exercise",
+      "label": "solutionsFollow",
+      "combinedLabel": "exerciseSolution"
+    }
+  ],
   "label": "source",
   "subgroup": {
     "param": "category"

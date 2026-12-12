@@ -796,6 +796,7 @@
       "properties": {
         "open": { "type":"object", "additionalProperties":false, "required":["url","label"], "properties":{"url":{"type":"string","maxLength":512,"pattern":"^https://"},"label":{"type":"string","minLength":1}}, "$comment":"HTTPS URL with host and no credentials; label in both tables. Strict semantic validation applies." },
         "subgroup": { "type":"object", "additionalProperties":false, "required":["param"], "properties":{"param":{"type":"string","pattern":"^[A-Za-z0-9_-]+$","minLength":1,"maxLength":48}}, "$comment":"Must name a declared enum detail; enforced by semantic validation." },
+        "followers": { "type":"array", "maxItems":4, "items":{"type":"object","additionalProperties":false,"required":["subgroup","follows","label","combinedLabel"],"properties":{"subgroup":{"type":"string","minLength":1,"maxLength":64},"follows":{"type":"string","minLength":1,"maxLength":64},"label":{"type":"string","minLength":1},"combinedLabel":{"type":"string","minLength":1}}}, "$comment":"Requires host feature handoff-followers-v0. Both subgroups must be values of the subgroup enum; keys in both tables. Enforced by semantic validation." },
         "route": {
           "type": "string",
           "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
