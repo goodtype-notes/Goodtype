@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { t } from "../i18n";
   import { keepOnPage } from "../geometry/placement";
   import { rotatedVector } from "../geometry/coordinates";
+  import type { ObjectMoveSnap } from "../geometry/alignSnap";
+  import { endGesture } from "./objectGestureEnd";
 
   type Position = { x: number; y: number };
   type Gesture =
@@ -34,7 +37,10 @@
     zIndex?: number;
     readingOrder?: number;
     selected?: boolean;
+    zoom?: number;
     toPageDelta?: (screenDx: number, screenDy: number) => Position;
+    /** Pulls a dragged image onto other objects' edges, centres and ports; Alt bypasses it. */
+    moveSnap?: ObjectMoveSnap;
     /** The sheet this image has to stay reachable on. */
     pageWidthPt: number;
     pageHeightPt: number;
@@ -56,6 +62,8 @@
     zIndex = 0,
     readingOrder = 0,
     selected = false,
+    zoom = 1,
+    moveSnap,
     toPageDelta = (screenDx, screenDy) => ({ x: screenDx, y: screenDy }),
     pageWidthPt,
     pageHeightPt,
@@ -77,6 +85,12 @@
     }
   });
 
+  // A drag the image never gets to end (undo, delete or a page change unmounts it) must not leave
+  // its guides on the page.
+  onDestroy(() => {
+    if (gesture?.kind === "move") moveSnap?.end();
+  });
+
   function beginMove(event: PointerEvent) {
     if (event.button !== 0) return;
     onSelect?.();
@@ -90,6 +104,7 @@
       x: previewX,
       y: previewY,
     };
+    moveSnap?.begin([id]);
   }
 
   function beginScale(event: PointerEvent) {
@@ -114,14 +129,22 @@
       event.clientY - gesture.clientY,
     );
     if (gesture.kind === "move") {
+      const { x: startX, y: startY } = gesture;
+      let held: Position = { x: startX, y: startY };
       // Clamped while dragging rather than on drop, so the limit is something you feel rather
-      // than something that snaps the image back after you let go.
-      const held = keepOnPage(
-        { x: gesture.x + delta.x, y: gesture.y + delta.y },
-        { widthPt: widthPt * previewScale, heightPt: heightPt * previewScale },
-        { widthPt: pageWidthPt, heightPt: pageHeightPt },
-        undefined, rotation,
-      );
+      // than something that snaps the image back after you let go. The snapper measures its
+      // guides at the clamped spot.
+      const clamp = (moved: Position): Position => {
+        held = keepOnPage(
+          { x: startX + moved.x, y: startY + moved.y },
+          { widthPt: widthPt * previewScale, heightPt: heightPt * previewScale },
+          { widthPt: pageWidthPt, heightPt: pageHeightPt },
+          undefined, rotation,
+        );
+        return { x: held.x - startX, y: held.y - startY };
+      };
+      if (moveSnap) moveSnap.adjust(delta, event.altKey, clamp);
+      else clamp(delta);
       previewX = held.x;
       previewY = held.y;
     } else {
@@ -131,17 +154,22 @@
 
   function finish(event: PointerEvent) {
     if (!gesture || event.pointerId !== gesture.pointerId) return;
-    if (gesture.kind === "move") onMove?.({ x: previewX, y: previewY });
-    else onScale?.(previewScale);
+    const active = gesture;
+    const moved = event.clientX !== active.clientX || event.clientY !== active.clientY ||
+      (active.kind === "move" ? previewX !== active.x || previewY !== active.y : previewScale !== active.scale);
+    if (event.type === "pointerup" && moved) update(event);
     gesture = null;
-  }
-
-  function cancel(event: PointerEvent) {
-    if (!gesture || event.pointerId !== gesture.pointerId) return;
-    gesture = null;
-    previewX = x;
-    previewY = y;
-    previewScale = scale;
+    if (active.kind === "move") {
+      moveSnap?.end();
+      const end = endGesture(event.type, { x: active.x, y: active.y }, { x: previewX, y: previewY },
+        (start, next) => start.x === next.x && start.y === next.y);
+      ({ x: previewX, y: previewY } = end.value);
+      if (end.kind === "commit") onMove?.(end.value);
+    } else {
+      const end = endGesture(event.type, active.scale, previewScale);
+      previewScale = end.value;
+      if (end.kind === "commit") onScale?.(end.value);
+    }
   }
 
   function keydown(event: KeyboardEvent) {
@@ -183,6 +211,7 @@
   style:width={`${widthPt}px`}
   style:height={`${heightPt}px`}
   style:transform={`rotate(${rotation}deg) scale(${previewScale})`}
+  style:--selection-scale={1 / (zoom * previewScale)}
   style:z-index={zIndex}
   aria-label={$t("workspace.readingPosition2", { "alt": alt, "value2": readingOrder + 1 })}
 >
@@ -194,20 +223,23 @@
     onpointerdown={beginMove}
     onpointermove={update}
     onpointerup={finish}
-    onpointercancel={cancel}
+    onpointercancel={finish}
+    onlostpointercapture={finish}
     onkeydown={keydown}
   >
     <img {src} {alt} draggable="false" />
   </button>
   {#if selected}
+    <svg class="selection-frame" aria-hidden="true"><rect class="selection-box" width="100%" height="100%" /></svg>
     <button
-      class="scale-handle"
+      class="scale-handle selection-html-handle"
       type="button"
       aria-label={$t("workspace.scale", { "alt": alt })}
       onpointerdown={beginScale}
       onpointermove={update}
       onpointerup={finish}
-      onpointercancel={cancel}
+      onpointercancel={finish}
+      onlostpointercapture={finish}
     ></button>
   {/if}
 </div>
@@ -221,11 +253,6 @@
     user-select: none;
   }
 
-  .image-object.selected {
-    outline: 1.5px solid var(--blueprint);
-    outline-offset: 0;
-  }
-
   .move-surface {
     display: block;
     width: 100%;
@@ -236,10 +263,9 @@
     cursor: move;
   }
 
-  .move-surface:focus-visible,
-  .scale-handle:focus-visible {
-    outline: 2px solid var(--blueprint);
-    outline-offset: 2px;
+  .move-surface:focus-visible {
+    outline: calc(var(--selection-focus-stroke) * var(--selection-scale)) solid var(--selection-color);
+    outline-offset: 0;
   }
 
   img {
@@ -251,13 +277,9 @@
 
   .scale-handle {
     position: absolute;
-    right: -6px;
-    bottom: -6px;
-    width: 12px;
-    height: 12px;
-    padding: 0;
-    border: 1.5px solid white;
-    background: var(--blueprint);
+    right: calc(-1 * var(--selection-hit-radius));
+    bottom: calc(-1 * var(--selection-hit-radius));
+    transform: scale(var(--selection-scale));
     cursor: nwse-resize;
   }
 </style>

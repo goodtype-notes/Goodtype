@@ -94,6 +94,8 @@ mod wire_tests {
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchProposal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub new_page: Option<super::new_page::PageProposal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell: Option<super::cells::CellProposal>,
@@ -162,29 +164,34 @@ pub fn emit(app: Option<&tauri::AppHandle>, p: &Proposal) {
         let _ = app.emit_to("main", "helper://proposal", p);
     }
 }
-fn compile(
+pub(super) fn block_compile_request(source: &str, width: f64, style: &str) -> CompileRequest {
+    CompileRequest {
+        source: if style.is_empty() {
+            source.into()
+        } else {
+            format!("{style}\n{source}")
+        },
+        width_pt: width,
+        generation: 0,
+        allow_remote_packages: false,
+    }
+}
+
+pub(super) fn compile(
     root: &std::path::Path,
     source: &str,
     width: f64,
     files: &GrantedFiles,
     style: &str,
-    remote: bool,
 ) -> Result<(String, f64, f64), String> {
-    let result = goodtype_typst::compile_block_granted(
+    let mut result = goodtype_typst::compile_block_granted(
         root,
-        &CompileRequest {
-            source: if style.is_empty() {
-                source.into()
-            } else {
-                format!("{style}\n{source}")
-            },
-            width_pt: width,
-            generation: 0,
-            allow_remote_packages: remote,
-        },
+        &block_compile_request(source, width, style),
         files,
     )
     .map_err(|e| e.to_string())?;
+    let prefix = if style.is_empty() { 0 } else { style.len() + 1 };
+    goodtype_typst::remap_diagnostics(&mut result, source, prefix, 0, source.len());
     let svg = result
         .svg
         .ok_or_else(|| serde_json::to_string(&result.diagnostics).unwrap_or_default())?;
@@ -259,6 +266,7 @@ impl bridge::Bridge {
             && p.kind != "preset_install"
             && p.cell.is_none()
             && p.new_page.is_none()
+            && p.batch.is_none()
         {
             let current = super::snapshot::read_with(
                 self.roots.clone(),
@@ -320,27 +328,28 @@ impl bridge::Bridge {
         args: Value,
         stamp: (u64, Option<Arc<CapturedRequestGrant>>),
     ) -> Result<Value, String> {
+        self.propose_inner(tool, args, stamp, false).await
+    }
+    async fn propose_inner(
+        &self,
+        tool: &str,
+        args: Value,
+        stamp: (u64, Option<Arc<CapturedRequestGrant>>),
+        batch_child: bool,
+    ) -> Result<Value, String> {
+        if tool == "propose_batch" {
+            return Box::pin(self.propose_batch(args, stamp)).await;
+        }
         if tool == "propose_page" {
             return self.propose_new_page(args, stamp).await;
         }
         if matches!(tool, "propose_cell_edit" | "propose_cell_insert") {
             return self.propose_cell(tool, args, stamp);
         }
-        // Blocks and page text cannot land on a Python page; attached Python pages elsewhere are fine.
-        if stamp
-            .1
-            .as_ref()
-            .is_some_and(|g| g.destination.page.calculation.is_some())
-        {
-            return Err(
-                "not shared: the destination is a Python page; use cell proposals or propose_page"
-                    .into(),
-            );
-        }
         if tool == "propose_page_text_edit" {
-            return self.propose_page_text(args, stamp).await;
+            return self.propose_page_text(args, stamp, batch_child).await;
         }
-        let (share, generation, own, request) = {
+        let (share, generation, own, request, terminal_page) = {
             let s = self.helper.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !s.grant_current(&self.id, stamp.0, stamp.1.as_deref()) {
                 return Err("changed: request changed before proposal dispatch".into());
@@ -360,20 +369,45 @@ impl bridge::Bridge {
                 return Err("not shared: request revoked".into());
             }
             let mut share = share.clone();
+            let terminal_page = request.is_none()
+                && args["page"].as_str().is_some_and(|id| {
+                    session.scope_root.as_deref() == Some(share.root.as_str())
+                        && (session.notebook || session.pages.get(id) == Some(&false))
+                });
+            let origin = share.page_id.clone();
             if let Some(request) = &request {
-                share.page_id = request.destination.page.id.clone();
-                if request.anchor.page_id != share.page_id {
-                    share.object_ids.clear();
-                    share.stroke_ids.clear();
-                    share.crop_pt = Rect {
-                        x: 12.,
-                        y: 12.,
-                        width: 230_f64.min(request.destination.page.geometry.width_pt - 24.),
-                        height: 1.,
-                    };
+                share.page_id = args["page"]
+                    .as_str()
+                    .unwrap_or(&request.destination.page.id)
+                    .to_owned();
+                if share.page_id != request.destination.page.id
+                    && request.source(&share.page_id).is_none()
+                {
+                    return Err("not shared: destination page".into());
                 }
+            } else if let Some(id) = args["page"].as_str() {
+                if id != origin && !terminal_page {
+                    return Err("not shared: destination page".into());
+                }
+                share.page_id = id.to_owned();
             }
-            (share, s.generation, session.compile.clone(), request)
+            if share.page_id != origin {
+                share.object_ids.clear();
+                share.stroke_ids.clear();
+                share.crop_pt = Rect {
+                    x: 12.,
+                    y: 12.,
+                    width: 230.,
+                    height: 1.,
+                };
+            }
+            (
+                share,
+                s.generation,
+                session.compile.clone(),
+                request,
+                terminal_page,
+            )
         };
         let own = own.try_acquire_owned().map_err(|_| "busy")?;
         let global = self
@@ -383,7 +417,10 @@ impl bridge::Bridge {
             .try_acquire_owned()
             .map_err(|_| "busy")?;
         let b = if let Some(request) = &request {
-            request.destination.clone()
+            request
+                .source(&share.page_id)
+                .map(|p| p.snapshot.clone())
+                .unwrap_or_else(|| request.destination.clone())
         } else {
             super::snapshot::read_with(
                 self.roots.clone(),
@@ -393,6 +430,9 @@ impl bridge::Bridge {
             )
             .await?
         };
+        if b.page.calculation.is_some() {
+            return Err("not shared: Python page requires cell proposals".into());
+        }
         if tool == "propose_blocks"
             && !args["page"].is_null()
             && args["page"] != share.page_id
@@ -408,17 +448,34 @@ impl bridge::Bridge {
         {
             return Err("not shared: destination page".into());
         }
-        let selected = super::snapshot::shared_selection(&b, &share.object_ids, &share.stroke_ids)?;
         let base = base_from_wire(&args["proposalBase"])?;
+        let expected = request.as_ref().map(|r| {
+            if args["page"].is_null() {
+                &r.destination_base
+            } else {
+                r.source(&share.page_id)
+                    .map(|p| &p.base)
+                    .unwrap_or(&r.destination_base)
+            }
+        });
+        let selected = if let Some(expected) = expected {
+            expected.objects.keys().cloned().collect()
+        } else if terminal_page && base.objects.len() == b.page.objects.len() {
+            b.page
+                .objects
+                .iter()
+                .map(|o| o.fields().id.clone())
+                .collect()
+        } else {
+            super::snapshot::shared_selection(&b, &share.object_ids, &share.stroke_ids)?
+        };
         if base.page_id != share.page_id
             || base.objects.keys().any(|id| !selected.contains(id))
             || selected.iter().any(|id| !base.objects.contains_key(id))
         {
             return Err("not shared: proposal base targets differ from selection".into());
         }
-        if let Some(request) = &request
-            && base_to_wire(&base) != base_to_wire(&request.destination_base)
-        {
+        if expected.is_some_and(|expected| base_to_wire(&base) != base_to_wire(expected)) {
             return Err("changed: destination base".into());
         }
         let root = crate::workspace::ensure_allowed(&self.roots, &share.root)?;
@@ -431,7 +488,7 @@ impl bridge::Bridge {
         };
         let style = if request
             .as_ref()
-            .is_some_and(|r| r.source(&r.destination.page.id).is_none())
+            .is_some_and(|r| r.source(&share.page_id).is_none())
         {
             String::new()
         } else {
@@ -480,25 +537,19 @@ impl bridge::Bridge {
             None
         };
         let id = random_hex(16)?;
-        let remote = self
-            .app
-            .as_ref()
-            .is_some_and(|app| app.state::<crate::settings::RemotePackages>().allowed());
         let root_string = share.root.clone();
         let p = tauri::async_runtime::spawn_blocking(move || {
             let _permits = (own, global);
             let mut items = Vec::new();
-            let z = b.page.objects.iter().map(|o| o.fields().z_index).max().unwrap_or(0);
-            let order = b.page.reading_order.len() as u32;
             for (i, input) in inputs.iter().enumerate() {
                 let source = input["source"].as_str().filter(|s| s.len() <= 65536).ok_or("invalid source")?.to_owned();
                 let width = target.as_ref().and_then(|o| if let PageObject::Typst {layout_width_pt,..}=o {Some(*layout_width_pt)}else{None}).unwrap_or(input["widthPt"].as_f64().unwrap_or(share.crop_pt.width.clamp(120.0_f64.min(b.page.geometry.width_pt),b.page.geometry.width_pt.min(230.0))));
                 if !width.is_finite() || width <= 0.0 || width > b.page.geometry.width_pt { return Err("invalid widthPt".into()); }
-                let (svg, w, h) = compile(&root, &source, width, &files, &style, remote)?;
+                let (svg, w, h) = compile(&root, &source, width, &files, &style)?;
                 let (object, before_source, before_svg) = if let Some(target) = &target {
                     let path = target.searchable_source().ok_or("missing source")?;
                     let before = String::from_utf8(b.blocks.iter().find(|f| f.path == path).ok_or("missing source")?.bytes.clone()).map_err(|e| e.to_string())?;
-                    let preview = compile(&root, &before, width, &files, &style, remote).ok().map(|v|v.0);
+                    let preview = compile(&root, &before, width, &files, &style).ok().map(|v|v.0);
                     (target.clone(), Some(before), preview)
                 } else {
                     let object_id = format!("helper-{id}-{i}");
@@ -510,17 +561,20 @@ impl bridge::Bridge {
                     let x=placement["x"].as_f64().unwrap_or(if beside{share.crop_pt.x+share.crop_pt.width+6.0}else{below_x});
                     let y=placement["y"].as_f64().unwrap_or(if beside{share.crop_pt.y}else{below_y}+i as f64*(h+6.0));
                     if w > b.page.geometry.width_pt || h > b.page.geometry.height_pt { return Err("proposal does not fit page".into()); }
-                    let object = serde_json::from_value(json!({"type":"typst","id":object_id,"x":x.clamp(0.0,b.page.geometry.width_pt-w),"y":y.clamp(0.0,b.page.geometry.height_pt-h),"rotation":0,"scale":1,"zIndex":z+1+i as i32,"readingOrder":order+i as u32,"groupId":null,"createdAt":now().to_string(),"modifiedAt":now().to_string(),"sourcePath":format!("blocks/{object_id}.typ"),"layoutWidthPt":width,"measuredWidthPt":w,"measuredHeightPt":h})).map_err(|e|format!("{e}"))?;
+                    let object = serde_json::from_value(json!({"type":"typst","id":object_id,"x":x.clamp(0.0,b.page.geometry.width_pt-w),"y":y.clamp(0.0,b.page.geometry.height_pt-h),"rotation":0,"scale":1,"zIndex":0,"readingOrder":0,"groupId":null,"createdAt":now().to_string(),"modifiedAt":now().to_string(),"sourcePath":format!("blocks/{object_id}.typ"),"layoutWidthPt":width,"measuredWidthPt":w,"measuredHeightPt":h})).map_err(|e|format!("{e}"))?;
                     (object, None, None)
                 };
                 items.push(ProposalItem { object, hash: format!("{:x}",Sha256::digest(source.as_bytes())), source, svg, before_source, before_svg, width_pt:w, height_pt:h, placement:input["placement"].clone() });
             }
-            Ok::<_,String>(Proposal { new_page:None, cell:None, preset:None, overflow:false, page_number:0, kind:if edit {"block_edit"} else {"blocks"}.into(), managed_header:None, page_snapshot:None, dependencies:vec![], baseline_grid:false, id, session_id:String::new(), root:root_string, page_id:share.page_id, version:1, status:"pending".into(), text:None, changed:vec![], summary, assumptions, edit, items, base, files, style, geometry:b.page.geometry.clone(), anchor:share.crop_pt })
+            Ok::<_,String>(Proposal { batch:None, new_page:None, cell:None, preset:None, overflow:false, page_number:0, kind:if edit {"block_edit"} else {"blocks"}.into(), managed_header:None, page_snapshot:None, dependencies:vec![], baseline_grid:false, id, session_id:String::new(), root:root_string, page_id:share.page_id, version:1, status:"pending".into(), text:None, changed:vec![], summary, assumptions, edit, items, base, files, style, geometry:b.page.geometry.clone(), anchor:share.crop_pt })
         }).await.map_err(|e|e.to_string())??;
         #[cfg(test)]
         self.helper.pause_before_return().await;
         let mut p = p;
         p.session_id = self.id.clone();
+        if batch_child {
+            p.status = "batch_item".into();
+        }
         let mut s = self.helper.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !s.grant_current(&self.id, generation, request.as_deref()) {
             return Err("changed: grant changed".into());
@@ -530,10 +584,48 @@ impl bridge::Bridge {
             return Err("limit: 20 pending proposals".into());
         }
         session.proposals.insert(p.id.clone(), p.clone());
-        emit(self.app.as_ref(), &p);
+        if !batch_child {
+            emit(self.app.as_ref(), &p);
+        }
         drop(s);
         Ok(json!({"id":p.id,"status":p.status,"version":p.version}))
     }
+}
+
+pub(crate) fn page_max_z(snapshot: &NotebookSnapshot) -> i32 {
+    snapshot
+        .page
+        .objects
+        .iter()
+        .map(|object| object.fields().z_index)
+        .chain(
+            snapshot
+                .ink_layers
+                .iter()
+                .flat_map(|layer| layer.strokes.iter().map(|stroke| stroke.z_index)),
+        )
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn append_page_object(
+    objects: &mut Vec<PageObject>,
+    order: &mut Vec<String>,
+    mut object: PageObject,
+    z: &mut i32,
+) -> Result<(), &'static str> {
+    let fields = object.fields_mut();
+    *z = z.checked_add(1).ok_or("page z-index overflow")?;
+    fields.z_index = *z;
+    if fields.group_id.is_none() {
+        fields.reading_order = order
+            .len()
+            .try_into()
+            .map_err(|_| "page reading order overflow")?;
+        order.push(fields.id.clone());
+    }
+    objects.push(object);
+    Ok(())
 }
 
 pub fn apply(p: &Proposal, snapshot: &mut NotebookSnapshot) -> Result<(), String> {
@@ -574,6 +666,7 @@ pub fn apply(p: &Proposal, snapshot: &mut NotebookSnapshot) -> Result<(), String
     if snapshot.page.id != p.page_id {
         return Err("wrong destination page".into());
     }
+    let mut z = if p.edit { 0 } else { page_max_z(snapshot) };
     for item in &p.items {
         let path = item
             .object
@@ -603,11 +696,12 @@ pub fn apply(p: &Proposal, snapshot: &mut NotebookSnapshot) -> Result<(), String
             {
                 return Err("duplicate proposal object".into());
             }
-            snapshot
-                .page
-                .reading_order
-                .push(item.object.fields().id.clone());
-            snapshot.page.objects.push(item.object.clone());
+            append_page_object(
+                &mut snapshot.page.objects,
+                &mut snapshot.page.reading_order,
+                item.object.clone(),
+                &mut z,
+            )?;
             snapshot.blocks.push(storage::StoredFile {
                 path,
                 bytes: item.source.as_bytes().to_vec(),
@@ -647,7 +741,22 @@ fn change(
     }
     p.status = status.into();
     p.text = text;
+    let children = p
+        .batch
+        .as_ref()
+        .map(|b| {
+            b.items
+                .iter()
+                .map(|i| i.proposal_id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     emit(Some(app), p);
+    for id in children {
+        if let Ok(child) = find_mut(&mut s, &id) {
+            child.status = status.into();
+        }
+    }
     Ok(())
 }
 #[tauri::command]
@@ -678,8 +787,16 @@ pub async fn helper_edit_proposal(
     proposal_version: u64,
     sources: Vec<String>,
 ) -> Result<Proposal, String> {
-    let remote = app.state::<crate::settings::RemotePackages>().allowed();
-    edit(&helper, Some(&app), &id, proposal_version, sources, remote).await
+    edit(
+        &helper,
+        Some(&app),
+        &id,
+        proposal_version,
+        sources,
+        #[cfg(test)]
+        false,
+    )
+    .await
 }
 
 /// Recompile reviewed sources and advance the version. A failed compile leaves the stored
@@ -690,7 +807,7 @@ pub async fn edit(
     id: &str,
     proposal_version: u64,
     sources: Vec<String>,
-    remote: bool,
+    #[cfg(test)] _remote: bool,
 ) -> Result<Proposal, String> {
     let mut p = {
         let mut s = helper.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -780,7 +897,6 @@ pub async fn edit(
                 width,
                 &p.files,
                 &p.style,
-                remote,
             )?;
             if !p.edit
                 && (item.object.fields().x + w > p.geometry.width_pt
@@ -844,6 +960,7 @@ pub fn insert(
     let p = find_mut(&mut state, &insert.proposal_id)
         .map_err(storage::StorageError::InvalidNotebook)?;
     if p.cell.is_some()
+        || p.batch.is_some()
         || p.kind == "preset_install"
         || p.version != insert.proposal_version
         || p.status != "pending"
@@ -1088,15 +1205,16 @@ impl bridge::Bridge {
         &self,
         args: Value,
         stamp: (u64, Option<Arc<CapturedRequestGrant>>),
+        batch_child: bool,
     ) -> Result<Value, String> {
         let request = stamp
             .1
             .clone()
             .ok_or("not shared: attach the destination page to edit its Page text")?;
-        let page_id = request.destination.page.id.clone();
-        if args["page"].as_str() != Some(page_id.as_str()) {
-            return Err("not shared: Page text edits target the request's destination page".into());
-        }
+        let page_id = args["page"]
+            .as_str()
+            .ok_or("missing stable page ID")?
+            .to_owned();
         let captured = request
             .pages
             .get(&page_id)
@@ -1197,6 +1315,7 @@ impl bridge::Bridge {
                 .map(|v| v.0);
             let before_source = Some(before[header.as_ref().map_or(0, String::len)..].to_owned());
             Ok::<_, String>(Proposal {
+                batch: None,
                 new_page: None,
                 cell: None,
                 preset: None,
@@ -1240,6 +1359,10 @@ impl bridge::Bridge {
         .map_err(|e| e.to_string())??;
         #[cfg(test)]
         self.helper.pause_before_return().await;
+        let mut p = p;
+        if batch_child {
+            p.status = "batch_item".into();
+        }
         let mut s = self.helper.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !s.grant_current(&self.id, stamp.0, stamp.1.as_deref()) {
             return Err("changed: grant changed".into());
@@ -1249,10 +1372,14 @@ impl bridge::Bridge {
             return Err("limit: 20 pending proposals".into());
         }
         session.proposals.insert(p.id.clone(), p.clone());
-        emit(self.app.as_ref(), &p);
+        if !batch_child {
+            emit(self.app.as_ref(), &p);
+        }
         drop(s);
         Ok(
             json!({"id":p.id,"status":p.status,"version":p.version,"kind":p.kind,"overflow":p.overflow}),
         )
     }
 }
+
+include!("proposal_batch.rs");

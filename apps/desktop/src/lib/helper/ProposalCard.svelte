@@ -4,10 +4,11 @@
   import { untrack } from "svelte";
   import { t } from "../i18n";
   import { helperInstallPreset, helperEditProposal, helperDismissProposal, helperRequestChange, type Proposal } from "../ipc/helper";
-  import { presetError, applyBlocked, compileDiagnostics, lineDiff, reviewShortcut, reviewState } from "./proposal";
+  import { applyBlocked, compileDiagnostics, decodeProposalFailure, lineDiff, proposalFailureMessage, reviewShortcut, reviewState } from "./proposal";
 
-  let { proposal, onInsert, onClose, onUpdate, onRequestChange, requestBusy = false, away = false, onGoTo, pages = [] }: {
+  let { proposal, onInsert, onClose, onUpdate, onRequestChange, requestBusy = false, away = false, onGoTo, proposals = [], pages = [] }: {
     proposal: Proposal;
+    proposals?: Proposal[];
     pages?: {id:string;number?:number;title?:string}[];
     onInsert: (proposal: Proposal) => Promise<void>;
     onClose: () => void;
@@ -15,7 +16,7 @@
     onRequestChange?: (proposal: Proposal, text: string) => Promise<void>;
     onGoTo?: (proposal: Proposal) => void;
     requestBusy?: boolean;
-    /** The reviewer is on another page than the proposal's destination. */
+    /** The reviewer is in another notebook than the proposal destination. */
     away?: boolean;
   } = $props();
   // Page text reviews an existing PageTypst at full-page geometry; its header stays read-only.
@@ -24,6 +25,9 @@
   const appendTarget = $derived(pages.find(p => p.id === newPage?.targetPageId));
   let locationKind = $state(untrack(() => proposal.newPage?.position.kind ?? "after"));
   let locationId = $state(untrack(() => proposal.newPage && "pageId" in proposal.newPage.position ? proposal.newPage.position.pageId : proposal.pageId));
+  let selectedItems = $state(untrack(() => proposal.batch?.items.map(item => item.id) ?? []));
+  const batchReviews = $derived(proposal.batch?.items.map(item => ({item, review: proposals.find(p => p.id === item.proposalId && p.version === item.proposalVersion)})) ?? []);
+  const batchUnreviewable = $derived(batchReviews.some(entry => selectedItems.includes(entry.item.id) && (!entry.review || !["pending", "batch_item"].includes(entry.review.status))));
   const final = $derived(proposal.status !== "pending");
   const pageText = $derived(proposal.kind === "page_text_edit");
   const ui = untrack(() => reviewState(proposal.id));
@@ -50,12 +54,7 @@
     try {
       await action();
     } catch (e) {
-      const failure = e as { code?: string; details?: string };
-      code = failure.code ?? (e instanceof Error ? e.message : typeof e === "string" ? e : "");
-      if (["proposal changed", "proposal is final", "proposal session ended", "session ended", "scope changed"].includes(code)) code = "proposal_changed";
-      if (code === "edited proposal no longer fits page") code = "does_not_fit";
-      error = failure.details ?? String(e);
-      if (compileDiagnostics(error)) code = "compile_failed";
+      ({ code, error } = decodeProposalFailure(e));
     } finally {
       busy = false;
     }
@@ -66,6 +65,11 @@
   }
   async function insert(andRun = false) {
     if (busy || proposal.status !== "pending" || stale) return;
+    if (proposal.batch) {
+      if (blocked || batchUnreviewable || !selectedItems.length) return;
+      await run(async () => { await onInsert({...proposal, batch: {items: proposal.batch!.items.filter(item => selectedItems.includes(item.id))}}); onClose(); });
+      return;
+    }
     if (newPage) {
       if (dirty) return run(recompile);
       if (blocked) return;
@@ -112,24 +116,27 @@
     whole = ui.whole = !whole;
   }
   const svg = (value: string) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(value)}`;
-  const failure = $derived(code === "revision_failed" ? $t("proposal.revisionFailed") : code in cellProblemKeys ? $t(cellProblemKeys[code as keyof typeof cellProblemKeys]) : preset ? $t(presetError(code + " " + error)) : code === "history_not_retained" ? $t("proposal.history")
-    : code === "wrong_page" ? (pageText ? $t("proposal.targetChanged", { page }) : $t("proposal.wrongPage"))
-    : code === "busy" ? $t("helper.detail_busy")
-    : (code === "proposal_stale" || code === "cell_proposal_stale") ? $t("proposal.stale")
-    : code === "proposal_changed" ? $t("helper.detail_changed")
-    : code === "does_not_fit" ? $t("proposal.doesNotFit")
-    : code === "operation_failed" ? $t("helper.detail_failed")
-    : $t("proposal.failed", { details: error }));
+  const failure = $derived(proposalFailureMessage(code, error, Boolean(preset), pageText, page, $t));
 </script>
 <div class="proposal-card" role="dialog" aria-modal="false" aria-label={$t("proposal.review")}
   tabindex="-1" onkeydown={keydown} data-preserve-selection>
   <header>
     <div class="title">
       <h3>{newPage ? newPage.title : preset ? preset.name : $t("proposal.suggestedChange")}</h3>
-      {#if !preset && !newPage}<p class="target">{$t(pageText ? "proposal.pageTextTarget" : "proposal.destination", { page })}</p>{/if}
+      {#if !preset && !newPage}<button type="button" class="target" onclick={() => onGoTo?.(proposal)}>{$t(pageText ? "proposal.pageTextTarget" : "proposal.destination", { page })}</button>{/if}
     </div>
     <button class="close" type="button" aria-label={$t("proposal.close")} title={$t("proposal.close")} onclick={onClose}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
   </header>
+  {#if proposal.batch}
+    <p>{$t("proposal.batchHint")}</p>
+    {#each batchReviews as entry (entry.item.id)}
+      <section>
+        <label><input type="checkbox" checked={selectedItems.includes(entry.item.id)} disabled={busy || final} onchange={event => selectedItems = event.currentTarget.checked ? [...selectedItems, entry.item.id] : selectedItems.filter(id => id !== entry.item.id)} />{entry.review?.summary ?? entry.item.proposalId}</label>
+        <button type="button" onclick={() => onGoTo?.({...proposal, pageId: entry.item.pageId})}>{$t("proposal.destination", {page: `${pages.find(page => page.id === entry.item.pageId)?.title ?? ""} (${entry.item.pageId})`})}</button>
+        {#if entry.review}{#each entry.review.items as item}<div class="preview-paper"><img src={svg(item.svg)} alt={$t("proposal.after")} /></div><pre class="diff">{#each lineDiff(item.beforeSource ?? "", item.source) as line}<span class={line.kind}>{line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}{line.text}{"\n"}</span>{/each}</pre>{/each}{/if}
+      </section>
+    {/each}
+  {/if}
   {#if newPage}
     {#if newPage.targetPageId}<p class="target">{$t("newPage.appendTarget", {page: appendTarget?.number ?? (appendTarget ? pages.indexOf(appendTarget)+1 : newPage.targetPageId),title:appendTarget?.title ?? ""})}</p>
     {:else}<p class="target">{$t("newPage.reviewLocation")}</p>
@@ -266,7 +273,7 @@
     {:else if pageText}
       <button class="primary" disabled={blocked} onclick={() => insert()}>{$t("proposal.apply")}</button>
     {:else}
-      <button class="primary" disabled={busy || proposal.status !== "pending" || stale || away} onclick={() => insert()}>
+      <button class="primary" disabled={busy || proposal.status !== "pending" || stale || away || Boolean(proposal.batch && (!selectedItems.length || batchUnreviewable))} onclick={() => insert()}>
         {dirty ? $t("proposal.compile") : proposal.edit ? $t("proposal.apply") : $t("proposal.insert")}
       </button>
     {/if}

@@ -1,4 +1,11 @@
 <script lang="ts">
+  import { developerMode } from "../settings";
+  import HandoffSheet from "../workspace/HandoffSheet.svelte";
+  import { handoffAccept, type HandoffDestination } from "../ipc/handoff";
+  import { createLibraryNotebook as handoffCreate, libraryRoot as handoffLibrary, openLibraryNotebook as handoffOpen } from "../ipc/library";
+  import WasmGhost from "./WasmGhost.svelte";
+  import { addonPorts } from "./addonPorts";
+  import { cancelAddonCommand, dismissAddonProposal, type AddonReview, type PathEdit } from "../ipc/addons";
   import { refreshPageRaster } from "./refreshPageRaster";
   import { createWindowCloseHandler } from "./windowClose";
   import { cellGrant, registerCellApply, type CellEntry } from "../calculation/cellIntent";
@@ -18,7 +25,7 @@
   import { createNavigation } from "./viewportNavigation.svelte";
   import { patternLabel, shapeLabel, toolMessage, toolLabel } from "../i18n/labels";
   import { setLanguage, t, locale, formatNumber, displayLocale, notice, renderMessage, type UiText } from "../i18n";
-  import { errorDetails } from "../ipc/errors";
+  import { errorDetails, errorReason } from "../ipc/errors";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { type TypstCompileRequest } from "../ipc/typst";
@@ -27,12 +34,12 @@
   import { listRecentNotebooks, recordNotebookPage, recordNotebookSession, resumeNotebookSession, writeMetrics } from "../ipc/workspace";
   import { placeFloatingToolbar } from "../geometry/placement";
   import { dismissable } from "../workspace/dismiss";
-  import { type PageDefaults, type PagePosition, type ShapeStyle, type PageTemplate, type StrokePattern } from "../model";
+  import { type PageDefaults, type PagePosition, type ShapeStyle, type ShapeCap, type PageTemplate, type StrokePattern } from "../model";
   import { TYPST_IDLE_DEBOUNCE_MS, type TypstCompileResult } from "../editor/typst";
   import { createTypstPreset, installPageTypstPreset, listenPresetChanges, readTypstPreset, pickTypstPreset, setDefaultTypstPreset } from "../ipc/presets";
   import { presetHeader, presetTargetCurrent, DEFAULT_PRESET_PATH, withPagePreset, type PresetChoice, type PresetTarget } from "../page/presets";
   import { summarizeMetric, type StrokePerformance } from "../ink/metrics";
-  import { DEFAULT_POINTER_MAPPING, type InkTool, type PointerMapping } from "../ink/pipeline";
+  import { DEFAULT_POINTER_MAPPING, pointerRole, type InkTool, type PointerMapping } from "../ink/pipeline";
   import { keepsSelection, shared, type Bounds } from "../ink/selection";
   import ColorPanel from "./ColorPanel.svelte";
   import WidthPanel from "./WidthPanel.svelte";
@@ -52,7 +59,7 @@
   import { INCLUDE_EVERYTHING, type ExportChoice } from "../workspace/exportTarget";
   import AddPageMenu from "../workspace/AddPageMenu.svelte";
   import type { AddPageGroup, AddPageSource, AddPageWhere } from "../workspace/addPage";
-  import { templatePreviewSvg } from "../page/template";
+  import { recolorBackground, templatePreviewSvg } from "../page/template";
   import { PAPER_TONES, paperTones, templateGroups } from "../page/templates";
   import { DEFAULT_PAGE_SIZE, PAGE_SIZES, pageSizes, describeGeometry, geometryOf, type Orientation } from "../page/sizes";
   import SideEditor from "./SideEditor.svelte";
@@ -64,10 +71,15 @@
   import PaletteTools from "./PaletteTools.svelte";
   import PalettePocket from "./PalettePocket.svelte";
   import { blockViewsFromSnapshot, imageViewsFromSnapshot, pageTypstViewFromSnapshot, shapeViewsFromSnapshot, type BlockView, type ImageView, type PageTypstView, type ShapeView } from "./pageView";
-  import type { ShapeDraft } from "../shape/geometry";
+  import { supportsShapeCaps, type ShapeDraft } from "../shape/geometry";
   import LassoPanel from "./LassoPanel.svelte";
   import HelperCrop from "../helper/HelperCrop.svelte";
+  import { pageToViewport, viewportToPage } from "../geometry/coordinates";
+  import StretchHandles from "./StretchHandles.svelte";
+  import type { StretchPreview } from "./stretch";
   import MixedSelection from "./MixedSelection.svelte";
+  import { beginPlacementSnap, snapPlacement, sameGuides, type SnapSession, type SnapGuide } from "../geometry/alignSnap";
+  import SnapGuides from "./SnapGuides.svelte";
   import { DEFAULT_LASSO_TARGETS } from "./lasso";
   import { addonPaletteId, type PaletteCommand, type PaletteDock } from "./palette";
   import { newInkZIndex } from "./objectOrder";
@@ -87,6 +99,8 @@
   import ConflictDialog from "../workspace/ConflictDialog.svelte";
   import RecoveryDialog from "../workspace/RecoveryDialog.svelte";
   import SearchOverlay from "../workspace/SearchOverlay.svelte";
+  import { createHandwritingIndexer } from "./handwritingIndexer";
+  import { indexHandwriting } from "../ipc/notebook";
   import ShapePanel from "../workspace/addons/ShapePanel.svelte";
   import PackShapePreview from "../workspace/addons/PackShapePreview.svelte";
   import { applyTheme, contentPacks, installedThemes, packText, shapeLibraries, type ContentPack, type PackShape, type ShapeChoice } from "../workspace/addons/content";
@@ -97,6 +111,18 @@
   import LibrarySurface from "../library/LibrarySurface.svelte";
   import { SHELF_ROOT, type ShelfLocation } from "../library/location";
   import { DEFAULT_SETTINGS, loadSettings, saveSettings, ERASER_RADIUS_PT, HIGHLIGHTER_TAPER, MAX_SWATCHES, MAX_WIDTHS, MM_PER_PT, colorName, penType, withRecentColor, type AppSettings, type PenPreset } from "../settings";
+
+  async function insertHandoff(id: string, destination: HandoffDestination, linkFolder: string | null) {
+    if (!await handoffLibrary()) throw new Error("handoff.noLibrary");
+    const root = destination.kind === "new"
+      ? await handoffCreate(destination.parent, destination.name)
+      : await handoffOpen(destination.path);
+    if (!await session.openNotebookAt(root, {createIfMissing:destination.kind === "new"})) throw new Error("handoff.openFailed");
+    const reference = await handoffAccept(root,id,linkFolder);
+    const starter = destination.kind === "new" ? session.activePageId : undefined;
+    const position = starter ? {kind:"before" as const,pageId:starter} : {kind:"last" as const};
+    if (!await session.importPdf(position,starter,undefined,reference,id)) throw new Error("handoff.importFailed");
+  }
 
   const session = createSession({
     flushCalculations: () => calculations.flush(),
@@ -120,8 +146,6 @@
     get previews() { return previews; },
     get resetWorkspaceEditors() { return resetWorkspaceEditors; },
     get saveTemplate() { return saveTemplate; },
-    get searchOpen() { return searchOpen; },
-    set searchOpen(value) { searchOpen = value; },
     get selection() { return selection; },
     get settings() { return settings; },
     get shapeView() { return shapeView; },
@@ -135,7 +159,8 @@
 
   import { openPage as readHelperPage } from "../ipc/notebook";
   let summaryDraft = $state<{ pageId: string; prompt: string; version: number }>();
-  let helperPages = $state<import("../helper/PageAttachments.svelte").AttachmentPage[]>([]);
+  // Raw: these hold whole page snapshots, and the helper preview reads every stroke (see InkSurface).
+  let helperPages = $state.raw<import("../helper/PageAttachments.svelte").AttachmentPage[]>([]);
   const helperPageIds = $derived(session.pageEntries.map(entry => entry.id).join("\n"));
   $effect(() => {
     if (!aiPanelOpen) return;
@@ -158,11 +183,18 @@
     if (!aiPanelOpen || !snapshot) return;
     helperPages = untrack(() => helperPages.map(p => p.id === snapshot.page.id && p.root === root ? { ...p, snapshot } : p));
   });
+  /** The toolbar button: opens the panel, starting a chat on the active page when none is open. */
+  function toggleAiPanel() {
+    if (aiPanelOpen) { aiPanelOpen = false; return; }
+    // The button stays while AI is on; a helper that failed to start says why instead of vanishing.
+    if (!$helper?.enabled || !$helper.listening) { session.status = notice("codex.helper_unavailable"); return; }
+    if (!codexSelection && $codexStatus?.available && !session.pageInputLocked) askAboutPage();
+    aiPanelOpen = true;
+  }
   /** Opens the assistant with the active page attached; a Python page shares its cells. */
   function askAboutPage() {
     region = null;
     editorEntry = undefined;
-    if (!session.activeCalculation && session.activeBackground.kind !== "pdf" && !session.activeSnapshot?.page.objects.some(o => o.type === "pdf_material") && !session.strokes.length && !session.images.length && !session.shapes.length && !session.typstBlocks.length && !withPagePreset(session.pageTypst?.source ?? "", null).trim()) { session.status = notice("helper.emptyPageAsk"); return; }
     const pageId = session.activePageId;
     codexSelection = { share: { root: session.root, pageId, objectIds: [], strokeIds: [], cropPt: { x: 0, y: 0, width: session.activeGeometry.widthPt, height: session.activeGeometry.heightPt }, sessionIds: null }, anchor: { left: 0, top: 0 } };
     summaryDraft = { pageId, prompt: "", version: (summaryDraft?.version ?? 0) + 1 };
@@ -180,6 +212,26 @@
   let aiPanelOpen = $state(false);
   let aiWaiting = $state(false);
   $effect(() => { if (!settings.aiHelper.enabled) { aiPanelOpen = false; activityOpen = false; codexSelection = null; } });
+  // Background handwriting recognition for search (ADR 0056): one paced indexer per open
+  // notebook, held off by any input, so recognition never competes with the pen.
+  $effect(() => {
+    const root = session.root;
+    if (!root || !tauriAvailable || settings.handwritingIndex === "off") return;
+    const pluggedOnly = settings.handwritingIndex === "plugged";
+    const indexer = createHandwritingIndexer({
+      step: (prefer) => indexHandwriting(root, prefer, pluggedOnly),
+      preferredPage: () => untrack(() => session.activePageId) || null,
+      enabled: () => session.root === root,
+    });
+    const input = () => indexer.input();
+    const listen = { capture: true, passive: true };
+    for (const type of ["pointerdown", "pointerup", "keydown"]) window.addEventListener(type, input, listen);
+    indexer.start();
+    return () => {
+      indexer.stop();
+      for (const type of ["pointerdown", "pointerup", "keydown"]) window.removeEventListener(type, input, listen);
+    };
+  });
   function helperError() { session.status = notice("helper.error"); }
   let codexSelection = $state<{ share: SharePayload; anchor: { left: number; top: number } } | null>(null);
   $effect(() => {
@@ -304,7 +356,6 @@
     get queueCommit() { return session.queueCommit; },
     get root() { return session.root; },
     get scheduleInkCommit() { return session.scheduleInkCommit; },
-    get selectedInk() { return selectedInk; },
     get selectedShapes() { return selectedShapes; },
     get settings() { return settings; },
     get shapes() { return session.shapes; },
@@ -335,7 +386,7 @@
     get directObjectInput() { return selection.directObjectInput; },
     set directObjectInput(value) { selection.directObjectInput = value; },
     get notebookManifest() { return session.notebookManifest; },
-    get openContextMenu() { return selection.openContextMenu; },
+    get openContextMenu() { return session.pageInputLocked ? () => {} : selection.openContextMenu; },
     get pageFrame() { return pageFrame; },
     set pageFrame(value) { pageFrame = value; },
     get pageOpen() { return session.pageOpen; },
@@ -343,7 +394,7 @@
     set pageViewport(value) { pageViewport = value; },
     get routeHistory() { return session.routeHistory; },
     // While stamping, a navigating finger pans or places; it never grabs the object under it.
-    get routeObjectPointer() { return shapeStamp ? () => {} : selection.routeObjectPointer; },
+    get routeObjectPointer() { return shapeStamp || session.pageInputLocked ? () => {} : selection.routeObjectPointer; },
     get scheduleFocus() { return session.scheduleFocus; },
     get scheduleResidency() { return session.scheduleResidency; },
     get settings() { return settings; },
@@ -365,38 +416,42 @@
     { id: "medium" as const, label: $t("workspace.medium"), diameter: 18 },
     { id: "large" as const, label: $t("workspace.large"), diameter: 26 },
   ]);
-  const collectMetrics = import.meta.env.DEV;
+  const collectMetrics = $derived($developerMode);
   const tauriAvailable =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   let presetBusy = $state(false);
   /** What Windows can recognize here; null until asked, or outside the desktop app. */
   let recognition = $state<RecognitionCapabilities | null>(null);
   /** The ink under review, pinned to the page it came from (ADR 0040). */
-  let transcribing = $state<{ pageId: string; polylines: InkPolylines; bounds: Bounds } | null>(null);
+  let transcribing = $state<{ root: string; pageId: string; polylines: InkPolylines; bounds: Bounds } | null>(null);
   /** Installed addons' ink-selection commands (ADR 0045), refreshed when availability changes. */
   let addonCommands = $state<SelectionCommand[]>([]);
   /** One explicit addon run, pinned to the page and committed strokes it was started on. */
-  let addonRun = $state<{ key: number; pageId: string; strokeIds: string[]; command: SelectionCommand } | null>(null);
+  let addonRun = $state<{ key: number; root: string; pageId: string; strokeIds: string[]; command: SelectionCommand } | null>(null);
   let addonRuns = 0;
   let contributions = $state.raw<AddonContribution[]>([]);
   let moreTrigger = $state<HTMLButtonElement>();
   let formRun = $state<{ entries: ContributionEntry[]; position?: PagePosition; pageId: string; root: string }>();
   $effect(() => {
-    if (formRun && (formRun.pageId !== session.activePageId || formRun.root !== session.root)) formRun = undefined;
+    if (formRun && !session.isReviewOnActivePage(formRun)) formRun = undefined;
   });
-  async function closeAddonForm() {
-    const trigger = formRun?.position ? addPageTrigger : moreTrigger;
-    formRun = undefined;
-    await tick();
-    trigger?.focus();
+  function openSettingsFromMenu() {
+    moreTrigger?.focus();
+    settingsOpen = true;
   }
 
   const entries = (surface: ContributionEntry["command"]["surface"]) =>
     contributions.filter(addon => addon.enabled).flatMap(addon =>
       addon.commands.filter(command => command.surface === surface).map(command => ({ addon, command })));
+  let addonCommandRequest = 0;
   const loadAddonCommands = () => {
-    void addonSelectionCommands().then(found => (addonCommands = found)).catch(() => (addonCommands = []));
-    void addonContributions().then(found => (contributions = found)).catch(() => (contributions = []));
+    const request = ++addonCommandRequest;
+    void addonSelectionCommands().then(found => {
+      if (request === addonCommandRequest) addonCommands = found;
+    }).catch(() => { /* Keep the last successful list. */ });
+    void addonContributions().then(found => {
+      if (request === addonCommandRequest) contributions = found;
+    }).catch(() => { /* Keep the last successful list. */ });
   };
   let zoom = $state(1);
   let tool = $state<InkTool>("pen");
@@ -496,7 +551,7 @@
   // The page being edited renders through the same surface as its neighbours, so its state is
   // projected into the same view model they use.
   const activeBlockViews: BlockView[] = $derived(
-    session.typstBlocks.map(({ transform, result: _result, ...block }) => ({ ...block, ...transform })),
+    selection.previewBlocks.map(({ transform, result: _result, ...block }) => ({ ...block, ...transform })),
   );
   const activePageTypstView: PageTypstView | null = $derived(session.pageTypst);
   const activeResults: Record<string, TypstCompileResult | null> = $derived(
@@ -505,7 +560,7 @@
       ...(session.pageTypst ? [[session.pageTypst.id, session.pageTypst.result] as const] : []),
     ]),
   );
-  const activeImageViews: ImageView[] = $derived(session.images);
+  const activeImageViews: ImageView[] = $derived(selection.previewImages);
 
   // Full-height source view beside the canvas. It is a sibling of the canvas region rather than
   // an overlay, so the canvas genuinely narrows — and the palette, which is positioned inside
@@ -879,11 +934,24 @@
 
   /// Which quick controls the pocket carries for the tool in hand. Absent for tools that have
   /// nothing to set, so the rail shrinks back to bare tiles rather than showing an empty tray.
-  /// Whether the pocket edits a selection rather than the pen (specs/qol-wave.md section 2).
-  const selectedInk = $derived(session.strokes.filter((stroke) => selection.selectedStrokeIds.includes(stroke.id)));
   const selectedShape = $derived(session.shapes.find((shape) => shape.id === selection.selectedShapeId) ?? null);
+  const selectedShapeCaps = $derived(selectedShape && supportsShapeCaps(selectedShape.geometry) ? {
+    startCap: selectedShape.style.startCap,
+    endCap: selectedShape.style.endCap,
+    onChange: changeSelectedShapeCap,
+  } : undefined);
+
+  function changeSelectedShapeCap(end: "startCap" | "endCap", cap: ShapeCap) {
+    if (!selectedShape || !supportsShapeCaps(selectedShape.geometry)) return;
+    const style = { ...selectedShape.style };
+    if (cap === "none") delete style[end];
+    else style[end] = cap;
+    session.changeShape({ ...selectedShape, style });
+  }
+
   const selectedShapes = $derived(session.shapes.filter(shape => shape.id === selection.selectedShapeId || selection.lassoObjectIds.includes(shape.id)));
-  const restyling = $derived(!activeAddonTool && (selectedInk.length > 0 || selectedShapes.length > 0));
+  /// Whether the pocket edits a selection rather than the pen (specs/qol-wave.md section 2).
+  const restyling = $derived(!activeAddonTool && (selection.selectedInk.length > 0 || selectedShapes.length > 0));
   const paletteContext = $derived<"ink" | "eraser" | null>(
     restyling || tool === "pen" || tool === "highlighter" || tool === "shape"
       ? "ink"
@@ -903,6 +971,31 @@
       : chipBox.left + chipBox.width / 2 - barBox.left;
   }
   let moreOpen = $state(false);
+  let inheritedPaper = $state<PageDefaults | null>(null);
+  let addPageToneChanged = $state(false);
+  $effect(() => {
+    if (!addPageOpen) { addPageToneChanged = false; return; }
+    inheritedPaper = null;
+    const pageId = session.activePageId;
+    const position: PagePosition = addPageWhere === "last" ? { kind: "last" } : { kind: addPageWhere, pageId };
+    let cancelled = false;
+    void session.paperBefore(position).then(paper => { if (!cancelled) inheritedPaper = paper; }).catch(() => {});
+    return () => { cancelled = true; };
+  });
+  let backgroundOpen = $state(false);
+  let backgroundToneChanged = $state(false);
+  function toggleBackground() {
+    addPageOpen = false;
+    backgroundToneChanged = false;
+    const background = session.activeBackground;
+    const color = background.kind === "template" ? background.template.backgroundColor : background.kind === "plain" ? background.color : "";
+    addPageToneId = PAPER_TONES.find(tone => tone.backgroundColor.toLowerCase() === color.toLowerCase())?.id ?? PAPER_TONES[0].id;
+    backgroundOpen = !backgroundOpen;
+  }
+  let backgroundTrigger = $state<HTMLButtonElement>();
+  function closeBackground() {
+    backgroundOpen = false;
+  }
   let addPageOpen = $state(false);
   let addPageTrigger = $state<HTMLButtonElement>();
   let exportOpen = $state(false);
@@ -1037,7 +1130,7 @@
 
   /// One placement is one Rust insertion and one undo step. `at` is a client point on page
   /// `pageId`; without it the item lands in the middle of what is visible.
-  async function placePackShape(choice: ShapeChoice, at: { x: number; y: number; pageId: string } | null, select: boolean) {
+  async function placePackShape(choice: ShapeChoice, at: { x: number; y: number; pageId: string } | null, select: boolean, alt = false) {
     if (session.pageInputLocked || !session.root) return;
     shapeFailure = null;
     try {
@@ -1047,8 +1140,11 @@
         if (session.activePageId !== at.pageId) return;
       }
       if (session.activeCalculation) return;
-      const point = at ? dropPoint(navigation, pageFrame?.getBoundingClientRect(), at.x, at.y) : visiblePageCentre();
+      let point = at ? dropPoint(navigation, pageFrame?.getBoundingClientRect(), at.x, at.y) : visiblePageCentre();
       if (at && !point) return;
+      const item = shapeShelves.flatMap(shelf => shelf.items).find(row => sameShape(row.choice, choice))?.item;
+      if (at && point && item) point = placementPoint(item, point, alt).point;
+      hideShapeGhost();
       const pen = shapePen();
       await session.insertContentShape({ ...choice, scale: 1, point: point ?? undefined, penColor: pen.color, penWidthPt: pen.widthPt }, select);
       shapeRecent = rememberShape(shapeRecent, choice);
@@ -1064,15 +1160,46 @@
   let shapeGhostElement = $state<HTMLElement>();
   let shapeGhostAt = { x: 0, y: 0 };
   let shapeDragging = false;
+  let shapeDragCancelled = false;
   const placeGhost = (element: HTMLElement | undefined) => {
     if (element) element.style.transform = `translate(${shapeGhostAt.x}px, ${shapeGhostAt.y}px) translate(-50%, -50%)`;
   };
-  function showShapeGhost(item: PackShape, x: number, y: number) {
-    shapeGhostAt = { x, y };
-    if (shapeGhost !== item) shapeGhost = item;
-    placeGhost(shapeGhostElement);
+  let placementGuides = $state.raw<SnapGuide[]>([]);
+  let placementCache: { item: PackShape; pageId: string; revision: number | undefined; snap: SnapSession } | null = null;
+  let ghostFrame = 0;
+  function clearPlacementSnap() {
+    placementCache = null;
+    if (placementGuides.length) placementGuides = [];
+  }
+  function placementPoint(item: PackShape, point: { x: number; y: number }, alt: boolean) {
+    const pageId = session.activePageId, revision = session.activeSnapshot?.page.revision;
+    if (!placementCache || placementCache.item !== item || placementCache.pageId !== pageId || placementCache.revision !== revision) {
+      placementCache = { item, pageId, revision, snap: beginPlacementSnap(selection.placementSnapFrames(), item) };
+    }
+    return snapPlacement(placementCache.snap, point, zoom, settings.snapToObjects !== false, alt);
+  }
+  $effect(() => { session.activePageId; session.root; untrack(hideShapeGhost); return hideShapeGhost; });
+  function showShapeGhost(item: PackShape, x: number, y: number, alt = false) {
+    cancelAnimationFrame(ghostFrame);
+    ghostFrame = requestAnimationFrame(() => {
+      ghostFrame = 0;
+      shapeGhostAt = { x, y };
+      const overActive = stampPage(document.elementFromPoint(x, y)) === session.activePageId;
+      const point = overActive ? dropPoint(navigation, pageFrame?.getBoundingClientRect(), x, y) : null;
+      if (point) {
+        const snapped = placementPoint(item, point, alt);
+        const offset = pageToViewport({ x: snapped.point.x - point.x, y: snapped.point.y - point.y }, { pageOriginX: 0, pageOriginY: 0, zoom });
+        shapeGhostAt = { x: x + offset.x, y: y + offset.y };
+        if (!sameGuides(placementGuides, snapped.guides)) placementGuides = snapped.guides;
+      } else clearPlacementSnap();
+      if (shapeGhost !== item) shapeGhost = item;
+      placeGhost(shapeGhostElement);
+    });
   }
   function hideShapeGhost() {
+    cancelAnimationFrame(ghostFrame);
+    ghostFrame = 0;
+    clearPlacementSnap();
     if (shapeGhost) shapeGhost = null;
   }
 
@@ -1084,8 +1211,62 @@
   }
   const stampTaps = createTapTracker();
   let stampPointer: number | null = null;
+  let stretchPreview = $state.raw<StretchPreview | null>(null);
+  const presentedShapes = $derived.by(() => {
+    if (!stretchPreview || stretchPreview.group.id !== selection.selectedGroup?.id) return selection.previewShapes;
+    const parts = new Map(stretchPreview.shapes.map(shape => [shape.id, shape]));
+    return selection.previewShapes.map(shape => parts.get(shape.id) ?? shape);
+  });
+  let groupPointer: { id: number; x: number; y: number; frame: number; moved: boolean; selected: boolean } | null = null;
+
+  function groupChildAt(event: PointerEvent) {
+    const hit = document.elementsFromPoint(event.clientX, event.clientY)
+      .map(element => element.closest<HTMLElement | SVGElement>(".active-page .shape-hit, .active-page .typst-block, .active-page .image-object"))
+      .find(Boolean);
+    return hit?.closest<HTMLElement | SVGElement>("[data-object-id]")?.dataset.objectId ??
+      hit?.querySelector<HTMLElement>("[data-object-id]")?.dataset.objectId ?? null;
+  }
+
+  function enterSelectedGroup(event?: PointerEvent) {
+    const group = selection.selectedGroup;
+    if (!group) return false;
+    const hit = event ? groupChildAt(event) : group.childIds[0];
+    const id = hit && group.childIds.includes(hit) ? hit : undefined;
+    if (!selection.enterGroup(id)) return false;
+    if (id) void tick().then(() => {
+      workspaceElement?.querySelector<SVGElement>(
+        `.active-page [data-object-id="${CSS.escape(id)}"] .shape-hit, .active-page .typst-block[data-object-id="${CSS.escape(id)}"] .preview`,
+      )?.focus({ preventScroll: true });
+    });
+    return true;
+  }
+
+  function previewGroupPointer(event: PointerEvent) {
+    if (!groupPointer) return;
+    const dx = event.clientX - groupPointer.x, dy = event.clientY - groupPointer.y;
+    if (Math.hypot(dx, dy) >= 4) groupPointer.moved = true;
+    if (!groupPointer.moved) return;
+    selection.previewMixedTransform(viewportToPage({ x: dx, y: dy }, {
+      pageOriginX: 0, pageOriginY: 0, zoom,
+    }), 1, { x: 0, y: 0 }, 0, { altKey: event.altKey });
+  }
 
   function surroundPointerDown(event: PointerEvent) {
+    // A failed save leaves the page read-only until Retry save or Reopen: a navigating finger
+    // still pans and pinches, every other press stops here. Wheel, scroll bars and zoom stay.
+    if (session.transactionFailed) {
+      if (event.pointerType === "touch" && !navigation.fingerDraws(event)) navigation.workspacePointerDown(event);
+      else event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.target instanceof Element && event.target.closest(".stretch-handles")) return;
+    selection.noteCanvasPointer(event);
+    if (groupPointer) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const pageId = shapeStamp ? stampPage(event.target) : null;
     if (pageId && (event.pointerType !== "mouse" || event.button === 0)) {
       stampTaps.down(event.pointerId, event.clientX, event.clientY, event.timeStamp, pageId);
@@ -1098,14 +1279,62 @@
         return;
       }
     } else if (shapeStamp && event.pointerType === "touch") stampTaps.cancel();
+    const role = pointerRole(event, tool, pointerMapping);
+    if (!shapeStamp && !selectedAddonTool && !session.pageInputLocked && event.button === 0 &&
+      event.target instanceof Element && event.target.closest(".active-page") &&
+      !event.target.closest(".mixed-selection, .control-hit, .helper-crop, .addon-tool-surface") &&
+      tool !== "shape" && tool !== "eraser" && tool !== "lasso" &&
+      role !== "lasso" && role !== "erase" && (role !== "ignore" || event.pointerType === "touch") &&
+      ((event.pointerType !== "pen" && !navigation.fingerDraws(event)) || keepsSelection(tool))) {
+      const group = selection.shapeGroupFor(groupChildAt(event));
+      if (group && group.id !== selection.enteredGroup?.id) {
+        event.preventDefault();
+        event.stopPropagation();
+        const selected = selection.selectedGroup?.id === group.id;
+        navigation.stopTouchInertia();
+        selection.selectGroup(group);
+        selection.beginMixedTransform();
+        (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+        groupPointer = { id: event.pointerId, x: event.clientX, y: event.clientY, frame: 0, moved: false, selected };
+        return;
+      }
+    }
     navigation.workspacePointerDown(event);
   }
 
+  /// An in-page editor that kept focus through a failed save still reads, selects and copies, but
+  /// takes no typing, cut, paste or drop until Retry save or Reopen.
+  const READING_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown",
+    "Tab", "Escape", "Shift", "Control", "Alt", "Meta"]);
+  function blockFailedSaveTyping(event: Event) {
+    if (!session.transactionFailed) return;
+    if (!(event.target instanceof Element) || !event.target.closest(".cm-editor, input, textarea, [contenteditable=true]")) return;
+    if (event instanceof KeyboardEvent && (READING_KEYS.has(event.key) ||
+      ((event.ctrlKey || event.metaKey) && !event.altKey && ["c", "a"].includes(event.key.toLowerCase())))) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  /// A click follows even a prevented press, so the page's own buttons (selection actions, page
+  /// arrows, cell controls) stop here too while a failed save is unresolved.
+  function blockFailedSaveClick(event: MouseEvent) {
+    if (!session.transactionFailed) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
   function surroundPointerMove(event: PointerEvent) {
+    if (event.target instanceof Element && event.target.closest(".stretch-handles")) return;
+    if (groupPointer?.id === event.pointerId) {
+      event.stopPropagation();
+      cancelAnimationFrame(groupPointer.frame);
+      groupPointer.frame = requestAnimationFrame(() => previewGroupPointer(event));
+      return;
+    }
     if (shapeStamp) {
       stampTaps.move(event.pointerId, event.clientX, event.clientY);
       if (!shapeDragging) {
-        if (stampItem && event.pointerType !== "touch" && stampPage(event.target)) showShapeGhost(stampItem, event.clientX, event.clientY);
+        if (stampItem && event.pointerType !== "touch" && stampPage(event.target)) showShapeGhost(stampItem, event.clientX, event.clientY, event.altKey);
         else hideShapeGhost();
       }
       if (stampPointer === event.pointerId) { event.stopPropagation(); return; }
@@ -1114,9 +1343,22 @@
   }
 
   function surroundPointerEnd(event: PointerEvent) {
+    if (event.target instanceof Element && event.target.closest(".stretch-handles")) return;
+    if (groupPointer?.id === event.pointerId) {
+      event.stopPropagation();
+      cancelAnimationFrame(groupPointer.frame);
+      const cancelled = event.type !== "pointerup";
+      if (!cancelled) previewGroupPointer(event);
+      const enter = !cancelled && !groupPointer.moved && groupPointer.selected;
+      groupPointer = null;
+      selection.endMixedTransform(cancelled);
+      if (enter) enterSelectedGroup(event);
+      return;
+    }
+    if (event.type !== "pointerup") hideShapeGhost();
     if (stampTaps.owns(event.pointerId)) {
       const tap = stampTaps.up(event.pointerId, event.clientX, event.clientY, event.timeStamp, event.type !== "pointerup");
-      if (tap && shapeStamp) void placePackShape(shapeStamp, tap, false);
+      if (tap && shapeStamp) void placePackShape(shapeStamp, { ...tap, x: event.clientX, y: event.clientY }, false, event.altKey);
     }
     if (stampPointer === event.pointerId) {
       stampPointer = null;
@@ -1129,15 +1371,18 @@
 
   function dragPackShape(drag: ShapeDrag) {
     if (drag.phase === "move") {
+      if (shapeDragCancelled) return;
       shapeDragging = true;
-      showShapeGhost(drag.row.item, drag.x, drag.y);
+      showShapeGhost(drag.row.item, drag.x, drag.y, drag.alt);
       return;
     }
     shapeDragging = false;
     hideShapeGhost();
-    if (drag.phase !== "drop") return;
+    const cancelled = shapeDragCancelled;
+    shapeDragCancelled = false;
+    if (cancelled || drag.phase !== "drop") return;
     const pageId = stampPage(document.elementFromPoint(drag.x, drag.y));
-    if (pageId) void placePackShape(drag.row.choice, { x: drag.x, y: drag.y, pageId }, true);
+    if (pageId) void placePackShape(drag.row.choice, { x: drag.x, y: drag.y, pageId }, true, drag.alt);
   }
   let addonReturn: HTMLElement | null = null;
   let workspaceElement: HTMLElement;
@@ -1208,7 +1453,7 @@
   let destroyed = false;
   const windowClose = createWindowCloseHandler({
     saveSettings: flushSettings,
-    saveNotebook: session.persist,
+    saveNotebook: session.persistForClose,
     rememberPage: async () => {
       if (session.notebookChosen && session.root) {
         await recordNotebookPage(session.root, session.activePageId).catch(() => {});
@@ -1216,6 +1461,8 @@
     },
     destroy: async () => { await getCurrentWindow().destroy(); },
     failed: error => { session.status = notice("workspace.theNotebookIsSafeButTheWindow", { value1: message(error) }); },
+    holdInput: session.holdPageInput,
+    unsaved: () => session.unsavedEdits,
   });
 
   onMount(() => {
@@ -1249,6 +1496,7 @@
     }
   });
   onDestroy(() => {
+    dismissPath();
     destroyed = true;
     clearTimeout(settingsSaveTimer);
     calculations.dispose();
@@ -1347,6 +1595,9 @@
   }
 
   function resetWorkspaceEditors() {
+    transcribing = null;
+    addonRun = null;
+    formRun = undefined;
     templateEditor.reset();
     sideEditorStyle = false;
     sideEditorOpen = false;
@@ -1418,7 +1669,7 @@
           title: $t("workspace.notebook"),
           entries: [
             { kind: "action", id: "reopen", label: $t("workspace.reopenNotebook"), icon: "M4 12a8 8 0 1 1 2.3 5.6M4 12V6M4 12h6", onSelect: session.reopen },
-            { kind: "action", id: "settings", label: $t("library.settings"), icon: "M4 8h8M17 8h3M4 16h3M12 16h8M14.5 5.8v4.4M9.5 13.8v4.4", hint: "Ctrl+,", onSelect: () => (settingsOpen = true) },
+            { kind: "action", id: "settings", label: $t("library.settings"), icon: "M4 8h8M17 8h3M4 16h3M12 16h8M14.5 5.8v4.4M9.5 13.8v4.4", hint: "Ctrl+,", onSelect: openSettingsFromMenu },
           ],
         },
       ];
@@ -1430,7 +1681,6 @@
         // the page count in the status bar; search, saving and closing live in the header, the
         // status bar and the tab.
         entries: [
-          ...($helper?.enabled ? [{ kind: "action" as const, id: "ask-ai", icon: "M5 5h14v10H10l-5 4Z", label: $t("helper.askAboutPage"), onSelect: $codexStatus?.available ? askAboutPage : explainAISetup }] : []),
           ...(entries("insert-form").length && !session.activeSnapshot?.page.calculation ? [{
             kind: "action" as const, id: "addon-insert", label: $t("addons.contributions.insertTitle"),
             icon: "M12 5v14M5 12h14",
@@ -1450,7 +1700,7 @@
       {
         entries: [
           { kind: "action", id: "style", label: $t("workspace.editSharedTypstStyle"), icon: "M5 4.5h14M12 4.5v15M8 19.5h8", onSelect: openSharedStyle },
-          { kind: "action", id: "settings", label: $t("library.settings"), hint: "Ctrl+,", icon: "M4 8h8M17 8h3M4 16h3M12 16h8M14.5 5.8v4.4M9.5 13.8v4.4", onSelect: () => (settingsOpen = true) },
+          { kind: "action", id: "settings", label: $t("library.settings"), hint: "Ctrl+,", icon: "M4 8h8M17 8h3M4 16h3M12 16h8M14.5 5.8v4.4M9.5 13.8v4.4", onSelect: openSettingsFromMenu },
         ],
       },
     ]);
@@ -1465,20 +1715,26 @@
    * still looks like itself on a machine that never had this build's library — the same rule a
    * stroke follows when it stores its resolved nib parameters instead of a pen name.
    */
-  function addPageGroups(): AddPageGroup[] {
+  function addPageGroups(editBackground = false): AddPageGroup[] {
     // Previews are drawn at the size the new page will be, so a swatch of A5 squared paper shows
     // the same 5mm cells at A5's proportions rather than A4's.
-    const geometry = addPageGeometry;
+    const geometry = editBackground ? session.activeGeometry : addPageGeometry;
     const template = (source: PageTemplate): AddPageSource => ({
       id: source.id,
       label: source.name,
       preview: templatePreviewSvg(source, geometry),
       onSelect: (position, count) =>
-        void session.addPage(position, { kind: "template", template: source }, geometry, count),
+        editBackground
+          ? void session.changeBackground({ kind: "template", template: source })
+          : void session.addPage(position, { kind: "template", template: source }, geometry, count),
     });
-    // The notebook's paper for new pages: what it was created with, then whatever was added last
-    // (Rust moves it on every add with a chosen paper). The panel opens on it.
-    const next = session.notebookManifest?.defaultPage ?? null;
+    // Preview the inherited paper; Rust resolves it again at commit time.
+    const current = session.activeBackground;
+    const color = (PAPER_TONES.find(tone => tone.id === addPageToneId) ?? PAPER_TONES[0]).backgroundColor;
+    const background = backgroundToneChanged ? recolorBackground(current, color) : current;
+    const base = inheritedPaper ?? session.notebookManifest?.defaultPage ?? null;
+    const next = editBackground ? { background, geometry } : base && addPageToneChanged
+      ? { ...base, background: recolorBackground(base.background, color) } : base;
     const nextUsable = next && next.background.kind !== "pdf" ? next : null;
     const paperPreview = (paper: PageDefaults) =>
       paper.background.kind === "template"
@@ -1527,18 +1783,18 @@
       },
       {
         id: "current",
-        title: $t("workspace.notebookPaper"),
+        title: $t(editBackground ? "workspace.currentBackground" : "workspace.inheritedBackground"),
         lane: "current",
         sources: [
           ...(nextUsable
             ? [
                 {
                   id: "next",
-                  label: $t("workspace.notebookPaper"),
+                  label: $t(editBackground ? "workspace.currentBackground" : "workspace.inheritedBackground"),
                   detail: `${paperName(nextUsable)}, ${describeGeometry(nextUsable.geometry, $t)}`,
                   preview: paperPreview(nextUsable),
                   onSelect: (position: PagePosition, count: number) =>
-                    void session.addPage(position, nextUsable.background, nextUsable.geometry, count),
+                    editBackground ? void session.changeBackground(nextUsable.background) : void session.addPage(position, addPageToneChanged ? nextUsable.background : null, nextUsable.geometry, count),
                 } satisfies AddPageSource,
               ]
             : []),
@@ -1601,6 +1857,7 @@
     // the tool that acted on it is.
     if (!keepsSelection(next)) {
       region = null;
+      selection.exitGroup();
       selection.lassoObjectIds = [];
       selection.updateInkSelection([]);
       selection.selectedTypstId = null;
@@ -1622,7 +1879,7 @@
    * pick changes the selection while the pen keeps its own settings.
    */
   const selectionStyle = $derived.by(() => {
-    const ink = selectedInk;
+    const ink = selection.selectedInk;
     const shape = selectedShapes;
     const widths = [...ink.map((stroke) => stroke.widthPt), ...shape.map(shape => shape.style.strokeWidthPt)];
     const colors = [...ink.map((stroke) => stroke.color.toLowerCase()), ...shape.map(shape => shape.style.strokeColor.toLowerCase())];
@@ -1959,6 +2216,8 @@
       opacity: 1,
       pattern: tool === "shape" ? settings.shapePattern : tool === "pen" ? inkPattern() : "solid",
       patternSpacing: tool === "shape" ? settings.shapePatternSpacing : inkPatternSpacing(),
+      ...(tool === "shape" && settings.shapeKind === "line" && settings.shapeEndCap !== "none"
+        ? { endCap: settings.shapeEndCap } : {}),
     };
   }
 
@@ -1996,7 +2255,130 @@
     const polylines = transcriptionLines();
     const bounds = polylineBounds(polylines);
     if (!bounds) return;
-    transcribing = { pageId: session.activePageId, polylines, bounds };
+    transcribing = { root: session.root, pageId: session.activePageId, polylines, bounds };
+  }
+
+  let pathRequest = $state<{ id: string; pageId: string; objectId: string; root: string } | null>(null);
+  let pathReview = $state<AddonReview | null>(null);
+  let pathUndo = $state<{ root: string; pageId: string; revision: number; addon: string } | null>(null);
+  let pathAccepting = $state(false);
+  const pathObject = $derived(
+    session.activeSnapshot?.page.objects.find((object) => object.id === selectedShape?.id)
+  );
+  const pathChoices = $derived.by(() => {
+    if (!tauriAvailable || !pathObject || pathObject.type !== "shape" || selection.lassoObjectIds.length ||
+      selection.selectedStrokeIds.length || selection.selectedImageId || selection.selectedTypstId ||
+      !(pathObject.geometry.kind === "line" || pathObject.geometry.kind === "spline" && !pathObject.geometry.closed)) return [];
+    const owners = Object.keys(pathObject.addonData ?? {});
+    const capped = [pathObject.style.startCap, pathObject.style.endCap].some((cap) => cap && cap !== "none");
+    return contributions.filter((addon) => addon.enabled && (owners.length ? owners.includes(addon.addonId) : capped))
+      .flatMap((addon) => addon.commands.flatMap((command) => {
+        if (command.surface !== "own-object" || !command.pathEdit) return [];
+        const field = addon.settings.find((field) => field.id === command.pathEdit?.choice);
+        return field?.type === "choice" ? [{ addon, command, field }] : [];
+      }));
+  });
+  const endpointEdit = $derived.by(() => {
+    if (pathChoices.length !== 1 || !pathObject || pathRequest || pathReview) return undefined;
+    const choice = pathChoices[0];
+    const { addon } = choice;
+    const objectId = pathObject.id;
+    const revision = session.activeSnapshot?.page.revision;
+    return {
+      name: contributionText(addon, "name", $locale),
+      owned: Boolean(pathObject.addonData?.[addon.addonId]),
+      ports: addonPorts(session.activeSnapshot?.page.objects ?? [], objectId),
+      pointAt: navigation.pagePointAt,
+      apply: (edit: PathEdit) => {
+        if (revision !== session.activeSnapshot?.page.revision || !pathChoices.some((current) =>
+          current.addon.addonId === choice.addon.addonId && current.command.id === choice.command.id)) {
+          pathFailed(contributionText(addon, "name", $locale), "addon-stale-page");
+          return;
+        }
+        void runPathEdit(choice, objectId, edit);
+      },
+    };
+  });
+  const pathPreviewShapes = $derived(presentedShapes.map((shape) => {
+    const replacement = pathReview?.items[0]?.object;
+    return replacement?.type === "shape" && replacement.id === shape.id ? { ...shape, ...replacement } : shape;
+  }));
+
+  function dismissPath() {
+    if (pathRequest) void cancelAddonCommand(pathRequest.id).catch(() => {});
+    pathRequest = null;
+    if (pathReview) void dismissAddonProposal(pathReview.id).catch(() => {});
+    pathReview = null;
+  }
+
+  $effect(() => {
+    if (pathRequest && (pathRequest.root !== session.root || pathRequest.pageId !== session.activePageId ||
+        pathRequest.objectId !== selection.selectedShapeId)) dismissPath();
+  });
+
+  function pathFailed(addon: string, error: unknown) {
+    const field = (key: string) => typeof error === "object" && error && key in error
+      ? String((error as Record<string, unknown>)[key]) : undefined;
+    const problem = errorReason(error);
+    if (problem === "addon-needs-update") window.dispatchEvent(new Event(ADDON_AVAILABILITY_CHANGED));
+    const code = field("code");
+    const reason = problem === "addon-needs-update" ? "addons.pathNeedsUpdate"
+      : problem === "addon-stale-page" || problem === "proposal_changed" || code === "proposal_stale" ||
+        code === "revision_conflict" || problem.startsWith("proposal dependencies changed") ||
+        problem.startsWith("revision conflict") ? "addons.pathStale"
+      : problem === "addon-timeout" ? "addons.pathTimeout"
+      : problem === "Legacy connector upgrade requires review" ? "addons.pathLegacyReview"
+      : problem === "addon-does-not-fit" || problem === "The connector does not fit the page" ||
+        problem === "The connector caps do not fit the page" ? "addons.pathDoesNotFit" : "addons.pathRejected";
+    session.status = notice("addons.pathFailed", { addon, reason: notice(reason) });
+  }
+
+  function pathApplied(addon: string) {
+    if (!session.root || !session.activeSnapshot) return;
+    pathUndo = { root: session.root, pageId: session.activePageId, revision: session.activeSnapshot.page.revision, addon };
+    session.status = notice("addons.objectActionApplied", { label: addon });
+  }
+
+  async function runPathEdit(choice: (typeof pathChoices)[number], objectId: string, edit: PathEdit) {
+    if (pathRequest || !session.root || !choice) return;
+    const { addon, command } = choice;
+    const name = contributionText(addon, "name", $locale);
+    const id = crypto.randomUUID();
+    pathRequest = { id, objectId, pageId: session.activePageId, root: session.root };
+    const current = () => pathRequest?.id === id;
+    try {
+      const result = await session.runAddonPathEdit(addon.addonId,
+        { kind: "pathEdit", id: command.id, objectId, edit }, id, current);
+      if (!current()) {
+        if (result && "review" in result) await dismissAddonProposal(result.review.id);
+        return;
+      }
+      if (!result) return;
+      if ("review" in result) {
+        if (result.direct && await session.insertAddonProposal(result.review, true)) pathApplied(name);
+        else if (current()) pathReview = result.review;
+        else await dismissAddonProposal(result.review.id);
+      } else pathApplied(name);
+    } catch (error) {
+      if (current()) pathFailed(name, error);
+    } finally {
+      if (current() && !pathReview) pathRequest = null;
+    }
+  }
+
+  async function acceptPath() {
+    const review = pathReview;
+    if (!review || pathAccepting) return;
+    const addon = addonText(review.addon, $locale);
+    pathAccepting = true;
+    try {
+      if (await session.insertAddonProposal(review, false)) pathApplied(addon);
+    } catch (error) {
+      pathFailed(addon, error);
+    } finally {
+      pathAccepting = false;
+      dismissPath();
+    }
   }
 
   /** Ink-only selections on a canvas page; lassoed objects are never sent to an addon. */
@@ -2010,42 +2392,53 @@
     const owners = new Set(session.activeSnapshot?.page.objects
       .filter((object) => selected.has(object.id))
       .flatMap((object) => Object.keys(object.addonData ?? {})));
-    if (owners.size) return [...contributions.filter((addon) => addon.enabled && owners.has(addon.addonId))
-      .flatMap((addon) => addon.commands.filter((command) => command.surface === "own-object").map((command) => {
+    const routing = pathChoices.flatMap((choice) => choice.field.choices.map((option) => {
+      const addon = contributionText(choice.addon, "name", $locale);
+      const label = contributionText(choice.addon, option.label, $locale);
+      return { id: `${choice.addon.addonId}-${choice.command.id}-${option.value}`,
+        label: $t("addons.pathChoice", { addon, choice: label }), icon: option.icon?.paths.join(" "),
+        onSelect: () => pathObject && void runPathEdit(choice, pathObject.id, { kind: "choice", value: option.value }) };
+    }));
+    if (owners.size || routing.length) return [...routing, ...contributions.filter((addon) => addon.enabled && owners.has(addon.addonId))
+      .flatMap((addon) => addon.commands.filter((command) => command.surface === "own-object" && !command.pathEdit).map((command) => {
         const label = contributionText(addon, command.label, $locale);
         return { id: `${addon.addonId}-${command.id}`, label,
           onSelect: () => void session.applyAddonObjectAction(addon.addonId,
             { kind: "command", id: command.id, selected: ids }, label) };
-      })), ...[...owners].map((addon) => ({
-      id: `detach-${addon}`,
-      label: $t("addons.detach", { addon }),
-      onSelect: () => void session.detachAddon(addon, ids),
-    }))];
+      })), ...[...owners].map((addon) => {
+      const contribution = contributions.find((item) => item.addonId === addon);
+      const name = contribution ? contributionText(contribution, "name", $locale)
+        : addon === "connectors" ? $t("addons.connectors.label") : addon;
+      return {
+        id: `detach-${addon}`,
+        label: $t("addons.detach", { addon: name }),
+        onSelect: () => void session.detachAddon(addon, ids, name),
+      };
+    })];
     if (!selection.selectedStrokeIds.length || ids.length) return [];
     return addonCommands.map(command => ({
       id: `${command.addonId}-${command.command}`,
       label: addonText(command.label, $locale),
       onSelect: () => {
         transcribing = null;
-        addonRun = { key: ++addonRuns, pageId: session.activePageId, strokeIds: [...selection.selectedStrokeIds], command };
+        addonRun = { key: ++addonRuns, root: session.root, pageId: session.activePageId, strokeIds: [...selection.selectedStrokeIds], command };
       },
     }));
   }
 
   $effect(() => {
-    if (addonRun && addonRun.pageId !== session.activePageId) addonRun = null;
+    if (addonRun && !session.isReviewOnActivePage(addonRun)) addonRun = null;
   });
 
   function insertTranscription(source: string, label: UiText) {
     const review = transcribing;
     transcribing = null;
-    // The block belongs next to its ink. If the writer has moved to another page, nothing lands.
-    if (!review || review.pageId !== session.activePageId) return;
-    session.addTranscribedBlock(source, transcriptionPlacement(review.bounds, session.activeGeometry), label);
+    if (!review) return;
+    session.addTranscribedBlock(source, transcriptionPlacement(review.bounds, session.activeGeometry), label, review);
   }
 
   $effect(() => {
-    if (transcribing && transcribing.pageId !== session.activePageId) transcribing = null;
+    if (transcribing && !session.isReviewOnActivePage(transcribing)) transcribing = null;
   });
 
   function historyShortcut(event: KeyboardEvent) {
@@ -2056,6 +2449,12 @@
       event.preventDefault();
       return;
     }
+    if (event.key === "Escape" && shapeDragging) {
+      event.preventDefault();
+      shapeDragCancelled = true;
+      hideShapeGhost();
+      return;
+    }
     if (event.key === "Escape" && shapeStamp) {
       event.preventDefault();
       shapeStamp = nextStamp(shapeStamp, { type: "escape" });
@@ -2063,7 +2462,9 @@
       return;
     }
     // Every shortcut below edits, navigates or replaces the page; none may race a replacing reply.
-    if (session.pageInputLocked) return;
+    if (session.pageReplacing) return;
+    // After a failed save only reading shortcuts stay: tabs, zoom, settings, search and copy.
+    const readOnly = session.transactionFailed;
     if (event.ctrlKey || event.metaKey) {
       if (event.key === "Tab") {
         const next = cycledTab(session.openTabs, session.root, event.shiftKey ? -1 : 1);
@@ -2095,6 +2496,20 @@
         return;
       }
     }
+    if (readOnly) {
+      const key = event.key.toLowerCase();
+      const inText = event.target instanceof Element &&
+        event.target.closest(".cm-editor, input, textarea, select, [contenteditable=true]");
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || inText) return;
+      if (key === "f") {
+        event.preventDefault();
+        searchOpen = true;
+      } else if (key === "c" && selection.hasCopyableSelection()) {
+        event.preventDefault();
+        void selection.copySelection();
+      }
+      return;
+    }
     // Deliberately above the text-editing guard: promoting an in-canvas edit to the full-height
     // source view has to work while the caret is inside the editor, which is exactly when the
     // ten-line cap starts to bite.
@@ -2110,9 +2525,18 @@
     }
     const editingText =
       event.target instanceof Element &&
-      event.target.closest(".cm-editor, input, textarea, [contenteditable=true]");
+      event.target.closest(".cm-editor, input, textarea, select, [contenteditable=true]");
     if (editingText) return;
     if (event.key === "Escape") {
+      if (groupPointer) {
+        cancelAnimationFrame(groupPointer.frame);
+        groupPointer = null;
+        selection.endMixedTransform(true);
+      }
+      if (selection.exitGroup(true)) {
+        event.preventDefault();
+        return;
+      }
       region = null;
       selection.lassoObjectIds = [];
       selection.updateInkSelection([]);
@@ -2152,6 +2576,10 @@
       return;
     }
     if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === "Enter" && enterSelectedGroup()) {
+        event.preventDefault();
+        return;
+      }
       if (event.key === "Enter" && selection.selectedShapeId) {
         event.preventDefault();
         selection.editingShapeId = selection.editingShapeId === selection.selectedShapeId ? null : selection.selectedShapeId;
@@ -2191,15 +2619,15 @@
       return;
     }
     if (!(event.ctrlKey || event.metaKey)) return;
-    if (event.key.toLowerCase() === "z" && event.shiftKey && session.canRedo) {
+    // Decide the direction from the keys first: Ctrl+Shift+Z with nothing to redo does nothing.
+    const key = event.key.toLowerCase();
+    const redo = key === "y" || (key === "z" && event.shiftKey);
+    if (redo && session.canRedo) {
       event.preventDefault();
       session.redo();
-    } else if (event.key.toLowerCase() === "z" && session.canUndo) {
+    } else if (key === "z" && !event.shiftKey && session.canUndo) {
       event.preventDefault();
       session.undo();
-    } else if (event.key.toLowerCase() === "y" && session.canRedo) {
-      event.preventDefault();
-      session.redo();
     }
   }
 
@@ -2331,6 +2759,8 @@
 
 </script>
 
+<HandoffSheet current={session.root} currentTitle={session.notebookManifest?.title ?? ""} onInsert={insertHandoff} />
+
 {#snippet typstSizeControls()}
   {#if sideEditorBlockId}
     {@const block = session.typstBlocks.find(candidate => candidate.id === sideEditorBlockId)}
@@ -2344,8 +2774,27 @@
 {/snippet}
 
 <main bind:this={workspaceElement} inert={addonsOpen} tabindex="-1" class="workspace-app" class:ai-open={aiPanelOpen} onpointerdowncapture={event => {
+    if (event.target instanceof Element && event.target.closest(".stretch-handles")) return;
     if (event.target instanceof Element && event.target.closest(".active-page") && !event.target.closest(".helper-crop, .selection-actions") && tool !== "lasso") region = null;
+    if (groupPointer) return;
+    const group = selection.enteredGroup ?? selection.selectedGroup;
+    if (group && event.target instanceof Element && event.target.closest(".page-frame")) {
+      const part = event.target.closest<HTMLElement | SVGElement>("[data-object-id]")?.dataset.objectId ?? groupChildAt(event);
+      if (part && group.childIds.includes(part)) return;
+      if (selection.enteredGroup) selection.exitGroup();
+    }
     selection.closeObjectSelection(event);
+  }} onkeydowncapture={event => {
+    if (event.key === "Escape" && (pathRequest || pathReview) && !pathAccepting) {
+      dismissPath();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "Escape" && event.target instanceof Element && event.target.closest(".shape-object") && selection.exitGroup(true)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
   }} onfocusout={() => session.scheduleFocus()} onwheel={navigation.wheelZoom}>
 <HelperWorkspace pages={helperPages} {session} bind:activityOpen bind:panelOpen={aiPanelOpen} bind:waiting={aiWaiting} hasConversation={Boolean(codexSelection && $codexStatus)} available={tauriAvailable} onError={helperError}>
 {#snippet conversation(review)}
@@ -2424,12 +2873,30 @@
         </button>
       {/if}
       {#if session.pageOpen}
+        {#if session.activeBackground.kind !== "pdf" && !session.activeCalculation}
+          <button bind:this={backgroundTrigger} class="icon-button" class:active={backgroundOpen} type="button" aria-label={$t("workspace.pageBackground")} aria-expanded={backgroundOpen} title={$t("workspace.pageBackground")} disabled={session.busy} onclick={toggleBackground}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3.5" width="14" height="17" rx="2" /><path class="paper-dots" d="M9 8.5h.01M12 8.5h.01M15 8.5h.01M9 12h.01M12 12h.01M15 12h.01M9 15.5h.01M12 15.5h.01M15 15.5h.01" /></svg>
+          </button>
+          {#if backgroundOpen}
+            {#key session.activePageId}<AddPageMenu editBackground trigger={backgroundTrigger}
+              where="after" groups={addPageGroups(true).filter(group => group.lane !== "import")}
+              tones={paperTones($t)} toneId={addPageToneId}
+              sizes={pageSizes($t)} sizeId={addPageSizeId} orientation={addPageOrientation}
+              previewAspect={session.activeGeometry.widthPt / session.activeGeometry.heightPt}
+              geometry={session.activeGeometry} currentPageId={session.activePageId}
+              pageNumber={session.pageNumber} pageCount={session.pageCount} canPlaceRelative={false}
+              onWhereChange={() => {}} onSizeChange={() => {}} onOrientationChange={() => {}}
+              onToneChange={next => { addPageToneId = next; backgroundToneChanged = true; }} onClose={closeBackground}
+            />{/key}
+          {/if}
+        {/if}
         <div class="add-page-anchor">
           <button bind:this={addPageTrigger} class="icon-button" class:active={addPageOpen} type="button" aria-label={$t("workspace.addPage")} aria-expanded={addPageOpen} title={$t("workspace.addPage")} disabled={session.busy} onclick={() => (addPageOpen = !addPageOpen)}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h6"></path><path d="M18 9.5v9"></path><path d="M13.5 14h9"></path></svg>
           </button>
           {#if addPageOpen}
             <AddPageMenu
+              trigger={addPageTrigger}
               where={addPageWhere}
               groups={addPageGroups()}
               tones={paperTones($t)}
@@ -2444,7 +2911,7 @@
               geometry={addPageGeometry}
               canPlaceRelative={session.pageCount > 0 && Boolean(session.activePageId)}
               onWhereChange={(next) => (addPageWhere = next)}
-              onToneChange={(next) => (addPageToneId = next)}
+              onToneChange={(next) => { addPageToneId = next; addPageToneChanged = true; }}
               onSizeChange={(next) => (addPageSizeId = next)}
               onOrientationChange={(next) => (addPageOrientation = next)}
               onClose={() => (addPageOpen = false)}
@@ -2459,13 +2926,13 @@
       <button class="icon-button" class:active={sideEditorOpen} type="button" aria-label={$t("workspace.pageTextAndTypstSourceView")} aria-pressed={sideEditorOpen} title={$t("workspace.editorViewCtrlShiftE")} onclick={toggleSideEditor}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"></rect><path d="M10 4.5v15"></path></svg>
       </button>
-      {#if settings.aiHelper.enabled && $helper?.enabled}
-        <!-- The AI panel's one way in and back: a toggle beside the other panel toggles, shown only when
-             the helper is really running (the same test the panel uses), with a dot while a
+      {#if settings.aiHelper.enabled}
+        <!-- The AI panel's one way in and back: a toggle beside the other panel toggles, shown while AI
+             helpers are on. If the helper is not running, a click says why. A dot shows while a
              conversation or an unreviewed proposal waits behind it. -->
         <button class="icon-button ai-toggle" class:active={aiPanelOpen} type="button" data-preserve-selection
           aria-label={aiWaiting && !aiPanelOpen ? $t("codex.panelWaiting") : $t("codex.panelTitle")}
-          aria-pressed={aiPanelOpen} title={$t("codex.panelTitle")} onclick={() => (aiPanelOpen = !aiPanelOpen)}>
+          aria-pressed={aiPanelOpen} title={$t("codex.panelTitle")} onclick={toggleAiPanel}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H10l-5 4Z"></path></svg>
           {#if aiWaiting && !aiPanelOpen}<span class="waiting-dot" aria-hidden="true"></span>{/if}
         </button>
@@ -2482,14 +2949,17 @@
       title={session.pageOpen ? $t("workspace.pageOf2", { "pageNumber": session.pageNumber, "pageCount": session.pageCount }) : $t("workspace.notebook")}
       subtitle={session.root ? session.notebookTitle : $t("workspace.opening")}
       sections={menuSections()}
+      trigger={moreTrigger}
       onClose={() => (moreOpen = false)}
     />
   {/if}
 
   <PythonInstall workspace={calculations} />
   {#if session.pageOpen}
-    <div class="workspace-split" class:panel-right={settings.sideEditorDock === "right"} inert={session.pageInputLocked}>
+    <div class="workspace-split" class:panel-right={settings.sideEditorDock === "right"} inert={session.pageReplacing}>
     {#if sideEditorOpen}
+      <!-- Typst source is locked with every other edit while a failed save is unresolved. -->
+      <div class="side-editor-lock" inert={session.pageInputLocked}>
       {#snippet calculationEditor()}
         {#if calculations.selected?.pageId === session.activePageId}
           <div use:mountCalculationEditor></div>
@@ -2546,18 +3016,29 @@
         onPageTextLineWrapChange={(pageTextLineWrap) =>
           changeSettings({ ...settings, pageTextLineWrap })}
       />
+      </div>
     {/if}
     <section
       class="workspace-surround"
       bind:this={workspace}
       aria-label={$t("workspace.fixedPageWorkspace")}
       onpointerdowncapture={surroundPointerDown}
-      oncontextmenu={selection.canvasContextMenu}
+      oncontextmenu={event => { if (session.transactionFailed) event.preventDefault(); else selection.canvasContextMenu(event); }}
+      onkeydowncapture={blockFailedSaveTyping}
+      onbeforeinputcapture={blockFailedSaveTyping}
+      oncutcapture={blockFailedSaveTyping}
+      onpastecapture={blockFailedSaveTyping}
+      ondropcapture={blockFailedSaveTyping}
+      onclickcapture={blockFailedSaveClick}
+      ondblclickcapture={blockFailedSaveClick}
       onpointermovecapture={surroundPointerMove}
       onpointerupcapture={surroundPointerEnd}
       onpointercancelcapture={surroundPointerEnd}
       onpointerleave={() => { if (!shapeDragging) hideShapeGhost(); }}
-      onlostpointercapture={navigation.releasePagePointer}
+      onlostpointercapture={event => {
+        if (groupPointer?.id === event.pointerId) surroundPointerEnd(event);
+        navigation.releasePagePointer(event);
+      }}
     >
       <div class="page-scroll-content" bind:this={pageViewport} onscroll={() => { session.lastScrollAt = performance.now(); selection.scheduleSelectionToolbar(); session.scheduleFocus(session.FOCUS_SETTLE_MS); }}>
         <div
@@ -2615,13 +3096,15 @@
                     activate={() => session.activatePage(entry.id)} openSide={() => void openSideEditor()} />
                 {:else if active || entry.snapshot}
                   <PageSurface
+                    pageId={entry.id}
                     zooming={navigation.zooming}
                     blocks={active ? activeBlockViews : blockViewsFromSnapshot(entry.snapshot!)}
                     pageTypst={active
                       ? activePageTypstView
                       : pageTypstViewFromSnapshot(entry.snapshot!)}
                     images={active ? activeImageViews : imageViewsFromSnapshot(entry.snapshot!, session.assetUrls(entry.id))}
-                    shapes={active ? session.shapes : shapeViewsFromSnapshot(entry.snapshot!)}
+                    shapes={active ? pathPreviewShapes : shapeViewsFromSnapshot(entry.snapshot!)}
+                    shapeEndpointEdit={active ? endpointEdit : undefined}
                     results={active ? activeResults : (session.neighborResults[entry.id] ?? {})}
                     strokes={active ? session.strokes : session.neighborStrokesFor(entry)}
                     newStrokeZIndex={newInkZIndex(
@@ -2677,14 +3160,26 @@
                     selectedImageId={active ? selection.selectedImageId : null}
                     selectedShapeId={active ? selection.selectedShapeId : null}
                     shapesGrabbable={tool !== "eraser"}
+                    moveSnap={active ? selection.moveSnap : undefined}
+                    dimmedGroupChildIds={active && selection.enteredGroup
+                      ? selection.enteredGroup.childIds.filter(id => id !== selection.selectedShapeId && id !== selection.selectedTypstId)
+                      : []}
                     editingShapeId={active ? selection.editingShapeId : null}
                     onCompile={(id, request) =>
                       active
                         ? compileTypst(id, request)
                         : session.compileNeighborTypst(entry.id, id, request)}
                     onSourceChange={(id, source) => session.updateTypstSource(id, source)}
-                    onTransform={(id, transform) => session.updateTypstTransform(id, transform)}
+                    onTransform={(id, transform) => {
+                      const group = selection.shapeGroupFor(id);
+                      if (!group || group.id === selection.enteredGroup?.id) session.updateTypstTransform(id, transform);
+                    }}
                     onSelectBlock={(id) => {
+                      const group = selection.shapeGroupFor(id);
+                      if (group && group.id !== selection.enteredGroup?.id) {
+                        selection.selectGroup(group);
+                        return;
+                      }
                       selection.selectedTypstId = id;
                       selection.selectedImageId = null;
                       selection.selectedShapeId = null;
@@ -2699,17 +3194,20 @@
                     }}
                     onMoveImage={(id, position) => session.changeImage(id, position)}
                     onScaleImage={(id, scale) => session.changeImage(id, { scale })}
-                    onSelectShape={(id) => {
-                      selection.selectedShapeId = id;
-                      selection.selectedImageId = null;
-                      selection.selectedTypstId = null;
-                      selection.updateInkSelection([]);
-                    }}
-                    onChangeShape={active ? session.changeShape : undefined}
+                    onSelectShape={selection.selectShape}
+                    onShapeGhost={active ? selection.previewShapeGhost : undefined}
+                    onChangeShape={active ? (shape, commit) => {
+                      const group = selection.shapeGroupFor(shape.id);
+                      if (!group || group.id === selection.enteredGroup?.id) session.changeShape(shape, commit);
+                    } : undefined}
                     onEditShape={(id, editing) => {
-                      selection.selectedShapeId = id;
+                      selection.selectShape(id);
+                      if (selection.selectedGroup) {
+                        enterSelectedGroup();
+                        return;
+                      }
                       selection.editingShapeId = editing ? id : null;
-                      session.status = editing ? $t("workspace.editingShapeAnchorPoints") : $t("workspace.shapeSelected");
+                      session.status = notice(editing ? "workspace.editingShapeAnchorPoints" : "workspace.shapeSelected");
                     }}
                     onStrokeFinalized={(stroke) =>
                       active
@@ -2752,9 +3250,28 @@
                     <HelperCrop crop={aiPanelOpen && codexSelection ? codexSelection.share.cropPt : region!} page={session.activeGeometry} {zoom} editable={aiPanelOpen}
                       onCommit={crop => { if (codexSelection) codexSelection = {...codexSelection, share: {...codexSelection.share, cropPt:crop}}; if(region) region=crop; cropVersion++; }} />
                   {/if}
+                  {#if active && selection.wasmMarks.length}
+                    <WasmGhost marks={selection.wasmMarks} owner={selection.wasmOwner} />
+                  {/if}
                   {#if active && selection.mixedSelectionBounds}
                     <MixedSelection bounds={selection.mixedSelectionBounds} {zoom}
-                      onStart={selection.beginMixedTransform} onPreview={selection.previewMixedTransform} onEnd={selection.endMixedTransform} />
+                      onStart={selection.beginMixedTransform} onPreview={selection.previewMixedTransform} onEnd={selection.endMixedTransform}
+                      onEnter={selection.selectedGroup ? enterSelectedGroup : undefined} />
+                  {/if}
+                  {#if active && placementGuides.length}
+                    <SnapGuides guides={placementGuides} {zoom} />
+                  {/if}
+                  {#if active && selection.snapGuides.length}
+                    <SnapGuides guides={selection.snapGuides} {zoom} />
+                  {/if}
+                  {#if active && keepsSelection(tool) && !shapeStamp && !selectedAddonTool && selection.selectedGroup?.stretch && session.activeSnapshot}
+                    {@const group = selection.previewGroup ?? selection.selectedGroup}
+                    {@const page = session.activeSnapshot.page}
+                    {#key `${session.root}/${page.id}/${group.id}`}
+                      <StretchHandles {group} {zoom} shapes={selection.previewShapes} pageId={page.id} revision={page.revision}
+                        disabled={Boolean(selection.mixedStrokePreview)}
+                        onPreview={value => stretchPreview = value} onCommit={session.stretchGroup} />
+                    {/key}
                   {/if}
                 {:else}
                   <span class="page-loading">{$t("workspace.loadingPage")}</span>
@@ -2915,6 +3432,8 @@
               onMinimumLineLengthChange={(heldLineMinimumPt) => changeSettings({ ...settings, heldLineMinimumPt })}
               strokeColor={currentShapeStyle().strokeColor}
               strokeWidthPt={currentShapeStyle().strokeWidthPt}
+              endCap={settings.shapeEndCap}
+              onEndCapChange={(shapeEndCap) => changeSettings({ ...settings, shapeEndCap })}
               pattern={settings.shapePattern}
               onPatternChange={(shapePattern) => changeSettings({ ...settings, shapePattern })}
               spacing={settings.shapePatternSpacing}
@@ -3001,7 +3520,7 @@
               eraserSize={settings.eraserSize}
               pattern={addonSlot?.style.pattern ?? (restyling ? selectionStyle.pattern : inkPattern())}
               patternOf={!addonSlot && (tool === "pen" || restyling) ? (width) => patternForWidth(settings.penWidthPatterns, width) : undefined}
-              tag={restyling ? $t("workspace.selection") : undefined}
+              forSelection={restyling}
               matchPattern={restyling}
               expandedEditor={paletteEditor?.adding ? null : paletteEditor?.kind ?? null}
               addingColor={paletteEditor?.kind === "color" && paletteEditor.adding}
@@ -3041,11 +3560,17 @@
               onDelete={selection.fromContext(() => selection.deleteSelection())}
               onTranscribe={canTranscribe() ? selection.fromContext(openTranscription) : undefined}
               addonCommands={selectionAddonCommands().map(command => ({ ...command, onSelect: selection.fromContext(command.onSelect) }))}
+              align={selection.lassoObjectIds.length && selection.alignCount >= 2 ? {
+                count: selection.alignCount,
+                onAlign: (mode) => selection.fromContext(() => selection.alignSelection(mode))(),
+                onDistribute: (axis) => selection.fromContext(() => selection.distributeSelection(axis))(),
+              } : undefined}
             />
           {:else if selection.selectedImageId || selection.selectedTypstId || selection.selectedShapeId}
             <SelectionActions
               bind:element={selection.contextBarElement}
               subject={selection.selectedImageId ? "image" : selection.selectedShapeId ? "shape" : "Typst block"}
+              shapeCaps={selectedShapeCaps}
               left={selection.contextBarPosition.left}
               top={selection.contextBarPosition.top}
               ready={selection.contextBarPosition.ready}
@@ -3092,8 +3617,8 @@
           canMoveBack={selection.canMoveInkVisual(-1)}
           canMoveForward={selection.canMoveInkVisual(1)}
           onMove={selection.changeInkVisualOrder}
-          grouped={selection.groupedStrokeIds.length > 0}
-          onGroup={selection.lassoObjectIds.length ? undefined : selection.groupedStrokeIds.length > 0
+          grouped={Boolean(selection.selectedGroup) || selection.groupedStrokeIds.length > 0}
+          onGroup={selection.selectedGroup ? selection.ungroupShapes : selection.lassoObjectIds.length ? undefined : selection.groupedStrokeIds.length > 0
             ? selection.ungroupInk
             : selection.selectedTypstId
               ? selection.groupSelectedInk
@@ -3101,6 +3626,9 @@
           onConvert={!selection.lassoObjectIds.length && selection.selectedStrokeIds.length === 1 ? session.convertSelectedInkToShape : undefined}
           onTranscribe={canTranscribe() ? openTranscription : undefined}
           addonCommands={selectionAddonCommands()}
+          align={selection.lassoObjectIds.length && selection.alignCount >= 2 ? {
+            count: selection.alignCount, onAlign: selection.alignSelection, onDistribute: selection.distributeSelection,
+          } : undefined}
           onShare={shareAction}
           onAI={settings.aiHelper.enabled ? codexAction ?? explainAISetup : undefined}
           onCopy={() => void selection.copySelection()}
@@ -3111,6 +3639,7 @@
         <SelectionActions
           bind:element={selection.selectionToolbarElement}
           subject={selection.selectedImageId ? "image" : selection.selectedShapeId ? "shape" : "Typst block"}
+          shapeCaps={selectedShapeCaps}
           left={selection.selectionToolbarPosition.left}
           top={selection.selectionToolbarPosition.top}
           ready={selection.selectionToolbarPosition.ready}
@@ -3145,11 +3674,26 @@
     </section>
   {/if}
 
+  {#if pathReview}
+    <div class="path-review" role="group" aria-label={$t("addons.pathReview", { addon: addonText(pathReview.addon, $locale) })}>
+      <span>{$t("addons.pathReview", { addon: addonText(pathReview.addon, $locale) })}
+        {$t(pathReview.kind === "pathStart" ? "addons.pathStart" : pathReview.kind === "pathEnd" ? "addons.pathEnd" : "addons.pathBoth")}</span>
+      <button type="button" disabled={pathAccepting} onclick={() => void acceptPath()}>{$t("addons.pathAccept")}</button>
+      <button type="button" disabled={pathAccepting} onclick={dismissPath}>{$t("addons.pathDismiss")}</button>
+    </div>
+  {:else if pathUndo && pathUndo.root === session.root && pathUndo.pageId === session.activePageId &&
+    pathUndo.revision === session.activeSnapshot?.page.revision && session.canUndo}
+    <div class="path-review" role="status">
+      <span>{$t("addons.objectActionApplied", { label: pathUndo.addon })}</span>
+      <button type="button" disabled={session.pendingTransactions > 0} onclick={() => { pathUndo = null; void session.undo(); }}>{$t("addons.pathUndo")}</button>
+    </div>
+  {/if}
   <WorkspaceStatus toolLabel={currentToolLabel()} toolDetail={currentToolDetail()} status={session.status} transactionFailed={session.transactionFailed}
     pageNumber={session.activePageNumber()} pageCount={session.notebookManifest?.pages.length ?? 1} {zoom}
     {saveNeedsAttention} {savePending} onZoom={navigation.changeZoom}
     {overviewOpen} overviewId={OVERVIEW_ID} onToggleOverview={() => void toggleOverview()}
-    onSave={() => void session.persist()} />
+    onSave={() => void session.persist()}
+    canRetrySave={session.canRetrySave} onRetrySave={() => void session.retrySave()} />
 
   {#if searchOpen}
     <SearchOverlay
@@ -3170,11 +3714,11 @@
       onCancel={() => (session.conflictDetail = null)}
     />
   {/if}
-  {#if transcribing}
+  {#if transcribing && session.isReviewOnActivePage(transcribing)}
     <TranscriptionPanel
       polylines={transcribing.polylines}
       bounds={transcribing.bounds}
-      context={{ root: session.root, page: { widthPt: session.activeGeometry.widthPt, heightPt: session.activeGeometry.heightPt } }}
+      context={{ root: transcribing.root, page: { widthPt: session.activeGeometry.widthPt, heightPt: session.activeGeometry.heightPt } }}
       recognizers={recognition?.recognizers ?? []}
       math={recognition?.math ?? null}
       mathAddon={recognition?.mathAddon ?? null}
@@ -3182,17 +3726,18 @@
       onClose={() => (transcribing = null)}
     />
   {/if}
-  {#if formRun && formRun.pageId === session.activePageId && formRun.root === session.root}
+  {#if formRun && session.isReviewOnActivePage(formRun)}
     {@const run = formRun}
     <AddonForm entries={run.entries} root={run.root} pageId={run.pageId}
       geometry={run.position ? addPageGeometry : null} flush={session.persist}
       commit={(preview, direct) => session.commitAddonForm(preview.id, direct, run.position)}
-      onClose={closeAddonForm} />
+      trigger={run.position ? addPageTrigger : moreTrigger}
+      onClose={() => (formRun = undefined)} />
   {/if}
-  {#if addonRun && addonRun.pageId === session.activePageId}
+  {#if addonRun && session.isReviewOnActivePage(addonRun)}
     {#key addonRun.key}
       <AddonCommandPanel
-        root={session.root}
+        root={addonRun.root}
         pageId={addonRun.pageId}
         strokeIds={addonRun.strokeIds}
         command={addonRun.command}
@@ -3276,7 +3821,7 @@
     </div>
   {/each}
 {/snippet}
-{#if addonsOpen}<AddonStore onClose={closeAddons} />{/if}
+{#if addonsOpen}<AddonStore onClose={closeAddons} beta={settings.includeBetaReleases} onUpdateApp={async () => { await closeAddons(); settingsInitialGroup = "updates"; settingsOpen = true; }} />{/if}
 {#if shapeGhost}
   {@const pen = shapePen()}
   {@const margin = previewMargin(shapeGhost, pen.widthPt)}
@@ -3287,6 +3832,7 @@
 {/if}
 
 <style>
+  .path-review { position: absolute; z-index: 10; inset-inline-end: 1rem; bottom: 3rem; display: flex; gap: 0.5rem; align-items: center; background: var(--paper); color: var(--ink); border: 1px solid var(--blueprint); padding: 0.5rem; }
   :global(*) { box-sizing: border-box; }
   :global(button), :global(input), :global(textarea) { font: inherit; }
 
@@ -3354,6 +3900,8 @@
   }
 
   .command-actions svg { width: var(--icon); height: var(--icon); }
+  /* Round caps on zero-length strokes draw the paper dots; a heavier weight keeps them legible. */
+  .command-actions .paper-dots { stroke-width: calc(var(--stroke) * 1.25); }
   /* Filled glyphs — the overflow dots, the pen nib — are shapes, not line drawings; everything
      else is a stroke at the one weight. */
   .command-actions svg:not(.solid-icon) {
@@ -3386,6 +3934,8 @@
     overflow: hidden;
   }
   @media (min-width: 900px) { .workspace-app.ai-open .workspace-split { margin-right: 400px; } }
+
+  .side-editor-lock { display: contents; }
 
   .workspace-split.panel-right {
     flex-direction: row-reverse;

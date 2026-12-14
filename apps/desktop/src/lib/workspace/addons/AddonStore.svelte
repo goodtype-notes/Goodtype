@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { errorReason } from "../../ipc/errors";
+  import { developerMode } from "../../settings";
+  import HandoffSettings from "./HandoffSettings.svelte";
   import { onMount, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import PackShapePreview from "./PackShapePreview.svelte";
@@ -16,17 +19,17 @@
   import AddonSettings from "./AddonSettings.svelte";
   import AddonPreview from "./AddonPreview.svelte";
   import ReadmeView from "./ReadmeView.svelte";
-  import { addonAction, downloadPercent, matchesAddon } from "./storeModel";
+  import { addonAction, downloadPercent, matchesAddon, addonStatusText } from "./storeModel";
 
-  let { onClose }: { onClose: () => void } = $props();
+  let { onClose, onUpdateApp, beta = false }: { onClose: () => void; onUpdateApp: () => void; beta?: boolean } = $props();
   let contributions = $state.raw<AddonContribution[]>([]);
   let manager = $state.raw<AddonManager>();
   let packs = $state.raw<ContentPack[]>([]);
   let sideloadFailed = $state(false);
-  /** Dev builds only: the raw reason, so a local pack can be fixed. Never shown in a release. */
+  /** Raw diagnostics are visible only in Developer mode. */
   let sideloadReason = $state("");
   let sideloadPending = $state(false);
-  const dev = import.meta.env.DEV;
+  const dev = $derived($developerMode);
 
   async function refreshPacks() {
     try { packs = await contentPacks(undefined, true); }
@@ -53,7 +56,7 @@
   let selected = $state<string>();
   let details = $state<Record<string, AddonDetails>>({});
   let loading = $state<Record<string, boolean>>({});
-  let errors = $state<Record<string, { key: MessageKey; retry: () => void } | undefined>>({});
+  let errors = $state<Record<string, { key: MessageKey; feature?: string; version?: string; retry: () => void } | undefined>>({});
   let pending = $state<Record<string, boolean>>({});
   let cancelling = $state<Record<string, boolean>>({});
   let listFailed = $state(false);
@@ -65,7 +68,7 @@
   let scroller: HTMLElement;
   let gridScroll = 0;
   let tileButtons: Record<string, HTMLButtonElement> = {};
-  let prompt = $state<{ addon: ManagedAddon; update: boolean; trigger: HTMLButtonElement }>();
+  let prompt = $state<{ addon: ManagedAddon; update: boolean; enable?:boolean; trigger: HTMLButtonElement }>();
   let permissionPopup = $state<HTMLDivElement>();
   let confirmInstall = $state<HTMLButtonElement>();
   let request = 0;
@@ -194,7 +197,15 @@
     pending[addon.id] = true;
     errors[addon.id] = undefined;
     try { await action(); }
-    catch { errors[addon.id] = { key, retry }; }
+    catch (error) {
+      const reason = errorReason(error);
+      const minimum = reason.match(/needs-newer-goodtype:([0-9.]*)$/)?.[1];
+      errors[addon.id] = reason.includes("handoff-route-conflict") ? {key:"handoff.routeConflict",retry} : reason.startsWith("missing-addon-features:")
+        ? { key: "addons.manager.status.missing-features", feature: reason.slice("missing-addon-features:".length), retry }
+        : minimum !== undefined
+          ? { key: minimum ? "addons.store.minimumApp" : "addons.store.newerApp", version: minimum, retry }
+          : { key, retry };
+    }
     finally { await refresh(); pending[addon.id] = false; }
   }
 
@@ -253,7 +264,7 @@
 
   function accept() {
     if (!prompt) return;
-    const { addon, update } = prompt;
+    const { addon, update, enable } = prompt;
     const current = manager?.addons.find(item => item.id === addon.id);
     closePrompt();
     if (!current) return;
@@ -267,6 +278,7 @@
       } };
       return;
     }
+    if (enable) { void run(current,()=>setAddonEnabled(current.id,true)); return; }
     start(current, update);
   }
 
@@ -299,7 +311,7 @@
   {@const error = errors[addon.id]}
   {#if error || addon.activity === "installFailed" || addon.activity === "updateIncompatible"}
     <div class="problem">
-      <span role="alert">{error ? $t(error.key) : addon.problem ? $t(`addons.store.installProblem.${addon.problem}`) : $t(`addons.manager.activity.${addon.activity === "updateIncompatible" ? "updateIncompatible" : "installFailed"}`)}</span>
+      <span role="alert">{error ? $t(error.key, { feature: error.feature, version: error.version }) : addon.problem === "missingFeatures" ? $t("addons.manager.status.missing-features", { feature: addon.missingFeatures ?? "" }) : addon.problem ? $t(`addons.store.installProblem.${addon.problem}`) : $t(`addons.manager.activity.${addon.activity === "updateIncompatible" ? "updateIncompatible" : "installFailed"}`)}</span>
       {#if error || addonAction(addon)}
         <button type="button" class="quiet-action" onclick={error ? error.retry : () => retryInstall(addon)}>{$t("addons.store.retry")}</button>
       {/if}
@@ -336,7 +348,7 @@
 
   <div class="scroll" bind:this={scroller} onscroll={placePrompt}>
     {#if sideloadFailed}
-      <p class="page problem" role="alert">{$t("contentPacks.loadFailed")}{#if dev && sideloadReason} <code>{sideloadReason}</code>{/if}</p>
+      <p class="page problem" role="alert">{$t(sideloadReason.startsWith("missing-addon-features:") ? "addons.manager.status.missing-features" : sideloadReason === "local-cli-refused" ? "developer.cli" : sideloadReason === "developer-mode-required" ? "developer.required" : "contentPacks.loadFailed", { feature: sideloadReason.slice("missing-addon-features:".length) })}{#if dev && sideloadReason} <code>{sideloadReason}</code>{/if}</p>
     {/if}
     {#if listFailed}
       <div class="page problem"><span role="alert">{$t("addons.store.loadFailed")}</span>
@@ -353,6 +365,7 @@
         ["checking", "awaitingApproval", "importing", "publishing"].includes(active.activity)}
       <div class="page detail">
         <article>
+          {#if active.unsigned}<span class="hint">{$t("developer.unsigned")}</span>{/if}
           {#if activeShapes.length && !activeDetails?.preview}
             <div class="pack-previews">
               {#each activeShapes.slice(0, 3) as shape}
@@ -393,7 +406,7 @@
               {$t(active.activity === "installing" ? "addons.manager.activity.installing" : "addons.manager.activity.downloading")}
               {#if percent !== null}{$t("addons.store.percent", { value: formatNumber(percent, undefined, $displayLocale) })}{/if}
             {:else}
-              {$t(`addons.manager.status.${active.status}`, { expected: active.expectedApi, found: active.foundApi || $t("addons.manager.unknownVersion") })}
+              {addonStatusText(active, $t, true)}
             {/if}
           </p>
           {@render errorLine(active)}
@@ -408,8 +421,12 @@
             <dd>{$t("addons.manager.limits", { memory: megabytes(active.memoryBytes), seconds: formatNumber(active.timeoutSeconds), output: megabytes(active.outputBytes) })}</dd>
             {/if}
           </dl>
+          {#if active.missingFeatures === "handoff-route-conflict"}<p class="problem" role="status">{$t("handoff.routeConflict")}</p>{/if}
           <section class="permissions">
-            {#if active.isolation === "content"}
+            {#if active.approval}
+              <AddonApproval id={active.id} approval={active.approval} {refresh} />
+            {:else if active.isolation === "content"}
+              <AddonPermissions folder={active.handoffFolder} permissions={active.permissions} />
               <h3>{$t("contentPacks.contents")}</h3>
               {#if activePack}
                 {#if activeShapes.length}
@@ -430,16 +447,13 @@
               {:else}
                 <p class="muted">{$t("contentPacks.unavailable")}</p>
               {/if}
-            {:else if active.approval}
-              {#key active.approval.token}
-                <AddonApproval id={active.id} approval={active.approval} {refresh} />
-              {/key}
             {:else}
               <AddonPermissions permissions={active.installed ? active.permissions : active.catalogPermissions} />
             {/if}
             <p class="muted">{$t(`addons.manager.isolation.${active.isolation}`)}</p>
             <p class="muted">{$t("addons.manager.network")}</p>
           </section>
+          {#if active.handoffFolder}<HandoffSettings enabled={active.status === "enabled"} addonId={active.id} folder={active.handoffFolder} />{/if}
           {#if adjustable}
             {@const contribution = contributions.find(entry => entry.addonId === active.id)}
             {#if contribution}
@@ -449,10 +463,10 @@
             {/if}
             <section class="switches">
               <button type="button" class="switch-row" role="switch" aria-checked={active.status === "enabled"} disabled={locked || manager?.recovery}
-                onclick={() => void run(active, () => setAddonEnabled(active.id, active.status !== "enabled"))}>
+                onclick={event => { if(active.status !== "enabled" && active.handoffFolder) { prompt = {addon:active,update:false,enable:true,trigger:event.currentTarget}; void tick().then(()=>{permissionPopup?.showPopover();placePrompt();confirmInstall?.focus();}); } else void run(active,()=>setAddonEnabled(active.id,active.status!=="enabled")); }}>
                 {$t("addons.manager.status.enabled")}<span></span>
               </button>
-              {#if active.catalogPermissions.includes("add-page-objects")}
+              {#if active.catalogPermissions.includes("add-page-objects") || active.catalogPermissions.includes("own-objects")}
                 <button type="button" class="switch-row" role="switch" aria-checked={active.directApply} disabled={locked || manager?.recovery}
                   onclick={() => void run(active, () => setAddonDirectApply(active.id, !active.directApply), "addons.manager.policyFailed")}>
                   {$t("addons.manager.direct")}<span></span>
@@ -494,7 +508,13 @@
             <AddonPreview {kind} image={details[addon.id]?.preview} {percent} busy={action === "cancel"} />
             <div class="tile-content">
               <button type="button" class="tile-open" bind:this={tileButtons[addon.id]} onclick={() => void openDetail(addon)}>{name}</button>
+              {#if addon.unsigned}<span class="tile-status">{$t("developer.unsigned")}</span>{/if}
               <p class="tile-summary">{summary(addon, $locale)}</p>
+              {#if addon.needsNewerApp}
+                <p role="status">{addon.minGoodtype ? $t("addons.store.minimumApp", { version: addon.minGoodtype }) : $t("addons.store.newerApp")}</p>
+                {#if !beta}<p>{$t("addons.store.minimumBeta")}</p>{/if}
+                <button type="button" style="position: relative; z-index: 1" onclick={onUpdateApp}>{$t("addons.store.updateApp")}</button>
+              {/if}
               <div class="tile-bottom">
                 <span class="meta">
                   {[kindLabel, release?.version ?? addon.installed, release && megabytes(release.sizeBytes),
@@ -508,8 +528,8 @@
                 {:else if addon.status === "enabled"}
                   <span class="tile-status installed">{@render icon(icons.check)}{$t("addons.store.installed")}</span>
                 {:else if addon.status !== "available"}
-                  <span class="tile-status" class:warning={addon.status === "needs-reinstall" || addon.status === "incompatible-api"}>
-                    {$t(`addons.manager.status.${addon.status}`, { expected: addon.expectedApi, found: addon.foundApi || $t("addons.manager.unknownVersion") })}
+                  <span class="tile-status" class:warning={addon.status === "needs-reinstall" || addon.status === "incompatible-api" || addon.status === "missing-features"}>
+                    {addonStatusText(addon, $t)}
                   </span>
                 {/if}
               </div>
@@ -531,12 +551,12 @@
       ontoggle={event => { if (event.newState === "closed") prompt = undefined; }}>
       <h2 id="permission-title">{addonText(prompt.addon.name, $locale)}</h2>
       {#if release}<p class="muted">{megabytes(release.sizeBytes)}</p>{/if}
-      <AddonPermissions permissions={newPermissions} update={prompt.update} install />
+      <AddonPermissions folder={prompt.addon.handoffFolder} permissions={newPermissions} update={prompt.update} install />
       <p class="muted">{$t(`addons.manager.isolation.${prompt.addon.isolation}`)}</p>
       <div class="popup-actions">
         <button type="button" class="secondary" onclick={() => closePrompt()}>{$t("library.cancel")}</button>
         <button type="button" class="primary" bind:this={confirmInstall} onclick={accept}>
-          {$t(prompt.update ? "addons.manager.update" : "addons.manager.install")}
+          {$t(prompt.enable ? "addons.manager.status.enabled" : prompt.update ? "addons.manager.update" : "addons.manager.install")}
         </button>
       </div>
     </div>

@@ -6,7 +6,7 @@ use std::{
 
 use goodtype_core::storage::{
     self, HistoryResult, NotebookHistory, NotebookSnapshot, NotebookStructureHistory, PagePosition,
-    RecoveryCandidate, SearchHit, StructureHistoryResult,
+    PdfBackgroundPage, RecoveryCandidate, SearchHit, StructureHistoryResult,
 };
 
 use goodtype_core::{PageBackground, PageGeometry};
@@ -45,7 +45,7 @@ impl NotebookHistories {
 pub(crate) struct HistoryStore {
     calculations: HashMap<(PathBuf, String), storage::CalculationHistory>,
     pages: HashMap<(PathBuf, String), NotebookHistory>,
-    structure: HashMap<PathBuf, NotebookStructureHistory>,
+    pub(crate) structure: HashMap<PathBuf, NotebookStructureHistory>,
 }
 
 impl HistoryStore {
@@ -239,17 +239,32 @@ pub(crate) async fn on_page<T: Send + 'static>(
     + 'static,
 ) -> Result<T, NotebookError> {
     on_notebook(roots, histories, root, move |root, store| {
-        let history = store
-            .pages
-            .entry((root.to_path_buf(), page_id.clone()))
-            .or_default();
-        operation(root, &page_id, history).map_err(NotebookError::from)
+        with_page_history(store, root, &page_id, operation).map_err(NotebookError::from)
     })
     .await
 }
 
-/// For the read-only operations that touch no history at all, and so need no lock.
-async fn on_root<T: Send + 'static>(
+fn with_page_history<T>(
+    store: &mut HistoryStore,
+    root: &Path,
+    page_id: &str,
+    operation: impl FnOnce(&Path, &str, &mut NotebookHistory) -> Result<T, storage::StorageError>,
+) -> Result<T, storage::StorageError> {
+    let key = (root.to_path_buf(), page_id.to_owned());
+    if let Some(history) = store.pages.get_mut(&key) {
+        return operation(root, page_id, history);
+    }
+    // The page ID comes from the webview and storage validates it inside `operation`; keep a new
+    // history only once that succeeded, so refused IDs cannot accumulate entries.
+    let mut history = NotebookHistory::default();
+    let result = operation(root, page_id, &mut history)?;
+    store.pages.insert(key, history);
+    Ok(result)
+}
+
+/// For the operations that touch no history at all, and so need no lock: reads, and the derived
+/// `recognition/` index, which is outside every page's canonical file set.
+pub(crate) async fn on_root<T: Send + 'static>(
     roots: &tauri::State<'_, AllowedRoots>,
     root: String,
     operation: impl FnOnce(&Path) -> Result<T, NotebookError> + Send + 'static,
@@ -265,7 +280,7 @@ async fn on_root<T: Send + 'static>(
 /// landed on.
 ///
 /// Both the advance and the undo/redo path need exactly this, and each carried its own copy.
-fn reobserve_after_structure(
+pub(crate) fn reobserve_after_structure(
     histories: &mut HistoryStore,
     root: &Path,
     result: StructureHistoryResult,
@@ -472,7 +487,19 @@ pub async fn pick_pdf_reference(
     let bytes = storage::files::read_bounded(&picked, storage::MAX_PDF_BYTES)
         .map_err(|error| NotebookError::other(format!("PDF: {error}")))?;
     let filename = safe_pdf_filename(&picked);
-    on_notebook(&roots, &histories, root, move |root, _| {
+    store_imported_pdf(&roots, &histories, root, filename, bytes)
+        .await
+        .map(Some)
+}
+
+pub(crate) async fn store_imported_pdf(
+    roots: &tauri::State<'_, AllowedRoots>,
+    histories: &tauri::State<'_, NotebookHistories>,
+    root: String,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<String, NotebookError> {
+    on_notebook(roots, histories, root, move |root, _| {
         let stem = filename.trim_end_matches(".pdf");
         for suffix in 0..1_000 {
             let candidate = if suffix == 0 {
@@ -481,7 +508,7 @@ pub async fn pick_pdf_reference(
                 format!("{stem}-{suffix}.pdf")
             };
             match storage::store_pdf_reference(root, &candidate, &bytes) {
-                Ok(relative) => return Ok(Some(relative)),
+                Ok(relative) => return Ok(relative),
                 Err(storage::StorageError::AlreadyExists(_)) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -510,6 +537,8 @@ pub async fn read_pdf_reference(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPdfPagesRequest {
+    #[serde(default)]
+    handoff_proposal_id: Option<String>,
     modified_at: String,
     position: PagePosition,
     source_path: String,
@@ -525,26 +554,60 @@ pub struct ImportPdfPagesRequest {
 
 #[tauri::command]
 pub async fn import_pdf_pages(
+    app: tauri::AppHandle,
     roots: tauri::State<'_, AllowedRoots>,
     histories: tauri::State<'_, NotebookHistories>,
     root: String,
     request: ImportPdfPagesRequest,
 ) -> Result<StructureHistoryResult, NotebookError> {
     on_notebook(&roots, &histories, root, move |root, store| {
-        observe_structure(store, root, &request.active_page_id)?;
-        let snapshot = storage::import_pdf_pages(
-            root,
-            &request.modified_at,
-            &request.position,
-            &request.source_path,
-            &request.geometries,
-            request.pdf_pages.as_deref(),
-            request.replacing.as_deref(),
-        )
-        .map_err(NotebookError::from)?;
-        advance_structure_result(store, root, snapshot)
+        let confirmation = request
+            .handoff_proposal_id
+            .as_deref()
+            .map(|id| {
+                use tauri::Manager;
+                app.state::<crate::handoff::Intake>()
+                    .consume_import(id, root, &request.source_path)
+                    .map_err(NotebookError::other)
+            })
+            .transpose()?
+            .flatten();
+        let (result, warning) = import_pdf_pages_commit(root, store, &request, || {
+            if let Some(link) = confirmation {
+                crate::addons::handoffs::link(&app, link)?;
+            }
+            Ok(())
+        })?;
+        // The page commit has succeeded. A device-policy failure must not invite a
+        // retry of the page transaction and duplicate the imported pages.
+        if let Some(error) = warning {
+            use tauri::Emitter;
+            eprintln!("Could not link handoff folder: {error}");
+            let _ = app.emit("handoff-error", "handoff.rememberFailed");
+        }
+        Ok(result)
     })
     .await
+}
+
+fn import_pdf_pages_commit(
+    root: &Path,
+    store: &mut HistoryStore,
+    request: &ImportPdfPagesRequest,
+    remember: impl FnOnce() -> Result<(), String>,
+) -> Result<(StructureHistoryResult, Option<String>), NotebookError> {
+    observe_structure(store, root, &request.active_page_id)?;
+    let snapshot = storage::import_pdf_pages(
+        root,
+        &request.modified_at,
+        &request.position,
+        &request.source_path,
+        &request.geometries,
+        request.pdf_pages.as_deref(),
+        request.replacing.as_deref(),
+    )?;
+    let result = advance_structure_result(store, root, snapshot)?;
+    Ok((result, remember().err()))
 }
 
 #[tauri::command]
@@ -554,11 +617,13 @@ pub async fn commit_notebook(
     root: String,
     snapshot: Option<NotebookSnapshot>,
     delta: Option<storage::PageDelta>,
+    stretch: Option<goodtype_core::stretch::StretchRequest>,
 ) -> Result<CommitResult, NotebookError> {
-    let page_id = match (&snapshot, &delta) {
-        (Some(snapshot), None) => snapshot.page.id.clone(),
-        (None, Some(delta)) => delta.page.id.clone(),
-        _ => return Err("Supply exactly one snapshot or page delta".into()),
+    let page_id = match (&snapshot, &delta, &stretch) {
+        (Some(snapshot), None, None) => snapshot.page.id.clone(),
+        (None, Some(delta), None) => delta.page.id.clone(),
+        (None, None, Some(request)) => request.page_id.clone(),
+        _ => return Err("Supply exactly one notebook edit".into()),
     };
     // ponytail: one lock is enough for one open notebook; use per-root locks with multi-window work.
     on_page(
@@ -567,7 +632,12 @@ pub async fn commit_notebook(
         root,
         page_id,
         move |root, _, history| {
-            let (result, asset_paths) = if let Some(delta) = delta {
+            let (result, asset_paths) = if let Some(request) = stretch {
+                (
+                    storage::commit_group_stretch(root, history, &request)?,
+                    None,
+                )
+            } else if let Some(delta) = delta {
                 let known = delta.known_assets.clone();
                 let mut result = storage::commit_page_delta(root, history, delta)?;
                 let paths = result
@@ -895,6 +965,17 @@ pub async fn redo_page_structure(
 ) -> Result<StructureHistoryResult, NotebookError> {
     on_notebook(&roots, &histories, root, move |root, store| {
         restore_structure_result(store, root, &modified_at, false)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_pdf_background_pages(
+    roots: tauri::State<'_, AllowedRoots>,
+    root: String,
+) -> Result<Vec<PdfBackgroundPage>, NotebookError> {
+    on_root(&roots, root, |root| {
+        storage::pdf_background_pages(root).map_err(NotebookError::from)
     })
     .await
 }
@@ -1420,6 +1501,24 @@ pub async fn import_calculation_notebook(
 mod proposal_error_tests {
     use super::*;
     #[test]
+    fn a_refused_page_id_leaves_no_history_entry() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/notebooks/minimal");
+        let mut store = HistoryStore::default();
+        for page_id in ["../outside", "missing-page"] {
+            let result = with_page_history(&mut store, &fixture, page_id, |root, id, history| {
+                storage::observe_page(root, id, history)
+            });
+            assert!(result.is_err());
+        }
+        assert!(store.pages.is_empty());
+        with_page_history(&mut store, &fixture, "page-001", |root, id, history| {
+            storage::observe_page(root, id, history)
+        })
+        .unwrap();
+        assert_eq!(store.pages.len(), 1);
+    }
+    #[test]
     fn maps_proposal_errors() {
         assert_eq!(
             NotebookError::from(storage::StorageError::HistoryNotRetained).code,
@@ -1482,6 +1581,40 @@ pub async fn apply_helper_cell_proposal(
     })?
 }
 
+/// Apply the selected items of a reviewed batch under one notebook lock.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn helper_apply_batch(
+    roots: tauri::State<'_, AllowedRoots>,
+    histories: tauri::State<'_, NotebookHistories>,
+    app: tauri::AppHandle,
+    root: String,
+    active_page_id: String,
+    proposal_id: String,
+    proposal_version: u64,
+    item_ids: Vec<String>,
+) -> Result<StructureHistoryResult, NotebookError> {
+    let helper = tauri::Manager::state::<crate::helper::Helper>(&app)
+        .inner()
+        .clone();
+    let proposal = crate::helper::proposals::ProposalInsert {
+        proposal_id,
+        proposal_version,
+    };
+    on_notebook(&roots, &histories, root, move |root, store| {
+        crate::helper::proposals::apply_batch(
+            &helper,
+            Some(&app),
+            root,
+            store,
+            &active_page_id,
+            proposal,
+            item_ids,
+        )
+    })
+    .await
+}
+
 /// User confirmation is the only path that publishes a page-creation proposal.
 #[tauri::command]
 pub async fn apply_helper_page_proposal(
@@ -1498,4 +1631,65 @@ pub async fn apply_helper_page_proposal(
         crate::helper::new_page::apply(&helper, Some(&app), root, store, input)
     })
     .await
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    #[test]
+    fn handoff_links_only_after_successful_page_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("book");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/notebooks/minimal");
+        let initial = storage::open_notebook(&fixture).unwrap();
+        std::fs::create_dir_all(root.join("references")).unwrap();
+        std::fs::copy(
+            fixture.join("references/lecture.pdf"),
+            root.join("references/lecture.pdf"),
+        )
+        .unwrap();
+        storage::create_notebook(&root, &initial).unwrap();
+        let policy_path = temp.path().join("targets.json");
+        let mut target = crate::handoff::DeviceState::default();
+        target.targets.insert(
+            "group".into(),
+            serde_json::from_value(serde_json::json!({
+                "folder": "previous-folder", "groupTitle": "Group"
+            }))
+            .unwrap(),
+        );
+        crate::store::write_json(&policy_path, &target, 65536).unwrap();
+        let before = std::fs::read(&policy_path).unwrap();
+        let mut request = ImportPdfPagesRequest {
+            handoff_proposal_id: None,
+            modified_at: "2026-11-30T12:00:00Z".into(),
+            position: PagePosition::Last,
+            source_path: "references/lecture.pdf".into(),
+            geometries: vec![],
+            pdf_pages: None,
+            active_page_id: initial.page.id.clone(),
+            replacing: None,
+        };
+        let mut history = HistoryStore::default();
+        let result = import_pdf_pages_commit(&root, &mut history, &request, || {
+            target.targets.get_mut("group").unwrap().folder = Some("new-folder".into());
+            crate::store::write_json(&policy_path, &target, 65536)
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&policy_path).unwrap(), before);
+        assert_eq!(
+            storage::open_notebook(&root).unwrap().manifest.pages.len(),
+            initial.manifest.pages.len()
+        );
+        // The same callback is reached only after a valid transaction publishes pages.
+        request.geometries.push(initial.page.geometry);
+        let result = import_pdf_pages_commit(&root, &mut history, &request, || {
+            target.targets.get_mut("group").unwrap().folder = Some("new-folder".into());
+            crate::store::write_json(&policy_path, &target, 65536)
+        })
+        .unwrap();
+        assert!(result.1.is_none());
+        assert_ne!(std::fs::read(&policy_path).unwrap(), before);
+    }
 }

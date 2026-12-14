@@ -1,7 +1,10 @@
+import { get, writable } from "svelte/store";
+export const developerMode = writable(false);
+
 import { translate, type Translator } from "./i18n";
 import { loadAppSettings, saveAppSettings } from "./ipc/workspace";
 import type { PenSideButton, PressureCalibration } from "./ink/pipeline";
-import type { StrokePattern } from "./model";
+import type { ShapeCap, StrokePattern } from "./model";
 import type { HistoryCorner } from "./notebook/chromeLayout";
 import type { PaletteCommand } from "./notebook/palette";
 import type { ShapeKind } from "./shape/geometry";
@@ -106,11 +109,15 @@ export type EraserMode = "stroke" | "precise";
 
 /** What happens when the assistant asks for context the user did not attach. Rust enforces it. */
 export type HelperPermission = "allow" | "ask" | "never";
-export type HelperPermissions = { pages: HelperPermission; presets: HelperPermission; pageNames: HelperPermission };
+export type HelperPermissions = { pages: HelperPermission; presets: HelperPermission; pageNames: HelperPermission; blocks: HelperPermission; pageText: HelperPermission; newPages: HelperPermission; cells: HelperPermission; search: HelperPermission };
 
 export type AppSettings = {
+  developerMode: boolean;
+  developerModeForced?: boolean;
+  /** Response only: a damaged settings file was set aside; network preferences stay off until saved. */
+  settingsSetAside?: boolean;
   themeId: string;
-  aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions };
+  aiHelper: { enabled: boolean; usage: "low" | "balanced" | "detailed"; webSearch: boolean; codexPath: string | null; codexModel: string | null; assistant: "codex" | "claude"; claudePath: string | null; claudeModel: string | null; allowedMcpServers: string[]; permissions: HelperPermissions; pageLimit: number };
   uiLanguage: "en" | "de";
   /** Resolved into ordinary Typst source when a new movable text block is created. */
   inlineTextFont: string;
@@ -145,10 +152,13 @@ export type AppSettings = {
   shapeFill: boolean;
   /** Line pattern for shapes drawn with the Shapes tool. Held figures follow the pen instead. */
   shapePattern: StrokePattern;
+  shapeEndCap: ShapeCap;
   shapePatternSpacing: number;
   shapeConstrain: boolean;
   /** Line ends and rectangle corners meet nearby ends and corners; Alt places freely. */
   shapeEndSnap: boolean;
+  /** Moved objects meet other objects' edges, centres and ports and show guides; Alt moves freely. */
+  snapToObjects: boolean;
   drawAndHoldShapes: boolean;
   heldLineMinimumPt: number;
   /** Where the undo and redo buttons sit; `auto` keeps them clear of the palette on their own. */
@@ -180,6 +190,8 @@ export type AppSettings = {
   touchHistory: boolean;
   lassoTargets: LassoTargets;
   penSideButton: PenSideButton;
+  /** Background handwriting recognition for search; always paused in battery or energy saver. */
+  handwritingIndex: "on" | "plugged" | "off";
   /** After an erase picked from the bar, go back to the tool used before it. */
   eraserReturns: boolean;
   eraserReach: EraserReach;
@@ -190,8 +202,10 @@ export type AppSettings = {
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
+  developerMode: false,
+  developerModeForced: false,
   themeId: "",
-  aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow" } },
+  aiHelper: { enabled: false, usage: "balanced", webSearch: true, codexPath: null, codexModel: null, assistant: "codex", claudePath: null, claudeModel: null, allowedMcpServers: [], permissions: { pages: "ask", presets: "ask", pageNames: "allow", blocks: "ask", pageText: "ask", newPages: "ask", cells: "ask", search: "allow" }, pageLimit: 8 },
   uiLanguage: "en",
   inlineTextFont: "",
   penPresets: [
@@ -220,9 +234,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   shapeKind: "line",
   shapeFill: false,
   shapePattern: "solid",
+  shapeEndCap: "none",
   shapePatternSpacing: 1,
   shapeConstrain: false,
   shapeEndSnap: true,
+  snapToObjects: true,
   drawAndHoldShapes: true,
   heldLineMinimumPt: 6,
   historyCorner: "auto",
@@ -245,6 +261,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   touchHistory: true,
   lassoTargets: { ...DEFAULT_LASSO_TARGETS },
   penSideButton: "eraser",
+  handwritingIndex: "on",
   eraserReturns: true,
   eraserReach: "everything",
   eraserMode: "stroke",
@@ -340,14 +357,24 @@ export function withRecentColor(recent: string[], color: string): string[] {
   );
 }
 
+/** Pages one AI request may hand over: a whole number from 1 to 100, 8 when unset. Rust clamps too. */
+export function clampPageLimit(value: unknown): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.round(value) : DEFAULT_SETTINGS.aiHelper.pageLimit;
+  return Math.min(100, Math.max(1, n));
+}
+
 export async function loadSettings(tauriAvailable: boolean): Promise<AppSettings> {
   if (!tauriAvailable) return structuredClone(DEFAULT_SETTINGS);
   try {
     const loaded = await loadAppSettings();
+    developerMode.set(loaded.developerMode || Boolean(loaded.developerModeForced));
     const aiHelper = { ...DEFAULT_SETTINGS.aiHelper, ...loaded.aiHelper };
     aiHelper.permissions = { ...DEFAULT_SETTINGS.aiHelper.permissions, ...loaded.aiHelper?.permissions };
     // Null is the Goodtype Luna default; preserve every nonblank explicit choice.
     if (!aiHelper.codexModel?.trim()) aiHelper.codexModel = null;
+    if (!aiHelper.claudeModel?.trim()) aiHelper.claudeModel = null;
+    if (aiHelper.assistant !== "claude") aiHelper.assistant = "codex";
+    aiHelper.pageLimit = clampPageLimit(aiHelper.pageLimit);
     return { ...loaded, aiHelper };
   } catch {
     return structuredClone(DEFAULT_SETTINGS);
@@ -360,7 +387,12 @@ export async function saveSettings(
   settings: AppSettings,
 ): Promise<AppSettings> {
   if (!tauriAvailable) return settings;
-  return await saveAppSettings(settings);
+  const saved = await saveAppSettings(settings);
+  const effective = saved.developerMode || Boolean(saved.developerModeForced);
+  const changed = get(developerMode) !== effective;
+  developerMode.set(effective);
+  if (changed) window.dispatchEvent(new Event("goodtype:addon-availability-changed"));
+  return saved;
 }
 
 export type RecentNotebook = {
@@ -375,7 +407,30 @@ export type SearchHit = {
   pageId: string;
   pageNumber: number;
   objectId: string;
+  /** What matched; PDF background text has no kind from the store and is marked by `pdf`. */
+  kind?: "pageText" | "block" | "handwriting";
   excerpt: string;
+  /** Handwriting match boxes from the store, in page fractions. */
+  boxes?: PdfMatchBox[];
+  /** Highlight for a match with no object to select: PDF background text or handwriting. */
+  pdf?: PdfMatch;
+};
+
+/** Fractions of the page, measured from its top left. */
+export type PdfMatchBox = { x: number; y: number; width: number; height: number };
+
+export type PdfMatch = {
+  id: string;
+  /** Which PDF page the boxes belong to; see `pdfPageKey`. */
+  key: string;
+  boxes: PdfMatchBox[];
+};
+
+export type PdfBackgroundPage = {
+  pageId: string;
+  pageNumber: number;
+  sourcePath: string;
+  page: number;
 };
 
 export type RecoveryCandidate = {

@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { t, renderMessage } from "../i18n";
-  import type { CodexRunState, CodexToolEvent, CodexProblem } from "../ipc/helper";
+  import SourceReferences from "./SourceReferences.svelte";
+  import { t, formatNumber, renderMessage } from "../i18n";
+  import type { HelperJob, CodexRunState, CodexToolEvent, CodexProblem } from "../ipc/helper";
   import { codexProblem } from "./codex";
-  let { state, text, tools, problem = null, onStop, onRetry, retryDisabled = false, stopping = false }:
-    { state: CodexRunState; text: string; tools: CodexToolEvent[]; problem?: CodexProblem | null;
+  let { jobs = [], onCancelJob, canOpenSource, onOpenSource, state, text, tools, problem = null, onStop, onRetry, retryDisabled = false, stopping = false }:
+    { jobs?:HelperJob[]; onCancelJob?:(id:string)=>Promise<void>; canOpenSource?:(pageId:string,objectId?:string)=>boolean; onOpenSource?:(pageId:string,objectId?:string)=>void; state: CodexRunState; text: string; tools: CodexToolEvent[]; problem?: CodexProblem | null;
       onStop: () => void; onRetry?: () => void; retryDisabled?: boolean; onClose?: () => void; stopping?: boolean } = $props();
   const active = $derived(!["done", "failed", "stopped"].includes(state));
   const steps = $derived(tools.filter((step, index) => !tools.slice(index + 1).some(next => next.server === step.server && next.tool === step.tool && next.phase !== "start" && step.phase === "start")));
@@ -20,7 +21,10 @@
   {#if problem?.params.detail && ["provider_unreachable", "codex_crashed", "confinement_failed", "codex_version_unsupported", "codex_not_found"].includes(problem.code)}
     <details><summary>{$t("codex.details")}</summary><pre>{problem.params.detail}</pre></details>
   {/if}
-  {#if text}<div class="transcript">{text}</div>{/if}
+  {#each jobs as job (job.id)}
+    <div class="status-row"><p role="status">{$t("codex.jobProgress",{completed:formatNumber(job.completed),total:formatNumber(job.total)})} · {$t(`codex.job_${job.status}`)}</p>{#if job.status === "running"}<button type="button" onclick={()=>void onCancelJob?.(job.id)}>{$t("codex.cancelJob")}</button>{/if}</div>
+  {/each}
+  {#if text}<div class="transcript"><SourceReferences {text} canOpen={canOpenSource} onOpen={onOpenSource}/></div>{/if}
   {#if tools.length}
   <details class="activity">
   <summary>{$t("codex.activity", { count: steps.length })}{#if tools.some(step => step.phase === "error")} · {$t("codex.toolIssue")}{/if}</summary>

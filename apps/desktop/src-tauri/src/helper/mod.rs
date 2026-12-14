@@ -1,6 +1,17 @@
 mod bridge;
 pub(crate) mod cells;
 pub mod codex;
+mod guide;
+mod jobs;
+#[tauri::command]
+pub fn helper_cancel_job(
+    app: tauri::AppHandle,
+    helper: tauri::State<'_, Helper>,
+    run_id: String,
+    id: String,
+) -> Result<(), String> {
+    jobs::cancel_job(app, helper, run_id, id)
+}
 pub(crate) mod new_page;
 #[cfg(windows)]
 mod pipe;
@@ -10,7 +21,7 @@ mod proposal_tests;
 pub(crate) mod proposals;
 mod request_scope;
 #[cfg(windows)]
-mod security;
+pub(crate) mod security;
 mod snapshot;
 mod terminal_presets;
 #[cfg(test)]
@@ -38,6 +49,7 @@ pub fn random_hex(bytes: usize) -> Result<String, String> {
     Ok(value.iter().map(|b| format!("{b:02x}")).collect())
 }
 pub struct Session {
+    jobs: HashMap<String, jobs::Job>,
     pub launch_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub conversation: Option<String>,
     pub run_share: Option<(SharePayload, ShareInfo)>,
@@ -82,6 +94,10 @@ impl Session {
         if tool != "status" && !self.info.approved {
             return Err("Waiting for approval in Goodtype".into());
         }
+        // Collection and cancellation must remain available after the work budget is spent.
+        if matches!(tool, "job_status" | "job_result" | "job_cancel") {
+            return Ok(());
+        }
         if self.conversation.is_none() && self.last_call.elapsed() >= Duration::from_secs(120) {
             self.reset();
         }
@@ -114,6 +130,7 @@ pub struct Inner {
     pub generation: u64,
     pub enable_generation: u64,
     pub contexts: HashMap<String, (String, oneshot::Sender<ContextReply>)>,
+    pub pdf_searches: HashMap<String, oneshot::Sender<PdfSearchReply>>,
     pub scopes: HashMap<String, (String, oneshot::Sender<String>)>,
     pub activity: VecDeque<ActivityEntry>,
     #[cfg(test)]
@@ -153,6 +170,7 @@ impl Helper {
             relay_problem: s.relay_problem.clone(),
             skill_path: s.skill_path.clone(),
             usage: s.settings.usage,
+            assistant: s.settings.assistant,
             sessions: s.sessions.values().map(|s| s.info.clone()).collect(),
             share: s.share.as_ref().map(|(_, i)| i.clone()),
         }
@@ -205,6 +223,7 @@ impl Helper {
         let (listening, close_conversations) = {
             let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let changed = s.settings.codex_path != settings.codex_path
+                || s.settings.claude_path != settings.claude_path
                 || s.settings.allowed_mcp_servers != settings.allowed_mcp_servers;
             s.settings = settings.clone();
             (s.listening, changed)
@@ -339,6 +358,62 @@ impl Helper {
         }
         Ok(reply)
     }
+}
+
+impl Helper {
+    /// Searches PDF text through the app's own pdf.js search; Rust filters what the model may see.
+    pub async fn pdf_search(
+        &self,
+        app: &tauri::AppHandle,
+        root: &str,
+        query: &str,
+    ) -> Result<Vec<PdfSearchHit>, String> {
+        let id = random_hex(16)?;
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pdf_searches
+            .insert(id.clone(), tx);
+        let emitted = app.emit_to(
+            "main",
+            "helper://pdf-search-request",
+            serde_json::json!({"requestId":id,"root":root,"query":query}),
+        );
+        let reply = if emitted.is_ok() {
+            tokio::time::timeout(Duration::from_secs(20), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pdf_searches
+            .remove(&id);
+        let reply = reply.ok_or("busy: PDF search timed out")?;
+        if reply.status != "ok" {
+            return Err(format!("PDF search unavailable: {}", reply.status));
+        }
+        Ok(reply.hits.into_iter().take(500).collect())
+    }
+}
+
+#[tauri::command]
+pub fn helper_pdf_search_reply(
+    helper: tauri::State<'_, Helper>,
+    reply: PdfSearchReply,
+) -> Result<(), String> {
+    let tx = helper
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pdf_searches
+        .remove(&reply.request_id)
+        .ok_or("unknown PDF search")?;
+    tx.send(reply).map_err(|_| "PDF search expired".into())
 }
 
 #[tauri::command]

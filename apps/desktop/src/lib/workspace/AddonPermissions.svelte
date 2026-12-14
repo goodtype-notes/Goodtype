@@ -2,14 +2,14 @@
   import { t } from "../i18n";
   import type { AddonPermission } from "../ipc/addons";
 
-  let { permissions, update = false, approval = false, install = false }: { permissions: AddonPermission[]; update?: boolean; approval?: boolean; install?: boolean } = $props();
+  let { folder = null, permissions, update = false, approval = false, install = false }: { folder?: string | null; permissions: AddonPermission[]; update?: boolean; approval?: boolean; install?: boolean } = $props();
 </script>
 
   <p class="label">{$t(approval ? "addons.manager.approvalPermissions" : update ? "addons.manager.updatePermissions" : install ? "addons.store.installPermissions" : "addons.manager.permissions")}</p>
   {#if permissions.length}
     <ul>
       {#each permissions as permission (permission)}
-        <li>{$t(`addons.manager.permission.${permission}`)}</li>
+        <li>{permission === "handoff-folder" && folder ? $t("handoff.permission",{folder}) : $t(`addons.manager.permission.${permission}`)}</li>
       {/each}
     </ul>
   {:else}

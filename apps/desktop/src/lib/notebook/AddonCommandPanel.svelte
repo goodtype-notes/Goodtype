@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { t, locale, notice, renderMessage, type UiText } from "../i18n";
-  import { errorDetails } from "../ipc/errors";
   import {
     addonText,
     cancelAddonCommand,
@@ -61,7 +60,7 @@
 
   function fail(error: unknown) {
     phase = review ? "review" : "failed";
-    message = notice(addonProblem(errorDetails(error)), { addon: label });
+    message = notice(addonProblem(error), { addon: label });
     void focusPhase();
   }
 

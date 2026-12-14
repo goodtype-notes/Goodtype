@@ -1,7 +1,8 @@
+import { errorReason } from "../ipc/errors";
 import { helperAnswerScope } from "../ipc/helper";
 export async function answerScope(requestId: string, answer: "once" | "session" | "deny" | "request") {
   try { await helperAnswerScope(requestId, answer); }
-  catch (error) { if (!/unknown scope request|scope request expired/.test(String(error))) throw error; }
+  catch (error) { if (!/unknown scope request|scope request expired/.test(errorReason(error))) throw error; }
 }
 
 import type { ScopeRequest } from "../ipc/helper";

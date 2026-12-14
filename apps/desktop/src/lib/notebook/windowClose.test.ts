@@ -10,6 +10,7 @@ describe("native window close ordering", () => {
       saveNotebook: () => { calls.push("notebook"); return new Promise(resolve => { confirm = resolve; }); },
       rememberPage: async () => { calls.push("position"); },
       destroy: async () => { calls.push("destroy"); }, failed: vi.fn(),
+      holdInput: () => () => {}, unsaved: () => false,
     });
     const event = { preventDefault: vi.fn() };
     const closing = handler.handle(event); await Promise.resolve();
@@ -24,11 +25,29 @@ describe("native window close ordering", () => {
     const handler = createWindowCloseHandler({
       saveSettings: async () => failure !== "settings",
       saveNotebook: async () => { if (failure === "exception") throw new Error("disk full"); return false; },
-      destroy, rememberPage, failed,
+      destroy, rememberPage, failed, holdInput: () => () => {}, unsaved: () => false,
     });
     await handler.handle({ preventDefault() {} });
     expect(destroy).not.toHaveBeenCalled(); expect(rememberPage).not.toHaveBeenCalled();
     expect(handler.closing).toBe(false);
     expect(failed).toHaveBeenCalledTimes(failure === "exception" ? 1 : 0);
+  });
+
+  it("holds page input through teardown and saves an edit finished after the save", async () => {
+    const calls: string[] = [];
+    let held = false, dirty = false;
+    const handler = createWindowCloseHandler({
+      saveSettings: async () => true,
+      saveNotebook: async () => { calls.push(`save held=${held}`); dirty = false; return true; },
+      // A stroke whose pen-up lands while the page position is recorded only arms the debounce.
+      rememberPage: async () => { calls.push("position"); if (calls.length === 2) dirty = true; },
+      destroy: async () => { calls.push(`destroy held=${held}`); },
+      failed: vi.fn(),
+      holdInput: () => { held = true; return () => { held = false; }; },
+      unsaved: () => dirty,
+    });
+    await handler.handle({ preventDefault() {} });
+    expect(calls).toEqual(["save held=true", "position", "save held=true", "destroy held=true"]);
+    expect(held).toBe(false);
   });
 });

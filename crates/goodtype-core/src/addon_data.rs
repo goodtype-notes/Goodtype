@@ -1,11 +1,11 @@
 //! Addon data and connection ports on ordinary page objects (ADR 0046).
 //!
 //! The core understands only `refs`: it checks that they name objects on the same page, removes a
-//! deleted object from every list in the same commit, and remaps them when objects are copied
-//! together. `data` is opaque JSON, bounded so one object cannot grow a page without limit.
+//! deleted object from every list in the same commit. Page duplication in `object.rs` and the
+//! desktop clipboard remap refs when copying objects. `data` is opaque JSON with a size limit.
 //! Rendering and export never read either field.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -121,26 +121,6 @@ pub fn remove_refs(objects: &mut [PageObject], deleted: &HashSet<&str>) {
             }
         }
     }
-}
-
-/// Refs of a copied object: inside the copied set they follow the copies, outside they keep
-/// pointing at the original.
-pub fn remap_refs(data: &AddonData, copies: &HashMap<String, String>) -> AddonData {
-    data.iter()
-        .map(|(addon, entry)| {
-            (
-                addon.clone(),
-                AddonEntry {
-                    refs: entry
-                        .refs
-                        .iter()
-                        .map(|id| copies.get(id).cloned().unwrap_or_else(|| id.clone()))
-                        .collect(),
-                    data: entry.data.clone(),
-                },
-            )
-        })
-        .collect()
 }
 
 /// Remove one addon's entry; `None` when nothing is left so the field disappears.
@@ -284,21 +264,5 @@ mod tests {
         assert!(validate_entry("owner", &too_many, &all).is_err());
         assert!(valid_addon_id("connectors") && !valid_addon_id("Connectors"));
         assert!(!valid_addon_id(&"a".repeat(49)) && !valid_addon_id("a--b"));
-    }
-
-    #[test]
-    fn copies_follow_refs_inside_the_set_and_keep_the_rest() {
-        let data = AddonData::from([(
-            "connectors".into(),
-            AddonEntry {
-                refs: vec!["inside".into(), "outside".into()],
-                data: json!({"routing": "orthogonal"}),
-            },
-        )]);
-        let copies = HashMap::from([("inside".to_string(), "copy".to_string())]);
-        let remapped = remap_refs(&data, &copies);
-        assert_eq!(remapped["connectors"].refs, ["copy", "outside"]);
-        assert_eq!(remapped["connectors"].data, data["connectors"].data);
-        assert_eq!(detach(Some(data), "connectors"), None);
     }
 }

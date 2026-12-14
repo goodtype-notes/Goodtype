@@ -1,4 +1,9 @@
+import { get } from "svelte/store";
+import { developerMode } from "../settings";
 import { materialItems } from "../helper/crop";
+import { invoke } from "@tauri-apps/api/core";
+import { ADDON_AVAILABILITY_CHANGED } from "../ipc/addons";
+import { previewChannel, type Mark } from "./wasmPreview";
 import type { createNavigation } from "./viewportNavigation.svelte";
 
 import { translate, notice, type UiText } from "../i18n";
@@ -8,10 +13,14 @@ import { storePastedImage } from "../ipc/notebook";
 import { finishInkPreview, inkPreviewBounds, type InkPreview } from "../ink/preview";
 import type { NotebookSnapshot } from "../ipc/types";
 
-import { pageToScreen, type Point } from "../geometry/coordinates";
+import { pageToScreen, rotatedVector, type Point } from "../geometry/coordinates";
+import { alignDeltas, distributeDeltas, unionBounds, type AlignMode, type AlignUnit, type DistributeAxis } from "../geometry/align";
+import { beginSnap, createMoveSnapper, type ObjectMoveSnap, type SnapFrame, type SnapGuide, type SnapSession } from "../geometry/alignSnap";
+import { pagePorts } from "./addonPorts";
+import type { Bounds } from "../ink/selection";
 import { placeFloatingToolbar, type ViewRect } from "../geometry/placement";
 
-import { type Stroke } from "../model";
+import { type PageObject, type Stroke } from "../model";
 
 import { pointerRole, type InkTool, type PointerMapping } from "../ink/pipeline";
 import { keepsSelection, moveSelected, restyleStrokes, selectionBounds, toolAfterSelection, type StylePatch } from "../ink/selection";
@@ -28,6 +37,9 @@ import { moveReadingObject, moveVisualItems, type VisualMove } from "./objectOrd
 import { clipboardMarker, completeSelectedGroups, isEmptyBundle, pasteOffset, pastedAddonData, pastedShapes, pastedStrokes, shiftTo, type ClipboardBundle } from "./clipboard";
 
 import { type AppSettings } from "../settings";
+
+type ShapeGroup = Extract<PageObject, { type: "group" }>;
+type GroupTransform = Pick<ShapeGroup, "x" | "y" | "scale" | "rotation">;
 
 export type SelectionEnvironment = {
   activeInkLayerId: string;
@@ -50,7 +62,6 @@ export type SelectionEnvironment = {
   readonly queueCommit: (label: UiText) => void;
   readonly root: string;
   readonly scheduleInkCommit: (label: UiText) => void;
-  readonly selectedInk: Stroke[];
   readonly selectedShapes: ShapeView[];
   readonly settings: AppSettings;
   shapes: ShapeView[];
@@ -67,9 +78,13 @@ export type SelectionEnvironment = {
 /** Instance-owned selection state and operations. Callers supply live values at the boundary. */
 export function createSelection(env: SelectionEnvironment) {
 
-  let selectedStrokeIds = $state<string[]>([]);
+  let selectedStrokeIds = $state.raw<string[]>([]);
 
-  let groupedStrokeIds = $state<string[]>([]);
+  let groupedStrokeIds = $state.raw<string[]>([]);
+  const selectedInk = $derived.by(() => {
+    const selectedIds = new Set(selectedStrokeIds);
+    return env.strokes.filter((stroke) => selectedIds.has(stroke.id));
+  });
 
   let selectedImageId = $state<string | null>(null);
 
@@ -79,70 +94,331 @@ export function createSelection(env: SelectionEnvironment) {
 
   let mixedGroup = $state<ManagedMixedGroup | null>(null);
 
+  let enteredGroupId = $state<string | null>(null);
+  let groupEdits = $state.raw<ReadonlyMap<string, GroupTransform | null>>(new Map());
+
+  const groupCandidates = $derived.by(() => {
+    const objects = new Map(env.activeSnapshot?.page.objects.map(object => [object.id, object]));
+    return [...objects.values()].flatMap(object => {
+      if (object.type !== "group" || object.id === mixedGroup?.groupId) return [];
+      const edit = groupEdits.get(object.id);
+      if (edit === null || !object.childIds.every(id => {
+        const child = objects.get(id);
+        return child?.groupId === object.id && (child.type === "shape" || child.type === "typst");
+      })) return [];
+      return [{ ...object, ...edit }];
+    });
+  });
+  const shapeGroups = $derived.by(() => {
+    const live = new Set([...env.shapes, ...env.typstBlocks].map(object => object.id));
+    return groupCandidates.flatMap(group => {
+      const childIds = group.childIds.filter(id => live.has(id));
+      return childIds.length ? [{ ...group, childIds }] : [];
+    });
+  });
+  const selectedGroup = $derived(shapeGroups.find(group =>
+    group.childIds.length === lassoObjectIds.length && !selectedStrokeIds.length &&
+    group.childIds.every(id => lassoObjectIds.includes(id)),
+  ));
+  const enteredGroup = $derived(shapeGroups.find(group => group.id === enteredGroupId));
+
+  function shapeGroupFor(id: string | null) {
+    return shapeGroups.find(group => id !== null && group.childIds.includes(id));
+  }
+
+  function selectGroup(group: ShapeGroup) {
+    enteredGroupId = null;
+    selectedTypstId = selectedImageId = selectedShapeId = editingShapeId = null;
+    lassoObjectIds = [...group.childIds];
+    updateInkSelection([]);
+  }
+
+  function selectShape(id: string) {
+    const group = shapeGroupFor(id);
+    if (group && group.id !== enteredGroupId) {
+      selectGroup(group);
+      return;
+    }
+    lassoObjectIds = [];
+    if (selectedShapeId !== id) editingShapeId = null;
+    selectedShapeId = id;
+    selectedTypstId = selectedImageId = null;
+    updateInkSelection([]);
+  }
+
+  function enterGroup(id?: string) {
+    const group = selectedGroup;
+    if (!group) return false;
+    enteredGroupId = group.id;
+    lassoObjectIds = [];
+    if (id && group.childIds.includes(id)) {
+      if (env.typstBlocks.some(block => block.id === id)) selectedTypstId = id;
+      else selectedShapeId = id;
+    }
+    updateInkSelection([]);
+    env.status = notice("workspace.editingShapeGroup");
+    return true;
+  }
+
+  function exitGroup(reselect = false) {
+    if (!enteredGroupId) return false;
+    if (reselect && enteredGroup) selectGroup(enteredGroup);
+    else enteredGroupId = null;
+    selectedShapeId = editingShapeId = selectedTypstId = null;
+    updateInkSelection([]);
+    return true;
+  }
+
+  function ungroupShapes() {
+    if (!selectedGroup) return;
+    const { id, childIds } = selectedGroup;
+    groupEdits = new Map(groupEdits).set(id, null);
+    env.shapes = env.shapes.map(shape => childIds.includes(shape.id) ? { ...shape, groupId: null } : shape);
+    env.typstBlocks = env.typstBlocks.map(block => childIds.includes(block.id) ? { ...block, groupId: null } : block);
+    env.queueCommit(notice("workspace.ungroupedShapes"));
+  }
+
   let selectedTypstId = $state<string | null>(null);
 
   let lassoObjectIds = $state<string[]>([]);
 
-  let mixedStrokePreview = $state.raw<InkPreview | null>(null);
+
 
   function lassoItems(): LassoItem[] {
+    const measured = new Map((env.activeSnapshot?.page.objects ?? []).flatMap(object =>
+      object.type === "typst" ? [[object.id, object] as const] : []));
     return [
       ...materialItems(env.activeSnapshot?.page.objects ?? []),
-      ...env.shapes.map(shapeLassoItem),
-      ...env.images.map(image => ({ id: image.id, kind: "images" as const, closed: true,
+      ...previewShapes.map(shapeLassoItem),
+      ...previewImages.map(image => ({ id: image.id, kind: "images" as const, closed: true,
         outline: boxOutline(image.x, image.y, image.widthPt * image.scale, image.heightPt * image.scale, image.rotation) })),
-      ...env.typstBlocks.map(block => ({ id: block.id, kind: "text" as const, closed: true,
+      ...previewBlocks.map(block => ({ id: block.id, kind: "text" as const, closed: true,
         outline: boxOutline(block.transform.x, block.transform.y,
-          (block.result?.widthPt ?? block.transform.layoutWidthPt) * block.transform.scale,
-          (block.result?.heightPt ?? 64) * block.transform.scale, block.transform.rotation) })),
+          (block.result?.widthPt ?? measured.get(block.id)?.measuredWidthPt ?? block.transform.layoutWidthPt) * block.transform.scale,
+          (block.result?.heightPt ?? measured.get(block.id)?.measuredHeightPt ?? 64) * block.transform.scale, block.transform.rotation) })),
     ];
   }
 
-  const mixedSelectionBounds = $derived(lassoObjectIds.length ? combinedBounds(
-    lassoItems().filter(item => lassoObjectIds.includes(item.id)), inkPreviewBounds(env.strokes, selectedStrokeIds, mixedStrokePreview)) : null);
+  const mixedSelectionBounds = $derived.by(() => {
+    if (!lassoObjectIds.length) return null;
+    return combinedBounds(lassoItems().filter(item => lassoObjectIds.includes(item.id)),
+      inkPreviewBounds(env.strokes, selectedStrokeIds, mixedStrokePreview));
+  });
 
   function lassoSelection(polygon: Point[], inkIds: string[]) {
+    exitGroup();
     selectedTypstId = null; selectedImageId = null; selectedShapeId = null; editingShapeId = null;
     lassoObjectIds = selectLassoObjects(lassoItems(), polygon, env.settings.lassoTargets ?? DEFAULT_LASSO_TARGETS);
+    const hits = new Set(lassoObjectIds);
+    for (const group of shapeGroups) {
+      if (group.childIds.some(id => hits.has(id))) group.childIds.forEach(id => hits.add(id));
+    }
+    lassoObjectIds = [...hits];
     updateInkSelection(inkIds);
     env.status = notice("workspace.selectedItems", { "value1": inkIds.length + lassoObjectIds.length });
   }
 
-  let mixedTransformBase: { blocks: typeof env.typstBlocks; images: typeof env.images; shapes: typeof env.shapes; strokes: Stroke[] } | null = null;
+  /** Page bounds, rotation included, of every shape, image and text block on the page, by id. */
+  function objectBoxes(): Map<string, Bounds> {
+    const live = new Set([...env.shapes, ...env.images, ...env.typstBlocks].map(object => object.id));
+    return new Map(lassoItems().flatMap(item => {
+      const box = live.has(item.id) ? combinedBounds([item], null) : null;
+      return box ? [[item.id, box] as const] : [];
+    }));
+  }
 
-  let mixedTransformChanged = false;
+  /**
+   * Each loose object, and each whole group as one, with its box and the ports it exposes. A group
+   * only some of whose children are being moved has no frame of its own: its children stand
+   * alone, so the dragged child moves with its own box and ports and its siblings stay targets.
+   */
+  function snapFrames(boxes: ReadonlyMap<string, Bounds>, moving: ReadonlySet<string>): SnapFrame[] {
+    const grouped = new Set<string>();
+    const frames: SnapFrame[] = [];
+    for (const group of shapeGroups) {
+      const dragged = group.childIds.filter(id => moving.has(id)).length;
+      if (dragged > 0 && dragged < group.childIds.length) continue;
+      const parts = group.childIds.flatMap(id => boxes.get(id) ?? []);
+      if (!parts.length) continue;
+      group.childIds.forEach(id => grouped.add(id));
+      frames.push({ ids: [group.id, ...group.childIds], box: unionBounds(parts), ports: pagePorts(group) });
+    }
+    const ports = new Map(env.shapes.map(shape => [shape.id, pagePorts({ type: "shape", ...shape })]));
+    for (const [id, box] of boxes) if (!grouped.has(id)) frames.push({ ids: [id], box, ports: ports.get(id) ?? [] });
+    return frames;
+  }
+
+  /** The index for one drag of these objects and ink strokes, built once at its first sample. */
+  function dragSession(ids: readonly string[], strokeIds: readonly string[]): SnapSession | null {
+    const boxes = objectBoxes();
+    const ink = strokeIds.length ? selectionBounds(env.strokes, [...strokeIds]) : null;
+    const parts = [...ids.flatMap(id => boxes.get(id) ?? []), ...(ink ? [ink] : [])];
+    if (!parts.length) return null;
+    const moving = new Set(ids);
+    const frames = snapFrames(boxes, moving);
+    return beginSnap(frames, { ids: moving, box: unionBounds(parts),
+      ports: frames.filter(frame => frame.ids.some(id => moving.has(id))).flatMap(frame => frame.ports) });
+  }
+
+  /** The alignment guides of the drag in progress: ephemeral, in page points, never saved. */
+  let snapGuides = $state.raw<SnapGuide[]>([]);
+  const snapper = createMoveSnapper({
+    enabled: () => env.settings.snapToObjects !== false,
+    zoom: () => env.zoom,
+    onGuides: guides => { snapGuides = guides; },
+  });
+  /** What a single object's own drag (shape, image, text block, ink) calls to snap its moves. */
+  const moveSnap: ObjectMoveSnap = {
+    begin: (ids, strokeIds = []) => snapper.begin(() => dragSession(ids, strokeIds)),
+    adjust: snapper.adjust,
+    end: snapper.end,
+  };
+  let snapPending = false;
+
+  let mixedGesture: { current: () => boolean; objects: Set<string>; strokes: string[] } | null = null;
+  let wasmMarks = $state.raw<Mark[]>([]);
+  let wasmChannel: ReturnType<typeof previewChannel> | null = null;
+  let wasmGesture = 0;
+  let wasmAddon = "";
+  let wasmCurrent: (() => boolean) | null = null;
+  let wasmPending: ShapeView[] = [];
+  $effect(() => {
+    void [env.root, env.activePageId, env.activeSnapshot?.page.revision];
+    return () => endWasmPreview();
+  });
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    window.addEventListener(ADDON_AVAILABILITY_CHANGED, endWasmPreview);
+    return () => window.removeEventListener(ADDON_AVAILABILITY_CHANGED, endWasmPreview);
+  });
+  let transformPreview = $state.raw<{
+    objects: ReadonlySet<string>; ink: InkPreview; rotation: number;
+  } | null>(null);
+  const mixedStrokePreview = $derived(transformPreview?.ink ?? null);
+
+  function transformed<T extends Point & { scale: number; rotation?: number }>(
+    object: T, { ink: { delta, scale, anchor }, rotation }: NonNullable<typeof transformPreview>,
+  ): T {
+    const offset = rotatedVector({ x: object.x - anchor.x, y: object.y - anchor.y }, rotation);
+    const point = transformSelectionPoint({ x: anchor.x + offset.x, y: anchor.y + offset.y }, delta, scale, anchor);
+    return { ...object, ...point, scale: object.scale * scale, rotation: (object.rotation ?? 0) + rotation };
+  }
+
+  const previewGroup = $derived(selectedGroup && transformPreview
+    ? transformed(selectedGroup, transformPreview) : selectedGroup);
+
+  const previewShapes = $derived(env.shapes.map(shape =>
+    transformPreview?.objects.has(shape.id) ? transformed(shape, transformPreview) : shape,
+  ));
+  const previewImages = $derived(env.images.map(image =>
+    transformPreview?.objects.has(image.id) ? transformed(image, transformPreview) : image,
+  ));
+  const previewBlocks = $derived(env.typstBlocks.map(block =>
+    transformPreview?.objects.has(block.id) ? { ...block, transform: transformed(block.transform, transformPreview) } : block,
+  ));
 
   function beginMixedTransform() {
-    mixedTransformBase = { blocks: env.typstBlocks, images: env.images, shapes: env.shapes, strokes: env.strokes };
-    mixedTransformChanged = false;
-    mixedStrokePreview = null;
+    const { current } = env.editContext();
+    mixedGesture = { current, objects: new Set(lassoObjectIds), strokes: [...selectedStrokeIds] };
+    transformPreview = null;
+    snapPending = true;
+    startWasmPreview(current);
   }
 
-  function previewMixedTransform(delta: Point, scale: number, anchor: Point) {
-    if (!mixedTransformBase) return;
-    const base = mixedTransformBase;
-    const selected = new Set(lassoObjectIds);
-    env.typstBlocks = base.blocks.map(block => selected.has(block.id) ? { ...block, transform: {
-      ...block.transform, ...transformSelectionPoint(block.transform, delta, scale, anchor), scale: block.transform.scale * scale,
-    } } : block);
-    env.images = base.images.map(image => selected.has(image.id) ? { ...image,
-      ...transformSelectionPoint(image, delta, scale, anchor), scale: image.scale * scale } : image);
-    env.shapes = base.shapes.map(shape => selected.has(shape.id) ? { ...shape,
-      ...transformSelectionPoint(shape, delta, scale, anchor), scale: shape.scale * scale } : shape);
-    mixedStrokePreview = { ids: selectedStrokeIds, delta, scale, anchor };
-    mixedTransformChanged = delta.x !== 0 || delta.y !== 0 || scale !== 1;
-  }
-
-  function endMixedTransform(cancelled: boolean) {
-    const base = mixedTransformBase;
-    mixedTransformBase = null;
-    if (!base) return;
-    if (cancelled) { env.typstBlocks = base.blocks; env.images = base.images; env.shapes = base.shapes; env.strokes = base.strokes; }
-    else if (mixedTransformChanged) {
-      if (mixedStrokePreview) env.strokes = finishInkPreview(base.strokes, mixedStrokePreview);
-      env.queueCommit(notice("workspace.transformedSelection"));
+  function startWasmPreview(current: () => boolean) {
+    wasmChannel?.stop(); wasmChannel = null; wasmMarks = [];
+    wasmCurrent = current; wasmPending = [];
+    const gesture = ++wasmGesture;
+    const addonIds = [...new Set(env.activeSnapshot?.page.objects.flatMap(object => Object.keys(object.addonData ?? {})) ?? [])];
+    if (get(developerMode) && addonIds.length) {
+      void Promise.all([invoke<{ bytes: number[]; digest: string; addonId: string }>("addon_wasm_bytes", { addonIds }), import("./wasmPreviewWorker")]).then(([module, { createPreviewWorker }]) => {
+        if (wasmGesture !== gesture || !wasmCurrent?.()) return;
+        wasmAddon = module.addonId;
+        const worker = createPreviewWorker();
+        wasmChannel = previewChannel(worker, marks => { if (wasmCurrent?.()) wasmMarks = marks; }, () => { wasmMarks = []; });
+        const buffer = new Uint8Array(module.bytes).buffer;
+        worker.postMessage({ kind: "init", bytes: buffer, digest: module.digest }, [buffer]);
+        submitWasmPreview(wasmPending);
+      }).catch(() => { wasmMarks = []; });
     }
-    mixedStrokePreview = null;
+  }
+
+  /**
+   * `pointer` marks a pointer drag, the only kind that snaps: a keyboard nudge or a +/- scale
+   * lands exactly where it was asked to. Only a plain move (no scale, no rotation) snaps.
+   */
+  function previewMixedTransform(delta: Point, scale: number, anchor: Point, rotation = 0, pointer?: { altKey: boolean }) {
+    if (!mixedGesture?.current()) return;
+    if (pointer && scale === 1 && rotation === 0) {
+      if (snapPending) {
+        snapPending = false;
+        const { objects, strokes } = mixedGesture;
+        snapper.begin(() => dragSession([...objects], strokes));
+      }
+      delta = snapper.adjust(delta, pointer.altKey);
+    }
+    transformPreview = { objects: mixedGesture.objects, ink: { ids: mixedGesture.strokes, delta, scale, anchor }, rotation };
+    submitWasmPreview(previewShapes.filter(shape => mixedGesture!.objects.has(shape.id)));
+  }
+
+  function submitWasmPreview(shapes: ShapeView[]) {
+    wasmPending = shapes;
+    const page = env.activeSnapshot?.page;
+    if (wasmChannel && page && wasmCurrent?.()) {
+      const changed = shapes.flatMap(shape => {
+        const bounds = combinedBounds([shapeLassoItem(shape)], null);
+        if (!bounds) return [];
+        const canonical = page.objects.find(object => object.id === shape.id);
+        if (!canonical || canonical.type !== "shape") return [];
+        return [{ id: shape.id, bounds: { x: bounds.left, y: bounds.top, width: bounds.right - bounds.left, height: bounds.bottom - bounds.top },
+          ports: pagePorts({ ...canonical, ...shape }) }];
+      });
+      if (previewGroup && mixedGesture && previewGroup.childIds.every(id => mixedGesture!.objects.has(id))) {
+        const bounds = combinedBounds(shapes.map(shapeLassoItem), null);
+        if (bounds) changed.push({ id: previewGroup.id, bounds: { x: bounds.left, y: bounds.top, width: bounds.right - bounds.left, height: bounds.bottom - bounds.top }, ports: pagePorts(previewGroup) });
+      }
+      const ids = new Set(changed.map(object => object.id));
+      const own = page.objects.filter(object => object.addonData?.[wasmAddon]?.refs.some(id => ids.has(id)))
+        .map(object => ({ ...object, addonData: { [wasmAddon]: object.addonData![wasmAddon] } }));
+      if (own.length) wasmChannel.submit({ gestureId: String(wasmGesture), revision: page.revision, kind: "changed", ports: [], settings: {},
+        local: { page: { widthPt: page.geometry.widthPt, heightPt: page.geometry.heightPt }, changed, own, deleted: [] } });
+    }
+  }
+
+  function endMixedTransform(cancelled: boolean, debounce = false) {
+    endWasmPreview();
+    snapPending = false;
+    snapper.end();
+    const gesture = mixedGesture;
+    const preview = transformPreview;
+    const nextShapes = previewShapes, nextImages = previewImages, nextBlocks = previewBlocks;
+    mixedGesture = null;
+    transformPreview = null;
+    if (cancelled || !gesture?.current() || !preview) return;
+    const { delta, scale } = preview.ink;
+    if (delta.x === 0 && delta.y === 0 && scale === 1 && preview.rotation === 0) return;
+
+    for (const group of shapeGroups) {
+      if (!group.childIds.every(id => gesture.objects.has(id))) continue;
+      const { x, y, scale, rotation } = transformed(group, preview);
+      groupEdits = new Map(groupEdits).set(group.id, { x, y, scale, rotation });
+    }
+    env.shapes = nextShapes;
+    env.images = nextImages;
+    env.typstBlocks = nextBlocks;
+    if (preview.ink.ids.length) env.strokes = finishInkPreview(env.strokes, preview.ink);
+    if (debounce) env.scheduleInkCommit(notice("workspace.movedSelection"));
+    else env.queueCommit(notice("workspace.transformedSelection"));
+  }
+
+  function endWasmPreview() {
+    ++wasmGesture; wasmChannel?.stop(); wasmChannel = null; wasmMarks = []; wasmCurrent = null; wasmPending = [];
+  }
+
+  function previewShapeGhost(phase: "start" | "move" | "end", shape: ShapeView) {
+    if (phase === "start") startWasmPreview(env.editContext().current);
+    if (phase === "end") endWasmPreview();
+    else submitWasmPreview([shape]);
   }
 
   let directObjectInput = $state(false);
@@ -219,13 +495,13 @@ export function createSelection(env: SelectionEnvironment) {
    */
   function updateInkSelection(ids: string[]) {
     selectedStrokeIds = ids;
-    const next = toolAfterSelection(env.tool, ids.length + lassoObjectIds.length, selectionReturnTo);
+    const next = toolAfterSelection(env.tool, ids.length + lassoObjectIds.length + Number(enteredGroupId !== null), selectionReturnTo);
     env.tool = next.tool;
     selectionReturnTo = next.returnTo;
   }
 
   function restyleSelection(patch: StylePatch) {
-    const count = env.selectedInk.length + env.selectedShapes.length;
+    const count = selectedInk.length + env.selectedShapes.length;
     env.strokes = restyleStrokes(env.strokes, selectedStrokeIds, patch);
     const ids = new Set(env.selectedShapes.map(shape => shape.id));
     env.shapes = env.shapes.map(shape => {
@@ -289,11 +565,12 @@ export function createSelection(env: SelectionEnvironment) {
       .find((element) => element && env.workspace?.contains(element));
     directObjectInput = Boolean(object);
     if (event.type !== "pointerdown") return;
-    lassoObjectIds = [];
     const objectId =
       object?.dataset.objectId ??
       object?.querySelector<HTMLElement>("[data-object-id]")?.dataset.objectId ??
       null;
+    if (enteredGroupId && shapeGroupFor(objectId)?.id !== enteredGroupId) exitGroup();
+    lassoObjectIds = [];
     selectedTypstId = object?.classList.contains("typst-block")
       ? objectId
       : null;
@@ -332,6 +609,7 @@ export function createSelection(env: SelectionEnvironment) {
     ) {
       return;
     }
+    exitGroup();
     if (lassoObjectIds.length) { lassoObjectIds = []; updateInkSelection([]); }
     selectedTypstId = null;
     selectedImageId = null;
@@ -350,7 +628,9 @@ export function createSelection(env: SelectionEnvironment) {
     const ids = new Set(selection.objects);
     const inkIds = new Set(selection.strokes);
     if (!ids.size && !inkIds.size) return false;
-    if (env.activeSnapshot?.page.objects.some(object => ids.has(object.id) && object.groupId && object.groupId !== mixedGroup?.groupId) ||
+    const wholeGroups = shapeGroups.filter(group => group.childIds.every(id => ids.has(id)));
+    const allowed = new Set([...wholeGroups.map(group => group.id), enteredGroupId, mixedGroup?.groupId]);
+    if (env.activeSnapshot?.page.objects.some(object => ids.has(object.id) && object.groupId && groupEdits.get(object.groupId) !== null && !allowed.has(object.groupId)) ||
       env.strokes.some(stroke => inkIds.has(stroke.id) && stroke.groupId && stroke.groupId !== mixedGroup?.inkGroupId)) {
       env.status = notice("workspace.ungroupThisSelectionBeforeDeletingIt");
       return false;
@@ -359,6 +639,11 @@ export function createSelection(env: SelectionEnvironment) {
       mixedGroup = { ...mixedGroup, active: false };
       env.strokes = env.strokes.map(stroke => groupedStrokeIds.includes(stroke.id) ? { ...stroke, groupId: null } : stroke);
       groupedStrokeIds = [];
+    }
+    if (wholeGroups.length) {
+      const edits = new Map(groupEdits);
+      for (const group of wholeGroups) edits.set(group.id, null);
+      groupEdits = edits;
     }
     env.typstBlocks = env.typstBlocks.filter(block => !ids.has(block.id));
     for (const image of env.images) if (ids.has(image.id) && image.url.startsWith("blob:")) URL.revokeObjectURL(image.url);
@@ -379,10 +664,10 @@ export function createSelection(env: SelectionEnvironment) {
   /// Arrow-key movement for the current selection; batched through the ink debounce so
   /// holding a key produces one committed action.
   function nudgeSelection(dx: number, dy: number): boolean {
+    if (mixedGesture) return true;
     if (lassoObjectIds.length) {
       beginMixedTransform(); previewMixedTransform({ x: dx, y: dy }, 1, { x: 0, y: 0 });
-      mixedTransformBase = null;
-      env.scheduleInkCommit(notice("workspace.movedSelection"));
+      endMixedTransform(false, true);
       return true;
     }
     if (selectedTypstId) {
@@ -475,7 +760,8 @@ export function createSelection(env: SelectionEnvironment) {
     const ids = new Set(selection.strokes);
     const objectIds = new Set(selection.objects);
     const selectedImages = env.images.filter(image => objectIds.has(image.id));
-    const canonicalObjects = env.activeSnapshot?.page.objects ?? [];
+    const canonicalObjects = (env.activeSnapshot?.page.objects ?? []).filter(object => groupEdits.get(object.id) !== null)
+      .map(object => object.type === "group" ? { ...object, ...groupEdits.get(object.id) } : object);
     // Capture every value before fetching bytes; selection and page state may change meanwhile.
     const bundle: ClipboardBundle = {
       token: crypto.randomUUID(),
@@ -665,6 +951,9 @@ export function createSelection(env: SelectionEnvironment) {
     const now = new Date().toISOString();
     if (groups.length) env.addCopiedGroups?.(groups.map((group) => ({
       ...group, id: copies.get(group.id)!, childIds: group.childIds.map((id) => copies.get(id)!),
+      ...(group.stretch ? { stretch: { ...group.stretch, parts: group.stretch.parts.map(part => ({
+        ...part, childId: copies.get(part.childId)!,
+      })) } } : {}),
       x: group.x + shift.dx, y: group.y + shift.dy, zIndex: zIndex++, readingOrder: readingOrder++,
       groupId: parents.get(group.id) ?? null, createdAt: now, modifiedAt: now,
       addonData: pastedAddonData(group.addonData, copies, destination),
@@ -696,7 +985,13 @@ export function createSelection(env: SelectionEnvironment) {
     contextMenu = { x: clientX, y: clientY, at: env.navigation.pagePointAt(clientX, clientY) };
   }
 
-  function canvasContextMenu(event: MouseEvent) {
+  let lastCanvasPointer: { type: string; time: number } | undefined;
+
+  function noteCanvasPointer(event: PointerEvent) {
+    lastCanvasPointer = { type: event.pointerType, time: event.timeStamp };
+  }
+
+  function canvasContextMenu(event: MouseEvent & { pointerType?: string }) {
     // A pen's barrel press is a tool, handled on the ink surface, which cancels the menu there.
     if (event.defaultPrevented) return;
     const target = event.target instanceof Element ? event.target : null;
@@ -705,6 +1000,9 @@ export function createSelection(env: SelectionEnvironment) {
     event.preventDefault();
     // Windows/browser touch right-taps can arrive even after the long-press timer was cancelled.
     if (!nativeContextMenuAllowed(event)) return;
+    // A Windows pen hold can also arrive as a compatibility mouse event.
+    if (lastCanvasPointer && (lastCanvasPointer.type === "pen" || lastCanvasPointer.type === "touch") &&
+      event.timeStamp - lastCanvasPointer.time < 1500) return;
     openContextMenu(event.clientX, event.clientY);
   }
 
@@ -756,7 +1054,12 @@ export function createSelection(env: SelectionEnvironment) {
     }
     const context = env.editContext();
     const url = URL.createObjectURL(file);
-    const dimensions = await imageDimensions(url);
+    const dimensions = await imageDimensions(url).catch(() => {
+      URL.revokeObjectURL(url);
+      if (context.current()) env.status = notice("workspace.thePastedImageCouldNotBeDecoded");
+      return null;
+    });
+    if (!dimensions) return;
     const filename = `pasted-${crypto.randomUUID()}.${extensionForMime(file.type)}`;
 
     // Store the original once, here. Commits then reference the asset by path instead of
@@ -803,6 +1106,86 @@ export function createSelection(env: SelectionEnvironment) {
     editingShapeId = null;
     env.status = notice("workspace.pastedOneOriginalImage");
     env.queueCommit(notice("workspace.pastedImage"));
+  }
+
+  /** How many things Align and Distribute would move: whole groups, loose objects, the ink. */
+  const alignCount = $derived.by(() => {
+    const live = new Set([...env.shapes, ...env.images, ...env.typstBlocks].map(object => object.id));
+    const chosen = new Set(lassoObjectIds);
+    const taken = new Set<string>();
+    let count = selectedStrokeIds.length ? 1 : 0;
+    for (const group of shapeGroups) {
+      if (!group.childIds.every(id => chosen.has(id))) continue;
+      group.childIds.forEach(id => taken.add(id));
+      count++;
+    }
+    return count + lassoObjectIds.filter(id => live.has(id) && !taken.has(id)).length;
+  });
+
+  const INK_UNIT = "\u0000ink";
+
+  /** The selection as things that move whole, with the rotated page box of each. */
+  function alignUnits() {
+    const boxes = objectBoxes();
+    const chosen = new Set(lassoObjectIds);
+    const taken = new Set<string>();
+    const units: (AlignUnit & { members: string[]; group?: (typeof shapeGroups)[number] })[] = [];
+    for (const group of shapeGroups) {
+      if (!group.childIds.every(id => chosen.has(id))) continue;
+      const parts = group.childIds.flatMap(id => boxes.get(id) ?? []);
+      if (!parts.length) continue;
+      group.childIds.forEach(id => taken.add(id));
+      units.push({ id: group.id, box: unionBounds(parts), members: [...group.childIds], group });
+    }
+    for (const id of lassoObjectIds) {
+      const box = boxes.get(id);
+      if (box && !taken.has(id)) units.push({ id, box, members: [id] });
+    }
+    const ink = selectedStrokeIds.length ? selectionBounds(env.strokes, selectedStrokeIds) : null;
+    if (ink) units.push({ id: INK_UNIT, box: ink, members: [] });
+    return units;
+  }
+
+  /** Applies one delta per unit as a single change, so one undo step puts the selection back. */
+  function applyUnitDeltas(deltas: Map<string, Point>, label: UiText) {
+    const shifts = new Map<string, Point>();
+    const edits = new Map(groupEdits);
+    let ink: Point | null = null;
+    for (const unit of alignUnits()) {
+      const delta = deltas.get(unit.id);
+      if (!delta || (Math.abs(delta.x) < 1e-9 && Math.abs(delta.y) < 1e-9)) continue;
+      unit.members.forEach(id => shifts.set(id, delta));
+      if (unit.group) edits.set(unit.group.id, { x: unit.group.x + delta.x, y: unit.group.y + delta.y,
+        scale: unit.group.scale, rotation: unit.group.rotation });
+      if (unit.id === INK_UNIT) ink = delta;
+    }
+    if (!shifts.size && !ink) return;
+    groupEdits = edits;
+    env.shapes = env.shapes.map(shape => {
+      const delta = shifts.get(shape.id);
+      return delta ? { ...shape, x: shape.x + delta.x, y: shape.y + delta.y } : shape;
+    });
+    env.images = env.images.map(image => {
+      const delta = shifts.get(image.id);
+      return delta ? { ...image, x: image.x + delta.x, y: image.y + delta.y } : image;
+    });
+    env.typstBlocks = env.typstBlocks.map(block => {
+      const delta = shifts.get(block.id);
+      return delta ? { ...block, transform: { ...block.transform, x: block.transform.x + delta.x, y: block.transform.y + delta.y } } : block;
+    });
+    if (ink) env.strokes = moveSelected(env.strokes, selectedStrokeIds, ink);
+    env.queueCommit(label);
+    env.status = label;
+  }
+
+  function alignSelection(mode: AlignMode) {
+    if (alignCount < 2) return;
+    applyUnitDeltas(alignDeltas(alignUnits(), mode), notice("selectionMenu.alignedSelection"));
+  }
+
+  function distributeSelection(axis: DistributeAxis) {
+    if (alignCount < 3) return;
+    applyUnitDeltas(distributeDeltas(alignUnits(), axis), notice("selectionMenu.distributedSelection"));
   }
 
   function selectedObjectId(): string | null {
@@ -880,9 +1263,18 @@ export function createSelection(env: SelectionEnvironment) {
     let anchor: ViewRect | null = null;
     const objectId = selectedObjectId();
     if (objectId) {
-      anchor = env.workspace
-        .querySelector<HTMLElement>(`.active-page [data-object-id="${CSS.escape(objectId)}"]`)
-        ?.getBoundingClientRect() ?? null;
+      // A selected shape draws its handles in a second layer under the same id; the rotate handle
+      // sits above the outline, so placing the bar against the outline alone covered it.
+      const rects = [...env.workspace
+        .querySelectorAll<Element>(`.active-page [data-object-id="${CSS.escape(objectId)}"]`)]
+        .map((element) => element.getBoundingClientRect());
+      if (rects.length) {
+        const left = Math.min(...rects.map((rect) => rect.left));
+        const top = Math.min(...rects.map((rect) => rect.top));
+        const right = Math.max(...rects.map((rect) => rect.right));
+        const bottom = Math.max(...rects.map((rect) => rect.bottom));
+        anchor = { left, top, right, bottom, width: right - left, height: bottom - top };
+      }
     } else {
       const bounds = env.regionBounds ?? mixedSelectionBounds ?? selectionBounds(env.strokes, inkActionIds());
       const frame = env.pageFrame?.getBoundingClientRect();
@@ -891,8 +1283,8 @@ export function createSelection(env: SelectionEnvironment) {
         const topLeft = pageToScreen({ x: bounds.left, y: bounds.top }, frame, view);
         const bottomRight = pageToScreen({ x: bounds.right, y: bounds.bottom }, frame, view);
         anchor = {
-          left: topLeft.x, top: topLeft.y, right: bottomRight.x, bottom: bottomRight.y,
-          width: bottomRight.x - topLeft.x, height: bottomRight.y - topLeft.y,
+          left: topLeft.x, top: topLeft.y - (selectedGroup ? 48 : 0), right: bottomRight.x, bottom: bottomRight.y,
+          width: bottomRight.x - topLeft.x, height: bottomRight.y - topLeft.y + (selectedGroup ? 48 : 0),
         };
       }
     }
@@ -984,12 +1376,30 @@ export function createSelection(env: SelectionEnvironment) {
     return "png";
   }
   function dispose() {
+    endWasmPreview();
     if (selectionToolbarFrame) cancelAnimationFrame(selectionToolbarFrame);
     selectionToolbarFrame = undefined;
   }
   return {
     dispose,
+    selectGroup,
+    selectShape,
+    enterGroup,
+    exitGroup,
+    ungroupShapes,
+    shapeGroupFor,
+    get selectedGroup() { return selectedGroup; },
+    get previewGroup() { return previewGroup; },
+    get enteredGroup() { return enteredGroup; },
+    get groupEdits() { return groupEdits; },
+    set groupEdits(value: typeof groupEdits) { groupEdits = value; },
     lassoSelection,
+    moveSnap,
+    placementSnapFrames: () => snapFrames(objectBoxes(), new Set()),
+    get snapGuides() { return snapGuides; },
+    get alignCount() { return alignCount; },
+    alignSelection,
+    distributeSelection,
     beginMixedTransform,
     previewMixedTransform,
     endMixedTransform,
@@ -1007,6 +1417,7 @@ export function createSelection(env: SelectionEnvironment) {
     pasteBundle,
     openContextMenu,
     canvasContextMenu,
+    noteCanvasPointer,
     fromContext,
     handlePaste,
     selectedObjectId,
@@ -1018,6 +1429,7 @@ export function createSelection(env: SelectionEnvironment) {
     changeVisualOrder,
     changeReadingOrder,
     get selectedStrokeIds() { return selectedStrokeIds; },
+    get selectedInk() { return selectedInk; },
     set selectedStrokeIds(value: typeof selectedStrokeIds) { selectedStrokeIds = value; },
     get groupedStrokeIds() { return groupedStrokeIds; },
     set groupedStrokeIds(value: typeof groupedStrokeIds) { groupedStrokeIds = value; },
@@ -1034,6 +1446,12 @@ export function createSelection(env: SelectionEnvironment) {
     get lassoObjectIds() { return lassoObjectIds; },
     set lassoObjectIds(value: typeof lassoObjectIds) { lassoObjectIds = value; },
     get mixedStrokePreview() { return mixedStrokePreview; },
+    get previewShapes() { return previewShapes; },
+    get wasmMarks() { return wasmMarks; },
+    get wasmOwner() { return wasmAddon; },
+    previewShapeGhost,
+    get previewImages() { return previewImages; },
+    get previewBlocks() { return previewBlocks; },
     get selectionReturnTo() { return selectionReturnTo; },
     set selectionReturnTo(value: typeof selectionReturnTo) { selectionReturnTo = value; },
     get directObjectInput() { return directObjectInput; },

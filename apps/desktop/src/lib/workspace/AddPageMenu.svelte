@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { focusTrap, isSheetCommitKey } from "./focus";
   import type { Snippet } from "svelte";
   import { t, formatNumber, displayLocale } from "../i18n";
   import { dismissable } from "./dismiss";
@@ -21,6 +22,8 @@
    * Position and paper are remembered by the caller rather than reset each time it opens.
    */
   let {
+    editBackground = false,
+    trigger,
     generators,
     where,
     groups,
@@ -41,6 +44,8 @@
     onOrientationChange,
     onClose,
   }: {
+    editBackground?: boolean;
+    trigger?: HTMLElement;
     generators?: Snippet<[import("../model").PagePosition]>;
     where: AddPageWhere;
     groups: AddPageGroup[];
@@ -143,7 +148,7 @@
   );
 
   const addLabel = $derived(
-    behavior.pdf ? $t("workspace.importPDF")
+    editBackground ? $t("workspace.applyBackground") : behavior.pdf ? $t("workspace.importPDF")
       : behavior.kind === "calculation-import" ? $t("calculation.import")
       : behavior.calculation ? (selected?.id === "calculation-part" ? $t("calculation.continuePage") : $t("calculation.addPage"))
       : count > 1 ? $t("workspace.addPages", { count }) : $t("workspace.addPage"),
@@ -153,12 +158,12 @@
     {
       key: "size",
       label: $t("workspace.size"),
-      value: behavior.calculation ? $t("calculation.geometry") : behavior.pdf ? $t("calculation.fromPDF") : `${sizes.find((size) => size.id === sizeId)?.name ?? ""} ${orientation === "portrait" ? $t("library.portrait") : $t("library.landscape")} · ${readout}`,
+      value: editBackground ? readout : behavior.calculation ? $t("calculation.geometry") : behavior.pdf ? $t("calculation.fromPDF") : `${sizes.find((size) => size.id === sizeId)?.name ?? ""} ${orientation === "portrait" ? $t("library.portrait") : $t("library.landscape")} · ${readout}`,
     },
     { key: "paper", label: $t("workspace.paper"), value: behavior.paper ? tones.find((tone) => tone.id === toneId)?.name ?? "" : behavior.calculation ? $t("calculation.cellContent") : $t("calculation.fromPDF") },
     { key: "ruling", label: $t("calculation.source"), value: behavior.pdf ? $t("calculation.fromPDF") : (selected?.label ?? "") },
     { key: "where", label: $t("workspace.where"), value: CHOICES.find(choice => choice.value === (canPlaceRelative ? where : "last"))?.label ?? "" },
-  ]);
+  ].filter(row => !editBackground || row.key !== "where"));
 
   function commit(keepOpen: boolean) {
     if (!selected || blocked) return;
@@ -167,7 +172,7 @@
       effectiveCount,
       behavior.pdf ? { pdfPages: pdfPages.trim() } : undefined,
     );
-    if (keepOpen) added += effectiveCount;
+    if (keepOpen && !editBackground) added += effectiveCount;
     else onClose();
   }
 
@@ -206,28 +211,10 @@
     items[next].click();
   }
 
-  /// Enter commits from wherever the writer is, and Tab stays inside the panel so a keyboard
-  /// writer cannot land behind it on the page it is covering.
   function keydown(event: KeyboardEvent) {
-    if (event.key === "Enter" && !(event.target as HTMLElement).closest(".add, .generators")) {
-      event.preventDefault();
-      commit(event.shiftKey);
-      return;
-    }
-    if (event.key !== "Tab" || !panel) return;
-    const stops = [...panel.querySelectorAll<HTMLElement>("button:not(:disabled)")].filter(
-      (stop) => stop.tabIndex >= 0,
-    );
-    if (stops.length < 2) return;
-    const first = stops[0];
-    const last = stops[stops.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
+    if (!isSheetCommitKey(event)) return;
+    event.preventDefault();
+    commit(event.shiftKey);
   }
 
   /// Opens on the commit: the panel already carries a sensible page, so Enter is a complete
@@ -239,27 +226,29 @@
 
 <div
   bind:this={panel}
- 
-  use:dismissable={onClose}
+  use:focusTrap={trigger}
+  use:dismissable={{ onClose, trigger }}
   class="add-page-panel"
   role="dialog"
+  aria-modal="true"
   tabindex="-1"
-  aria-label={$t("workspace.addPage")}
+  aria-label={$t(editBackground ? "workspace.pageBackground" : "workspace.addPage")}
   onkeydown={keydown}
 >
   <header>
     <div class="subject">
-      <strong>{$t("workspace.addPage")}</strong>
-      <span class="destination">{destination}</span>
+      <strong>{$t(editBackground ? "workspace.pageBackground" : "workspace.addPage")}</strong>
+      {#if !editBackground}<span class="destination">{destination}</span>{/if}
     </div>
 
-    <div class="run" role="group" aria-label={$t("workspace.howManyPages")}>
+    {#if !editBackground}<div class="run" role="group" aria-label={$t("workspace.howManyPages")}>
       <span class="run-label">{$t("workspace.pages")}</span>
       <button type="button" aria-label={$t("workspace.oneFewerPage")} disabled={behavior.single || count <= 1} onclick={() => step(-1)}>−</button>
       <output aria-live="polite">{effectiveCount}</output>
       <button type="button" aria-label={$t("workspace.oneMorePage")} disabled={behavior.single || count >= MAX_RUN} onclick={() => step(1)}>+</button>
     </div>
 
+    {/if}
     <button type="button" class="close" aria-label={$t("library.close")} onclick={onClose}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
     </button>
@@ -268,7 +257,7 @@
   <div class="body">
     <!-- Column A. Everything that decides the shape of the page, visible at once. -->
     <div class="settings">
-      <section>
+      {#if !editBackground}<section>
         <div class="eyebrow">{$t("workspace.where")}</div>
         <div class="row" role="radiogroup" aria-label={$t("workspace.whereTheNewPageGoes")}>
           {#each CHOICES as choice (choice.value)}
@@ -329,6 +318,7 @@
         {/each}
       </div>
 
+      {/if}
       <section inert={!behavior.paper} class:muted={!behavior.paper}>
         <div class="eyebrow">{$t("workspace.paper")}</div>
         <div class="row" role="radiogroup" aria-label={$t("library.paperColour")}>
@@ -462,28 +452,30 @@
     </div>
 
     <!-- Column C. Not a swatch of the paper: the page, at the proportions it will have. -->
-    <div class="preview">
-      <div class="eyebrow">{$t("workspace.preview")}</div>
-      <div class="stage">
-        <div class="sheet-preview" class:pdf={behavior.pdf} style:aspect-ratio={behavior.calculation ? 1.45 : previewAspect} style:--ratio={behavior.calculation ? 1.45 : previewAspect}>
-          {#if behavior.pdf}
-            <span class="badge big">PDF</span>
-          {:else if behavior.calculation}
-            <div class="calculation-preview" aria-hidden="true"><span class="code-line"></span><span class="code-line short"></span><svg viewBox="0 0 100 45"><path d="M5 4v35h90" stroke="#aebac2" fill="none"/><path d="M8 28C24 2 35 1 47 23s28 24 45-10" stroke="#4e8297" stroke-width="2" fill="none"/></svg></div>
-          {:else if selected?.preview}
-            {@html selected.preview}
-          {/if}
-        </div>
-      </div>
-
-      <dl class="summary">
-        {#each summary as row (row.key)}
-          <div>
-            <dt>{row.label}</dt>
-            <dd>{row.value}</dd>
+    <div class="preview-column">
+      <div class="preview">
+        <div class="eyebrow">{$t("workspace.preview")}</div>
+        <div class="stage">
+          <div class="sheet-preview" class:pdf={behavior.pdf} style:aspect-ratio={behavior.calculation ? 1.45 : previewAspect} style:--ratio={behavior.calculation ? 1.45 : previewAspect}>
+            {#if behavior.pdf}
+              <span class="badge big">PDF</span>
+            {:else if behavior.calculation}
+              <div class="calculation-preview" aria-hidden="true"><span class="code-line"></span><span class="code-line short"></span><svg viewBox="0 0 100 45"><path d="M5 4v35h90" stroke="#aebac2" fill="none"/><path d="M8 28C24 2 35 1 47 23s28 24 45-10" stroke="#4e8297" stroke-width="2" fill="none"/></svg></div>
+            {:else if selected?.preview}
+              {@html selected.preview}
+            {/if}
           </div>
-        {/each}
-      </dl>
+        </div>
+
+        <dl class="summary">
+          {#each summary as row (row.key)}
+            <div>
+              <dt>{row.label}</dt>
+              <dd>{row.value}</dd>
+            </div>
+          {/each}
+        </dl>
+      </div>
 
       <div class="commit">
         <button
@@ -492,17 +484,18 @@
           disabled={blocked}
           onclick={(event) => commit(event.shiftKey)}
         >{addLabel}</button>
-        <span class="note">
+        {#if !editBackground}<span class="note">
           {added > 0 ? $t("workspace.addedPanelStillOpen", { "added": added }) : $t("workspace.holdShiftToAddAndKeepThis")}
         </span>
+        {/if}
       </div>
     </div>
   </div>
 
-  <footer>
+  {#if !editBackground}<footer>
     <span>{$t("workspace.addAddAndKeepOpenEscClose")}</span>
     <span>{importing ? $t("workspace.pdfImportPaperIgnored") : `${selected?.label ?? ""} · ${sizes.find((size) => size.id === sizeId)?.name ?? ""}`}</span>
-  </footer>
+  </footer>{/if}
 </div>
 
 <style>
@@ -906,7 +899,9 @@
   }
 
   /* Column C. The page on the desk. */
-  .preview {
+  .preview { display: contents; }
+
+  .preview-column {
     --stage-w: 230px;
     --stage-h: 300px;
     display: flex;
@@ -1016,14 +1011,17 @@
      before it gives up the preview. */
   @media (max-width: 1120px) {
     .settings { width: 232px; padding: 12px; }
-    .preview { --stage-w: 192px; --stage-h: 250px; width: 224px; padding: 12px; }
+    .preview-column { --stage-w: 192px; --stage-h: 250px; width: 224px; padding: 12px; }
     .cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .body { height: min(480px, calc(100vh - 200px)); }
   }
 
   /* Below this there is no honest way to show a page and a library side by side. */
   @media (max-width: 880px) {
+    .body { display: grid; grid-template-columns: minmax(0, 232px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+    .settings { width: auto; }
     .preview { display: none; }
+    .preview-column { grid-column: 1 / -1; width: auto; }
     .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 

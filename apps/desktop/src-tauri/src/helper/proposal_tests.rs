@@ -420,3 +420,121 @@ async fn proposal_insert_and_helper_reads_obey_lock_order() {
     client.cancel().await.unwrap();
     server.await.unwrap();
 }
+
+impl Test {
+    fn blocks_args(&self, source: &str) -> Value {
+        json!({"page":"page-001","proposalBase":self.base,"items":[{"source":source,"placement":"below_selection"}],"summary":"Add block"})
+    }
+
+    async fn propose_blocks(&self, source: &str) -> Proposal {
+        let result = self
+            .bridge
+            .propose("propose_blocks", self.blocks_args(source))
+            .await
+            .unwrap();
+        self.bridge.helper.inner.lock().unwrap().sessions["test"].proposals
+            [result["id"].as_str().unwrap()]
+        .clone()
+    }
+}
+
+#[tokio::test]
+async fn pending_blocks_append_in_insert_order_with_separate_undo() {
+    let t = Test::new();
+    let mut history = storage::NotebookHistory::default();
+    let before = storage::observe_notebook(&t.root, &mut history).unwrap();
+    let first = t.propose_blocks("First").await;
+    let second = t.propose_blocks("Second").await;
+
+    let first_saved = t.insert(&first, &mut history).unwrap();
+    let second_saved = t.insert(&second, &mut history).unwrap();
+    let second_fields = second_saved.snapshot.page.objects.last().unwrap().fields();
+    assert_eq!(second_fields.id, second.items[0].object.fields().id);
+    assert_eq!(
+        second_fields.reading_order as usize,
+        before.page.reading_order.len() + 1
+    );
+    let undone = storage::undo_notebook(&t.root, &mut history).unwrap();
+    assert_eq!(
+        undone.snapshot.page.reading_order,
+        first_saved.snapshot.page.reading_order
+    );
+    let undone = storage::undo_notebook(&t.root, &mut history).unwrap();
+    assert_eq!(
+        undone.snapshot.page.reading_order,
+        before.page.reading_order
+    );
+}
+
+#[tokio::test]
+async fn same_page_batch_appends_both_block_children() {
+    let t = Test::new();
+    let before = storage::open_notebook(&t.root).unwrap();
+    let result = t
+        .bridge
+        .propose(
+            "propose_batch",
+            json!({
+                "summary":"Add two blocks",
+                "items":[
+                    {"tool":"propose_blocks","arguments":t.blocks_args("First")},
+                    {"tool":"propose_blocks","arguments":t.blocks_args("Second")}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let mut store = crate::notebook::HistoryStore::default();
+    let saved = apply_batch(
+        &t.bridge.helper,
+        None,
+        &t.root,
+        &mut store,
+        &before.page.id,
+        ProposalInsert {
+            proposal_id: result["id"].as_str().unwrap().into(),
+            proposal_version: result["version"].as_u64().unwrap(),
+        },
+        vec!["item-0".into(), "item-1".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        saved.snapshot.page.reading_order.len(),
+        before.page.reading_order.len() + 2
+    );
+}
+
+#[tokio::test]
+async fn proposed_block_appends_above_ink() {
+    let t = Test::new();
+    let mut history = storage::NotebookHistory::default();
+    let mut current = storage::observe_notebook(&t.root, &mut history).unwrap();
+    current.ink_layers[0].strokes[0].z_index = 100;
+    storage::commit_notebook(&t.root, &mut history, current).unwrap();
+    let proposal = t.propose_blocks("Above ink").await;
+    let saved = t.insert(&proposal, &mut history).unwrap();
+    assert_eq!(
+        saved.snapshot.page.objects.last().unwrap().fields().z_index,
+        101
+    );
+}
+
+#[test]
+fn proposal_diagnostics_are_relative_to_the_block_body() {
+    let root = tempfile::tempdir().unwrap();
+    let error = compile(
+        root.path(),
+        "#undefined()",
+        100.0,
+        &goodtype_typst::GrantedFiles::new(),
+        "// style\n// style\n// style",
+    )
+    .unwrap_err();
+    let diagnostics: Value = serde_json::from_str(&error).unwrap();
+    assert_eq!(diagnostics[0]["line"], 1);
+}
+
+#[test]
+fn proposal_compile_requests_are_offline() {
+    assert!(!block_compile_request("Text", 100.0, "").allow_remote_packages);
+}

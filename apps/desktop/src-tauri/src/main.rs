@@ -3,6 +3,7 @@
 mod addons;
 mod computation;
 mod export;
+mod handoff;
 mod helper;
 mod library;
 mod notebook;
@@ -22,8 +23,15 @@ fn main() {
     if updates::install::helper_entry() {
         return;
     }
+    let handoff = std::env::args()
+        .nth(1)
+        .filter(|arg| arg.starts_with("goodtype://"));
+    if handoff::forward(handoff.as_deref()) {
+        return;
+    }
     tauri::Builder::default()
         .manage(updates::install::Pending::default())
+        .manage(handoff::Intake::default())
         .plugin(tauri_plugin_dialog::init())
         .manage(notebook::NotebookHistories::default())
         .manage(workspace::AllowedRoots::default())
@@ -38,11 +46,12 @@ fn main() {
         .manage(addons::objects::Reactions::default())
         .manage(addons::selection::Proposals::default())
         .manage(addons::contributions::PendingForms::default())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             if let Err(error) = addons::content::setup(&handle) {
                 eprintln!("Content package setup failed: {error}");
             }
+            let _ = settings::initialize_developer_mode(&handle);
             if let Err(error) = addons::manager::startup(&handle) {
                 eprintln!("Addon startup verification failed: {error}");
             }
@@ -65,9 +74,26 @@ fn main() {
                 );
             }
             updates::install::confirm_start();
+            handoff::startup(handle, handoff.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            handoff::handoff_open_entries,
+            handoff::handoff_open_source,
+            handoff::handoff_pick_folder,
+            handoff::handoff_dismiss,
+            handoff::handoff_retry,
+            handoff::handoff_error,
+            handoff::handoff_forget,
+            handoff::handoff_registration_status,
+            handoff::handoff_destination,
+            handoff::handoff_change_link,
+            handoff::handoff_set_follower,
+            handoff::handoff_accept,
+            handoff::handoff_state,
+            handoff::handoff_set_folder,
+            handoff::handoff_sources,
+            handoff::handoff_proposals,
             helper::codex::helper_codex_status,
             helper::codex::helper_codex_run,
             helper::codex::helper_codex_stop,
@@ -79,6 +105,8 @@ fn main() {
             helper::proposals::helper_request_change,
             helper::proposals::helper_edit_proposal,
             notebook::insert_helper_proposal,
+            helper::helper_cancel_job,
+            notebook::helper_apply_batch,
             notebook::invoke_addon_selection,
             notebook::insert_addon_proposal,
             addons::selection::addon_selection_commands,
@@ -103,6 +131,7 @@ fn main() {
             helper::helper_revoke_attachment,
             helper::helper_revoke_notebook,
             helper::helper_context_reply,
+            helper::helper_pdf_search_reply,
             helper::helper_answer_connection,
             helper::helper_answer_scope,
             helper::helper_revoke,
@@ -125,9 +154,9 @@ fn main() {
             library::set_library_favourite,
             library::list_library_favourites,
             addons::addon_catalog,
+            addons::wasm::addon_wasm_bytes,
             addons::content::addon_content,
             notebook::insert_content_shape,
-            #[cfg(debug_assertions)]
             addons::content::addon_sideload_content,
             addons::addon_install,
             addons::addon_update,
@@ -151,7 +180,6 @@ fn main() {
             addons::import::import_start,
             workspace::phase0_notebook_root,
             workspace::pick_notebook_root,
-            workspace::open_recent_root,
             workspace::resume_notebook_root,
             workspace::resume_notebook_session,
             workspace::record_notebook_opened,
@@ -162,8 +190,6 @@ fn main() {
             settings::load_app_settings,
             settings::save_app_settings,
             settings::list_recent_notebooks,
-            settings::set_notebook_pinned,
-            settings::remove_recent_notebook,
             notebook::create_notebook,
             notebook::open_notebook,
             notebook::open_page,
@@ -197,6 +223,7 @@ fn main() {
             notebook::undo_page_structure,
             notebook::redo_page_structure,
             notebook::search_notebook,
+            notebook::list_pdf_background_pages,
             notebook::list_recovery_candidates,
             notebook::restore_recovery_candidate,
             notebook::discard_recovery_candidate,
@@ -219,6 +246,7 @@ fn main() {
             export::render_notebook_cover,
             recognition::recognition_capabilities,
             recognition::recognize_ink_text,
+            recognition::index_handwriting,
             recognition::recognize_ink_math,
             recognition::prepare_math_recognition,
             addons::recognize::remove_math_recognizer,

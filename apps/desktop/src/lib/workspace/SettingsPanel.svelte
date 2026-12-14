@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { focusTrap } from "./focus";
   import AppUpdates from "./AppUpdates.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import AddonSettings from "./addons/AddonSettings.svelte";
@@ -118,7 +119,6 @@
   let groupId = $state(untrack(() => initialGroup));
   $effect(() => { if (!groups.some(group => group.id === groupId)) groupId = "appearance"; });
   let query = $state("");
-  let panel = $state<HTMLElement>();
   let field = $state<HTMLInputElement>();
 
   const group = $derived<SettingGroup>(
@@ -130,12 +130,16 @@
     addon.settings.filter(field => matchesField(addon, field, query, $addonLocale)).length, 0));
   const searching = $derived(query.trim().length > 0);
 
+  let confirmDeveloper = $state(false);
+
   function apply(item: SettingItem, value: boolean | string | number) {
     if (item.id === "inlineTextFont" && onFontChange) { onFontChange(value as string); return; }
+    if (item.id === "developerMode" && settings.developerModeForced) return;
+    if (item.id === "developerMode" && value === true) { confirmDeveloper = true; return; }
     const control = item.control;
     if (control.kind === "toggle") onChange(control.write(settings, value as boolean));
     else if (control.kind === "choice" || control.kind === "select") onChange(control.write(settings, value as string));
-    else if (control.kind === "slider") onChange(control.write(settings, value as number));
+    else if (control.kind === "slider" || control.kind === "number") onChange(control.write(settings, value as number));
   }
 
   /// Arrow keys walk the category list, the way they walk every other group in this app.
@@ -160,33 +164,20 @@
         query = "";
         void tick().then(() => field?.focus());
       } else onClose();
-      return;
-    }
-    if (event.key !== "Tab" || !panel) return;
-    const stops = [...panel.querySelectorAll<HTMLElement>("button, input, select, summary")].filter(
-      (stop) => !(stop as HTMLButtonElement).disabled && stop.tabIndex >= 0 && stop.getClientRects().length > 0,
-    );
-    if (stops.length < 2) return;
-    const first = stops[0];
-    const last = stops[stops.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
     }
   }
 
   /// Opens on the search field: with enough preferences, naming one is faster than finding it.
   $effect(() => {
-    field?.focus();
+    const search = field;
+    if (search) queueMicrotask(() => search.focus());
   });
 </script>
 
 {#snippet control(item: SettingItem)}
   {#if item.control.kind === "toggle"}
     {@const on = item.control.read(settings)}
+    {#if item.id === "developerMode" && settings.developerModeForced}<span class="hint">{$t("developer.forced")}</span>{/if}
     <button
       type="button"
       role="switch"
@@ -252,6 +243,25 @@
       />
       <output>{item.control.format(value)}</output>
     </div>
+  {:else if item.control.kind === "number"}
+    {@const control = item.control}
+    <!-- Applied on change (blur or Enter), so typing "25" never saves a 2 on the way. -->
+    <input
+      class="number"
+      type="number"
+      inputmode="numeric"
+      min={control.min}
+      max={control.max}
+      step="1"
+      value={control.read(settings)}
+      aria-label={item.label}
+      onchange={(event) => {
+        const input = event.currentTarget;
+        const value = input.valueAsNumber;
+        if (Number.isFinite(value)) apply(item, value);
+        input.value = String(control.read(settings));
+      }}
+    />
   {/if}
 {/snippet}
 
@@ -269,7 +279,7 @@
 <div class="panel-scrim" role="presentation" data-preserve-selection>
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    bind:this={panel}
+    use:focusTrap
     class="panel"
     role="dialog"
     aria-modal="true"
@@ -299,6 +309,10 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
       </button>
     </header>
+
+    {#if settings.settingsSetAside}
+      <p class="set-aside" role="alert">{$t("settings.damagedFileSetAside")}</p>
+    {/if}
 
     <div class="body">
       <!-- Categories rather than a longer column: reaching a preference should not mean
@@ -354,7 +368,7 @@
               {/if}
               {@render setting(item)}
             {/each}
-            {#if group.id === "updates"}{#key settings.includeBetaReleases}<AppUpdates restart={actions.restartForUpdate} beta={settings.includeBetaReleases} />{/key}{/if}
+            {#if group.id === "updates"}{#key settings.includeBetaReleases}<AppUpdates autoCheck={initialGroup === "updates"} restart={actions.restartForUpdate} beta={settings.includeBetaReleases} />{/key}{/if}
             {#if group.id === "aiHelper" && settings.aiHelper.enabled}<CodexSettings {settings} {onChange} /><HelperSetup />{/if}
           </div>
         {/if}
@@ -367,6 +381,13 @@
   <ConfirmDialog title={$t("addons.manager.resetTitle")} detail={$t("addons.manager.resetDetail")}
     confirmLabel={$t("addons.manager.resetPolicy")} onCancel={() => confirmReset = false}
     onConfirm={() => void resetPolicy()} />
+{/if}
+
+{#if confirmDeveloper}
+  <ConfirmDialog title={$t("developer.title")} detail={$t("developer.confirm")}
+    confirmLabel={$t("developer.enable")}
+    onCancel={() => { confirmDeveloper = false; }}
+    onConfirm={() => { confirmDeveloper = false; onChange({ ...settings, developerMode: true }); }} />
 {/if}
 
 <style>
@@ -548,6 +569,15 @@
     overflow-y: auto;
   }
 
+  .set-aside {
+    flex: none;
+    margin: 0;
+    padding: 12px 24px;
+    border-bottom: 1px solid var(--edge-soft);
+    font-size: var(--text-sm);
+    line-height: 1.4;
+  }
+
   .pane-head { margin-bottom: 12px; }
   .pane-head h2 { margin: 0; font-size: var(--text-lg); font-weight: 600; line-height: 1.25; }
 
@@ -681,6 +711,8 @@
 
   .slider input { flex: 1; accent-color: var(--blueprint); }
 
+  .number { box-sizing: border-box; width: 96px; height: var(--control); padding: 0 8px 0 12px; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--inset); color: var(--text); color-scheme: dark; font: inherit; font-size: var(--text-md); font-variant-numeric: tabular-nums; }
+
   .slider output {
     min-width: 48px;
     color: var(--text);
@@ -705,7 +737,8 @@
   .choice:focus-visible,
   .settings :global(.run:focus-visible),
   .setting-select:focus-visible,
-  .slider input:focus-visible {
+  .slider input:focus-visible,
+  .number:focus-visible {
     outline: 2px solid var(--blueprint-light);
     outline-offset: 2px;
   }
@@ -719,7 +752,7 @@
   }
 
   @media (pointer: coarse) {
-    .nav button, .close, .run, .search, .setting-select { min-height: var(--control-touch); }
+    .nav button, .close, .run, .search, .setting-select, .number { min-height: var(--control-touch); }
     .close { min-width: var(--control-touch); }
     .choice { min-height: calc(var(--control-touch) - 8px); }
   }

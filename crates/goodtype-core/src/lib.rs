@@ -10,10 +10,11 @@ pub mod paths;
 pub mod pattern;
 pub mod shape;
 pub mod storage;
+pub mod stretch;
 pub mod template;
 
 pub use object::{IdRemap, ObjectFields, PageObject, SourceRef, SourceRole};
-pub use shape::{BezierNode, ShapeGeometry, ShapePoint, ShapeStyle};
+pub use shape::{BezierNode, ShapeCap, ShapeGeometry, ShapePoint, ShapeStyle};
 
 /// The oldest notebook this build still reads and writes.
 pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
@@ -296,6 +297,20 @@ pub struct Transform {
     pub scale_x: f64,
     pub scale_y: f64,
     pub rotation: f64,
+}
+
+impl Transform {
+    /// Where a point in a stroke's own coordinates lands on the page, in points: scale, rotate
+    /// by `rotation` degrees about the stroke origin, then translate. Export and the recognition
+    /// index both place ink through this one function.
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = (x * self.scale_x, y * self.scale_y);
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        (
+            x * cos - y * sin + self.translate_x,
+            x * sin + y * cos + self.translate_y,
+        )
+    }
 }
 
 #[cfg(test)]

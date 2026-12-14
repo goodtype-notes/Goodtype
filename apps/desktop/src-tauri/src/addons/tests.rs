@@ -69,6 +69,7 @@ fn package(tool: &Addon, version: &str, tamper: bool, extra: Option<(&str, &[u8]
 
 fn pin(tool: &Addon, bytes: &[u8]) -> PinnedRelease<'static> {
     PinnedRelease {
+        wasm: None,
         version: VERSION,
         url: Box::leak(format!("{}/v9.9.9/x.zip", tool.release_url()).into_boxed_str()),
         size: bytes.len() as u64,
@@ -85,6 +86,18 @@ fn good_probe(tool: &Addon) -> Result<ToolVersion, String> {
         notebook_schema_version: SCHEMA_VERSION,
         decoder_commit: "abc".into(),
     })
+}
+
+#[test]
+fn every_catalog_addon_carries_its_release_key() {
+    // Without a key the host rejects the whole registry index as soon as it lists the addon.
+    for addon in CATALOG {
+        assert!(
+            addon.public_key.is_some(),
+            "{} has no release key",
+            addon.id
+        );
+    }
 }
 
 #[test]
@@ -217,6 +230,7 @@ fn installs_a_verified_package_and_keeps_it_when_a_later_one_is_bad() {
             (
                 good.clone(),
                 PinnedRelease {
+                    wasm: None,
                     sha256: "00",
                     ..pin(tool, &good)
                 },
@@ -314,6 +328,7 @@ fn a_verified_update_retains_the_previous_release_for_local_rollback() {
         fs::write(&archive, &bytes).unwrap();
         let approved = std::cell::Cell::new(false);
         let release = PinnedRelease {
+            wasm: None,
             version,
             ..pin(tool, &bytes)
         };
@@ -518,6 +533,7 @@ fn contract_needs_matching_protocol_schema_and_pin() {
         );
         assert!(check(&manifest(1, newest), None, None).is_ok());
         let other_release = PinnedRelease {
+            wasm: None,
             version: "1.0.0",
             ..release
         };
@@ -763,6 +779,7 @@ fn real_math_release_installs_and_checks() {
     let sha256 = std::env::var("MATH_RECOGNIZER_RELEASE_SHA256")
         .expect("set MATH_RECOGNIZER_RELEASE_SHA256");
     let release = PinnedRelease {
+        wasm: None,
         version: "0.1.0",
         url: "",
         size: fs::metadata(&archive).unwrap().len(),
@@ -1059,6 +1076,7 @@ fn catalog_exposes_only_frontend_metadata() {
             { "id": "engineering-shapes", "kind": "content", "i18nPrefix": "addons.engineeringShapes" },
             { "id": "study-templates", "kind": "content", "i18nPrefix": "addons.studyTemplates" },
             { "id": "connectors", "kind": "objects", "i18nPrefix": "addons.connectors" },
+            {"id": catalog::OPAL_HANDOFF.id, "kind":"content", "i18nPrefix":"handoff"},
         ])
     );
 }
@@ -1252,6 +1270,8 @@ fn dismiss_leaves_pending_or_reserved_jobs_intact() {
     for activity in [
         Activity::AwaitingApproval {
             approval: Approval {
+                unsigned: false,
+                handoff_folder: None,
                 token: "token".into(),
                 version: VERSION.into(),
                 permissions: vec![],
@@ -1311,4 +1331,223 @@ fn retained_archive_allows_readers_and_denies_writes_and_deletion() {
     );
     drop(retained);
     fs::remove_file(&archive).unwrap();
+}
+
+#[test]
+fn installed_unmet_requirements_disable_loading_without_deleting_package() {
+    let home = tempfile::tempdir().unwrap();
+    let tool = &ONENOTE;
+    let dir = InstallDir(home.path().to_path_buf(), tool);
+    let bytes = package(tool, VERSION, false, None);
+    let archive = home.path().join("good.zip");
+    fs::write(&archive, &bytes).unwrap();
+    install_archive(&dir, &archive, &pin(tool, &bytes), &|_| good_probe(tool)).unwrap();
+    let (_, path) = dir.active().unwrap();
+    // Model a package valid on a newer host, then loaded by this older feature set.
+    let mut declaration = tool.declaration(VERSION);
+    declaration.requires = vec!["future-feature".into()];
+    let bytes = serde_json::to_vec(&declaration).unwrap();
+    fs::write(path.join(manifest::FILE), &bytes).unwrap();
+    let mut inventory: PackageManifest =
+        serde_json::from_slice(&fs::read(path.join(PACKAGE_MANIFEST)).unwrap()).unwrap();
+    let entry = inventory
+        .files
+        .iter_mut()
+        .find(|file| file.path == manifest::FILE)
+        .unwrap();
+    entry.size_bytes = bytes.len() as u64;
+    entry.sha256 = sha(&bytes);
+    fs::write(
+        path.join(PACKAGE_MANIFEST),
+        serde_json::to_vec(&inventory).unwrap(),
+    )
+    .unwrap();
+    let mut provenance: Provenance =
+        serde_json::from_slice(&fs::read(path.join(PROVENANCE)).unwrap()).unwrap();
+    provenance.inventory_sha256 = installation_digest(&path).unwrap();
+    fs::write(
+        path.join(PROVENANCE),
+        serde_json::to_vec(&provenance).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(manager::installed(tool, &path, VERSION, true), Err(manifest::Error::MissingFeatures(features)) if features == ["future-feature"])
+    );
+    assert!(usable_installation(&dir).is_err());
+    assert_eq!(dir.active().unwrap().0, VERSION);
+    assert!(path.join(manifest::FILE).is_file());
+}
+
+#[test]
+#[cfg(feature = "wasm-tier")]
+fn portable_wasm_install_checks_module_without_executable_and_keeps_previous_on_failure() {
+    use serde_json::json;
+    let addon = &catalog::CONNECTORS;
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().join("install"), addon);
+    let module = wat::parse_str(
+        r#"(module (memory (export "memory") 1 128)
+      (func (export "preview") (result i32) i32.const 0)
+      (func (export "commit") (result i32) i32.const 0)
+      (func (export "react") (result i32) i32.const 0))"#,
+    )
+    .unwrap();
+    for (version, digest_ok) in [("1.2.3", true), ("1.2.4", false)] {
+        let mut declaration = serde_json::to_value(addon.declaration(version)).unwrap();
+        declaration["requires"] = json!(["wasm-v0", "path-edit-v0"]);
+        declaration["target"] = json!(WASM_TARGET);
+        declaration.as_object_mut().unwrap().remove("entrypoint");
+        declaration["wasm"] = json!({"module":"module.wasm", "sha256":if digest_ok {sha(&module)} else {"0".repeat(64)}, "abi":"goodtype-wasm-v0"});
+        declaration["reaction"] = json!("wasm");
+        declaration["preview"] = json!("wasm");
+        for tool in declaration["tools"].as_array_mut().unwrap() {
+            tool["entry"] = json!("wasm");
+        }
+        let top = package_folder(addon, version);
+        let manifest_path = format!("{top}/{}", manifest::FILE);
+        let module_path = format!("{top}/module.wasm");
+        let bytes = serde_json::to_vec(&declaration).unwrap();
+        let archive = zip_bytes(&[(&manifest_path, &bytes), (&module_path, &module)]);
+        let file = home.path().join("addon.zip");
+        fs::write(&file, &archive).unwrap();
+        let hash = sha(&archive);
+        let wasm: manifest::Wasm = serde_json::from_value(declaration["wasm"].clone()).unwrap();
+        let pin = PinnedRelease {
+            wasm: Some(&wasm),
+            version,
+            url: "",
+            size: archive.len() as u64,
+            sha256: &hash,
+            decoder_commit: "",
+        };
+        assert_eq!(
+            install_archive(&dir, &file, &pin, &|_| panic!(
+                "Wasm must not probe an executable"
+            ))
+            .is_ok(),
+            digest_ok
+        );
+        assert_eq!(dir.active().unwrap().0, "1.2.3");
+    }
+    let (_, path) = dir.active().unwrap();
+    assert!(manager::installed(addon, &path, "1.2.3", true).is_ok());
+    assert!(!path.join(addon.executable()).exists());
+}
+
+#[test]
+fn startup_restores_an_interrupted_reinstall_and_sweeps_leftovers() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().join("goodnotes-importer"), &GOODNOTES);
+    fs::create_dir(&dir.0).unwrap();
+    let good = package(&GOODNOTES, VERSION, false, None);
+    let archive = home.path().join("good.zip");
+    fs::write(&archive, &good).unwrap();
+    install_archive(&dir, &archive, &pin(&GOODNOTES, &good), &|_| {
+        good_probe(&GOODNOTES)
+    })
+    .unwrap();
+    // Killed between the two renames of a same-version reinstall, after an earlier interrupted
+    // download and removal.
+    let (_, installed) = dir.active().unwrap();
+    fs::rename(&installed, dir.scratch("retired-")).unwrap();
+    assert!(dir.active().is_none());
+    let part = dir.scratch("download-").with_extension("part");
+    fs::write(&part, b"partial").unwrap();
+    let removed = dir.0.with_extension(format!("removed-{}", unique_suffix()));
+    fs::create_dir(&removed).unwrap();
+    fs::write(removed.join("old.exe"), b"old").unwrap();
+    let unrelated = home.path().join("other-importer.removed-1-1");
+    fs::create_dir(&unrelated).unwrap();
+
+    manager::discard_staging(&dir).unwrap();
+
+    assert_eq!(dir.active().unwrap(), (VERSION.to_owned(), installed));
+    assert!(manager::installed(&GOODNOTES, &dir.active().unwrap().1, VERSION, true).is_ok());
+    let left: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        left.iter()
+            .all(|name| name == "versions" || name == "active.json"),
+        "{left:?}"
+    );
+    assert!(!removed.exists());
+    assert!(unrelated.exists());
+
+    // A complete install keeps its directory; a stale retired copy is only swept.
+    fs::create_dir(dir.scratch("retired-")).unwrap();
+    manager::discard_staging(&dir).unwrap();
+    assert_eq!(dir.active().unwrap().0, VERSION);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[test]
+fn reinstall_over_a_higher_sideload_offers_the_signed_release() {
+    let addon = &catalog::GOODNOTES;
+    let pin = addon.pinned.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().to_path_buf(), addon);
+    let fake_install = |version: &str, sideloaded: bool| {
+        let folder = dir.version_dir(version).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(manifest::FILE), b"{}").unwrap();
+        crate::store::write_json(
+            &folder.join(PROVENANCE),
+            &Provenance {
+                archive_sha256: "0".repeat(64),
+                inventory_sha256: "0".repeat(64),
+                sideloaded,
+            },
+            4096,
+        )
+        .unwrap();
+        dir.activate(version).unwrap();
+    };
+    fake_install("99.0.0", true);
+    let reinstall = selection_baseline(&dir, false);
+    assert_eq!(
+        select_release(None, addon, reinstall.as_deref(), false)
+            .unwrap()
+            .view()
+            .version,
+        pin.version
+    );
+    // Updates and signed installs keep the installed version as the downgrade floor.
+    assert_eq!(selection_baseline(&dir, true).as_deref(), Some("99.0.0"));
+    fake_install("98.0.0", false);
+    let signed = selection_baseline(&dir, false);
+    assert_eq!(signed.as_deref(), Some("98.0.0"));
+    assert!(select_release(None, addon, signed.as_deref(), false).is_none());
+}
+
+#[test]
+fn a_signed_module_descriptor_must_match_the_installed_package() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = InstallDir(home.path().to_path_buf(), &GOODNOTES);
+    let good = package(&GOODNOTES, VERSION, false, None);
+    let archive = home.path().join("good.zip");
+    fs::write(&archive, &good).unwrap();
+    let release: registry::Release = serde_json::from_value(serde_json::json!({
+        "wasm": {"module": "module.wasm", "sha256": "0".repeat(64), "abi": "goodtype-wasm-v0"},
+        "version": VERSION, "api": manifest::API, "target": TARGET,
+        "url": format!("{}/v9.9.9/x.zip", GOODNOTES.release_url()),
+        "size": good.len(), "sha256": sha(&good),
+    }))
+    .unwrap();
+    assert_eq!(
+        // As in `start_install`, the decoder commit comes from the verified descriptor.
+        install_archive(
+            &dir,
+            &archive,
+            &PinnedRelease {
+                decoder_commit: "abc",
+                ..release.pin()
+            },
+            &|_| good_probe(&GOODNOTES)
+        )
+        .unwrap_err(),
+        "signed module descriptor differs from manifest"
+    );
+    assert!(dir.active().is_none());
 }

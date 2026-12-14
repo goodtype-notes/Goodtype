@@ -8,7 +8,7 @@
   {#each lassoOptions($t) as option (option.key)}
     <label class="setting">
       <span>{option.label}</span>
-      <input type="checkbox" role="switch" aria-label={$t("workspace.select", { "value1": option.label.toLowerCase() })}
+      <input type="checkbox" role="switch" aria-label={$t(`workspace.lassoSelectTarget.${option.key}`)}
         checked={targets[option.key]} onchange={event => onChange({ ...targets, [option.key]: event.currentTarget.checked })} />
       <span class="toggle" aria-hidden="true"></span>
     </label>

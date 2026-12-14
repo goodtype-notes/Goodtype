@@ -133,7 +133,7 @@ pub fn format_source(source: String) -> Result<String, CompileError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(CompileError::SourceTooLarge(source.len()));
     }
-    typstyle_core::Typstyle::default()
+    typstyle_core::Typstyle::new(typstyle_core::Config::new().with_width(120))
         .format_text(source)
         .render()
         .map_err(|error| CompileError::Format(error.to_string()))
@@ -653,6 +653,32 @@ pub use embedded::{PresetPackageBytes, with_preset_packages};
 mod tests {
     use super::*;
 
+    /// comemo keeps memoized results until evicted, so a compile that bypasses `compile_paged`
+    /// would let the cache grow for the whole session.
+    #[test]
+    fn every_compile_goes_through_the_evicting_wrapper() {
+        let needle = concat!("typst::", "compile::<");
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src];
+        let mut calls = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    calls.extend(std::iter::repeat_n(
+                        path.clone(),
+                        text.matches(needle).count(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].ends_with("embedded.rs"));
+    }
+
     /// A template written as an ordinary Typst header may reshape the page; the reset that
     /// follows it gives the page back, so page text is not laid out as an A4 sheet with a header.
     #[test]
@@ -987,6 +1013,20 @@ mod tests {
 
         let formatted = format_source("#let x=(1,2,3)\n#x".to_owned()).unwrap();
         assert_eq!(formatted, "#let x = (1, 2, 3)\n#x\n");
+    }
+
+    #[test]
+    fn formatting_uses_tinymists_120_column_width() {
+        let source = "#let values = (first_value, second_value, third_value, fourth_value, fifth_value, \"Grüße\")\n";
+        let render_at = |width| {
+            typstyle_core::Typstyle::new(typstyle_core::Config::new().with_width(width))
+                .format_text(source)
+                .render()
+                .unwrap()
+        };
+        assert_ne!(render_at(80), render_at(120));
+        assert_eq!(render_at(120), source);
+        assert_eq!(format_source(source.to_owned()).unwrap(), source);
     }
 
     #[test]

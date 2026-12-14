@@ -597,12 +597,18 @@ pub async fn capture(
 fn capture_problem(code: &str) -> super::UiProblem {
     super::UiProblem {
         code: code.into(),
-        params: if code == "attachment_limit" {
-            std::collections::HashMap::from([("count".into(), "8".into())])
-        } else {
-            Default::default()
-        },
+        params: Default::default(),
     }
+}
+/// Refuses more distinct pages than `limit`, naming the limit for the notice.
+pub(super) fn check_page_limit(ids: &[String], limit: usize) -> Result<(), super::UiProblem> {
+    if ids.len() <= 10000 && ids.iter().collect::<HashSet<_>>().len() <= limit {
+        return Ok(());
+    }
+    Err(super::UiProblem {
+        code: "attachment_limit".into(),
+        params: std::collections::HashMap::from([("count".into(), limit.to_string())]),
+    })
 }
 pub(super) fn capture_locked(
     roots: &crate::workspace::AllowedRoots,
@@ -623,13 +629,8 @@ pub(super) fn capture_under_lock(
     if intent.intent_version.is_empty() || intent.intent_version.len() > 128 {
         return Err(fail("invalid_context_intent"));
     }
-    if intent.page_ids.len() > 10000 {
-        return Err(fail("attachment_limit"));
-    }
+    check_page_limit(&intent.page_ids, super::MAX_PAGE_LIMIT)?;
     let ids: HashSet<_> = intent.page_ids.into_iter().collect();
-    if ids.len() > 8 {
-        return Err(fail("attachment_limit"));
-    }
     let root = crate::workspace::ensure_allowed(roots, &intent.destination.root)
         .map_err(|_| fail("context_root_denied"))?;
     (|| {
@@ -816,6 +817,7 @@ pub(super) fn capture_under_lock(
             GrantedFiles::new()
         };
         let grant = CapturedRequestGrant {
+            mode: intent.mode,
             share_page_names: intent.share_page_names,
             cells,
             usage_override: false,
@@ -904,8 +906,13 @@ pub fn context_text(request: &super::CapturedRequestGrant) -> serde_json::Value 
 }
 
 /// Pixel-only empty selections are explicit rectangle grants, never page grants.
+/// Whether the model needs to see the page: ink, images and PDF pages have no text to give
+/// instead. Typst and Page text arrive as source, so a page of only those needs no image.
 pub fn needs_pixels(bundle: &NotebookSnapshot) -> bool {
-    bundle.page.objects.is_empty()
+    bundle
+        .ink_layers
+        .iter()
+        .any(|layer| !layer.strokes.is_empty())
         || matches!(
             bundle.page.background,
             goodtype_core::PageBackground::Pdf { .. }
@@ -916,6 +923,7 @@ pub fn needs_pixels(bundle: &NotebookSnapshot) -> bool {
                 PageObject::InkGroup { .. }
                     | PageObject::Image { .. }
                     | PageObject::PdfMaterial { .. }
+                    | PageObject::Shape { .. }
             )
         })
 }
@@ -1049,6 +1057,29 @@ mod pdf_tests {
         assert_eq!(page.blocks[0].rotation_degrees, 30.);
         assert!(page.blocks[0].source.contains("page: 1"));
         assert!(needs_pixels(&full));
+        let mut text_only = full.clone();
+        text_only.page.background = goodtype_core::PageBackground::Plain {
+            color: "#ffffff".into(),
+        };
+        text_only
+            .page
+            .objects
+            .retain(|o| o.searchable_source().is_some());
+        let stroke = text_only
+            .ink_layers
+            .iter()
+            .flat_map(|l| l.strokes.iter())
+            .next()
+            .cloned();
+        text_only
+            .ink_layers
+            .iter_mut()
+            .for_each(|l| l.strokes.clear());
+        assert!(!needs_pixels(&text_only), "Typst-only pages go as text");
+        if let Some(stroke) = stroke {
+            text_only.ink_layers[0].strokes.push(stroke);
+            assert!(needs_pixels(&text_only), "loose strokes need an image");
+        }
         for source in [
             "#read(\"/references/lecture.pdf\")",
             "#image(\"/references/lecture.pdf\")",

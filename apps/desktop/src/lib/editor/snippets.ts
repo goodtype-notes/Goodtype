@@ -18,7 +18,7 @@ export function typstSnippets(t: Translator = translate): ReadonlyArray<{
 }> { return [
   { label: "math", detail: t("editor.displayMath"), template: "$ ${content} $" },
   { label: "inline", detail: t("editor.inlineMath2"), template: "$${content}$" },
-  { label: "frac", detail: "fraction", template: "frac(${numerator}, ${denominator})" },
+  { label: "frac", detail: t("editor.fraction"), template: "frac(${numerator}, ${denominator})" },
   { label: "sqrt", detail: t("editor.squareRoot"), template: "sqrt(${radicand})" },
   { label: "root", detail: t("editor.nthRoot"), template: "root(${index}, ${radicand})" },
   { label: "sum", detail: t("editor.sumWithLimits"), template: "sum_(${i = 1})^(${n}) ${term}" },
@@ -27,7 +27,7 @@ export function typstSnippets(t: Translator = translate): ReadonlyArray<{
     detail: t("editor.definiteIntegral"),
     template: "integral_(${lower})^(${upper}) ${integrand} dif ${x}",
   },
-  { label: "lim", detail: "limit", template: "lim_(${x -> oo}) ${expression}" },
+  { label: "lim", detail: t("editor.limit"), template: "lim_(${x -> oo}) ${expression}" },
   { label: "vec", detail: t("editor.columnVector"), template: "vec(${a}, ${b})" },
   { label: "arrow", detail: t("editor.vectorArrow"), template: "arrow(${v})" },
   {

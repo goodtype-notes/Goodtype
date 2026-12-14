@@ -28,3 +28,13 @@ Goodtype saves ordinary files on your device. Writing, typesetting and exporting
 Contributions target `dev`. Each Windows candidate is tested before promotion to `main`. [Contributor workflow](handbook/development.md#branches-and-releases)
 
 [Apache License 2.0](LICENSE) · [Third party notices](NOTICE)
+
+
+### Developing addons locally
+
+In Settings > Addons, enable **Developer mode** and confirm the trust disclosure.
+The Addons page then offers local folder loading for catalog content, sandboxed
+session and WebAssembly addons. Local packages require permission approval and
+show **Unsigned**. Legacy CLI packages cannot be loaded locally. Turning the mode
+off keeps local installations and approvals but disables them until it is enabled
+again. See [the addon API](formats/addon-api-v0.md#local-addon-development-adr-0053-step-1).

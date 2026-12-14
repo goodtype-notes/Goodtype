@@ -208,16 +208,11 @@ pub async fn hover_typst(
 #[tauri::command]
 pub async fn format_typst(
     roots: tauri::State<'_, AllowedRoots>,
-    tinymist: tauri::State<'_, crate::tinymist::Tinymist>,
     root: String,
     source: String,
 ) -> Result<String, String> {
-    let root = ensure_allowed(&roots, &root)?;
-    let tinymist = tinymist.inner().clone();
+    ensure_allowed(&roots, &root)?;
     tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(formatted) = tinymist.format(&root, &source) {
-            return Ok(formatted);
-        }
         goodtype_typst::format_source(source).map_err(|error| error.to_string())
     })
     .await

@@ -84,6 +84,7 @@
     followHeldLine,
     shapeFromDrag,
     shapeDashArray,
+    shapeCaps,
     shapePath,
     splineFromPoints,
     type ShapeDraft,
@@ -134,6 +135,8 @@
     shapeConstrain?: boolean;
     /** Line ends and rectangle corners meet nearby shape ends; Alt bypasses it. */
     shapeEndSnap?: boolean;
+    /** Snaps a dragged ink selection to the objects on the page; Alt bypasses it. */
+    moveSnap?: import("../geometry/alignSnap").ObjectMoveSnap;
     drawAndHoldShapes?: boolean;
     heldLineMinimumPt?: number;
     eraseRadiusPt?: number;
@@ -199,6 +202,7 @@
     },
     shapeConstrain = false,
     shapeEndSnap = true,
+    moveSnap,
     drawAndHoldShapes = true,
     heldLineMinimumPt = 6,
     eraseRadiusPt = 8,
@@ -433,6 +437,10 @@
     const role = pointerRole(event, tool, pointerMapping);
     if (role === "ignore" || gesture) return;
     event.preventDefault();
+    if (role === "shape" && !onShapeFinalized) {
+      status = notice("workspace.shapesRequireActivePage");
+      return;
+    }
     if (immediateCanvas) fitCanvasToView(immediateCanvas);
 
     surface?.focus({ preventScroll: true });
@@ -511,7 +519,8 @@
   function beginSelectionGesture(event: PointerEvent): void {
     const point = pagePoint(event);
     const bounds = selectionBounds(localStrokes, localSelection);
-    const handleRadius = 10 / zoom;
+    if (!surface) return;
+    const handleRadius = parseFloat(getComputedStyle(surface).getPropertyValue("--selection-hit-radius")) / zoom;
     if (
       bounds &&
       Math.hypot(point.x - bounds.right, point.y - bounds.bottom) <= handleRadius
@@ -547,6 +556,7 @@
       start: point,
       initial: localStrokes,
     };
+    moveSnap?.begin([], localSelection);
   }
 
   function pointerMove(event: PointerEvent): void {
@@ -588,9 +598,9 @@
       } else if (gesture.taken) eraseAt(gesture.taken, pagePoint(event));
     } else if (gesture.kind === "move") {
       const point = pagePoint(event);
-      localPreview = { ids: localSelection, delta: {
-        x: point.x - gesture.start.x, y: point.y - gesture.start.y,
-      }, scale: 1, anchor: { x: 0, y: 0 } };
+      const delta = { x: point.x - gesture.start.x, y: point.y - gesture.start.y };
+      localPreview = { ids: localSelection, delta: moveSnap ? moveSnap.adjust(delta, event.altKey) : delta,
+        scale: 1, anchor: { x: 0, y: 0 } };
     } else {
       const point = pagePoint(event);
       const distance = Math.hypot(point.x - gesture.anchor.x, point.y - gesture.anchor.y);
@@ -612,7 +622,9 @@
         gesture.points.concat(lifted),
         calibration.smoothing,
       );
-      const heldShape = gesture.shapePreview && heldLineFollowing(gesture, gesture.shapePreview, lifted, event);
+      const heldShape = onInkShapeRecognized && gesture.shapePreview
+        ? heldLineFollowing(gesture, gesture.shapePreview, lifted, event)
+        : null;
       const points = quantizePoints(
         heldShape ? smoothed : straighten ? straightenStroke(smoothed) : smoothed,
       );
@@ -642,9 +654,11 @@
         endSnap: snappedEnd(gesture.snapTargets, lifted, event),
       };
       const draft = shapeDraft(finalGesture);
-      if (draft) {
+      if (!onShapeFinalized) {
+        status = notice("workspace.shapesRequireActivePage");
+      } else if (draft) {
         status = notice("workspace.added", { "kind": shapeMessage(draft.geometry.kind) });
-        onShapeFinalized?.(draft);
+        onShapeFinalized(draft);
       } else {
         status = notice("workspace.shapeWasTooSmallToAdd");
       }
@@ -703,7 +717,10 @@
       localStrokes = gesture.initial;
       if (gesture.kind === "erase") localSelection = gesture.initialSelection;
     }
+    const erasing = gesture.kind === "erase";
     finishPointer(event.pointerId);
+    // A cancelled erase still ends the eraser engagement, like a finished one does.
+    if (erasing) onEraseEnd?.();
   }
 
   function pointerLeave(): void {
@@ -717,6 +734,7 @@
   }
 
   function finishPointer(pointerId: number): void {
+    moveSnap?.end();
     clearHoldTimer();
     clearSplineFrame();
     cancelEraseFrame();
@@ -920,6 +938,9 @@
     if (!immediateFrame) immediateFrame = requestAnimationFrame(() => redrawImmediate());
   }
   onDestroy(() => {
+    // A selection drag the surface never gets to end (a page change unmounts it) must not leave its
+    // guides on the page.
+    if (gesture?.kind === "move") moveSnap?.end();
     if (immediateFrame) cancelAnimationFrame(immediateFrame);
     cancelEraseFrame();
     clearHoldTimer();
@@ -1051,9 +1072,9 @@
 
   function armHoldPreview(active: Extract<Gesture, { kind: "draw" }>): void {
     clearHoldTimer();
-    if (!drawAndHoldShapes || active.strokeTool !== "pen") return;
+    if (!drawAndHoldShapes || !onInkShapeRecognized || active.strokeTool !== "pen") return;
     holdTimer = setTimeout(() => {
-      if (gesture !== active) return;
+      if (gesture !== active || !onInkShapeRecognized) return;
       // The same preference that squares a rectangle snaps a line, and by default neither
       // happens: what was drawn is what is kept.
       active.shapePreview = recognizeHeldShape(
@@ -1143,7 +1164,10 @@
     context.lineJoin = "round";
     context.globalAlpha = draft.style.opacity;
     context.setLineDash(shapeDashArray(draft.style) ?? []);
-    const path = new Path2D(shapePath(draft.geometry));
+    const { shaft, caps, startTrim } = shapeCaps(draft.geometry, draft.style);
+    if (caps.length > 0) context.lineWidth = draft.style.strokeWidthPt;
+    context.lineDashOffset = (draft.style.patternOffsetPt ?? 0) + startTrim;
+    const path = new Path2D(shaft ? shapePath(shaft) : undefined);
     const closed =
       draft.geometry.kind === "rectangle" ||
       draft.geometry.kind === "ellipse" ||
@@ -1153,6 +1177,14 @@
       context.fill(path);
     }
     context.stroke(path);
+    context.setLineDash([]);
+    context.lineWidth = draft.style.strokeWidthPt;
+    context.fillStyle = draft.style.strokeColor;
+    for (const cap of caps) {
+      const mark = new Path2D(cap.path);
+      if (cap.kind === "arrow" || cap.kind === "dot") context.fill(mark);
+      else context.stroke(mark);
+    }
     context.restore();
   }
 
@@ -1160,7 +1192,7 @@
   function drawSnapRing(context: CanvasRenderingContext2D, point: Point): void {
     if (!surface) return;
     context.save();
-    context.strokeStyle = getComputedStyle(surface).getPropertyValue("--paper-select").trim();
+    context.strokeStyle = getComputedStyle(surface).getPropertyValue("--selection-color").trim();
     context.lineWidth = 1.5 / zoom;
     context.beginPath();
     context.arc(point.x, point.y, 4 / zoom, 0, Math.PI * 2);
@@ -1204,6 +1236,7 @@
 <div
   bind:this={surface}
   class="ink-surface"
+  style:--selection-scale={1 / zoom}
   class:eraser-active={tool === "eraser" || eraserCursor !== null}
   class:shape-active={tool === "shape"}
   style:width={`${pageWidthPt}px`}
@@ -1226,25 +1259,22 @@
   {#if showSelectionBounds && selectedBounds}
     <svg
       class="selection-overlay"
+      style:--selection-scale={1 / zoom}
       viewBox={`0 0 ${pageWidthPt} ${pageHeightPt}`}
       width={pageWidthPt}
       height={pageHeightPt}
       aria-hidden="true"
     >
-      <rect
+      <rect class="selection-box"
         x={selectedBounds.left}
         y={selectedBounds.top}
         width={selectedBounds.right - selectedBounds.left}
         height={selectedBounds.bottom - selectedBounds.top}
         fill="none"
-        stroke-width={1.5 / zoom}
-        stroke-dasharray={`${4 / zoom} ${3 / zoom}`}
       />
-      <circle
+      <circle class="selection-dot"
         cx={selectedBounds.right}
         cy={selectedBounds.bottom}
-        r={6 / zoom}
-        stroke-width={1.5 / zoom}
       />
     </svg>
   {/if}
@@ -1290,8 +1320,8 @@
   }
 
   .ink-surface:focus-visible {
-    outline: 2px solid var(--paper-select);
-    outline-offset: 2px;
+    outline: calc(var(--selection-focus-stroke) * var(--selection-scale)) solid var(--selection-color);
+    outline-offset: calc(var(--selection-focus-stroke) * var(--selection-scale));
   }
 
   .ink-surface.eraser-active {
@@ -1321,8 +1351,6 @@
   }
 
   .selection-overlay {
-    fill: var(--paper);
-    stroke: var(--blueprint);
     pointer-events: none;
   }
 
@@ -1341,7 +1369,8 @@
   }
 
   .eraser-cursor.pressed .eraser-cursor-halo {
-    fill: var(--accent-tint);
+    /* See-through on purpose: the ink about to go must stay visible. Not --accent-tint, which is solid. */
+    fill: rgb(47 111 219 / 10%);
     stroke: rgb(255 255 255 / 90%);
   }
 

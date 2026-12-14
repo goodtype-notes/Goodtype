@@ -27,6 +27,7 @@ pub(crate) mod content;
 pub(crate) mod contributions;
 pub(crate) mod details;
 pub(crate) mod export;
+pub(crate) mod handoffs;
 pub(crate) mod import;
 pub(crate) mod manager;
 mod manifest;
@@ -37,6 +38,7 @@ pub(crate) mod registry;
 pub(crate) mod selection;
 pub(crate) mod session;
 pub(crate) mod update;
+pub(crate) mod wasm;
 
 use catalog::CATALOG;
 use import::ImportResult;
@@ -49,6 +51,7 @@ use import::ImportResult;
 /// the release is not trusted on its own: a compromised release could replace both.
 #[derive(Clone, Copy, Debug)]
 pub struct PinnedRelease<'a> {
+    wasm: Option<&'a manifest::Wasm>,
     pub version: &'a str,
     pub url: &'a str,
     pub size: u64,
@@ -166,6 +169,7 @@ impl Addon {
 
 const PROTOCOL_VERSION: u64 = 1;
 const PACKAGE_MANIFEST: &str = "importer-manifest.json";
+const WASM_TARGET: &str = "wasm32-goodtype-v0";
 const TARGET: &str = "x86_64-pc-windows-msvc";
 /// The only hosts a release download may be redirected to.
 pub(crate) const ASSET_HOSTS: [&str; 3] = [
@@ -243,7 +247,11 @@ pub(crate) fn github_asset(
         let response = agent.get(&url).call().map_err(|error| match error {
             ureq::Error::Status(status, _) => {
                 eprintln!("GitHub addon asset returned status {status}");
-                Problem::Status
+                if status == 404 {
+                    Problem::NotFound
+                } else {
+                    Problem::Status
+                }
             }
             ureq::Error::Transport(_) => Problem::Offline,
         })?;
@@ -611,7 +619,8 @@ pub fn verify_package(tool: &Addon, dir: &Path) -> Result<PackageManifest, Strin
         }
         return Err(format!("`{file}` is not listed in the package manifest"));
     }
-    if !tool.is_content() && !listed.contains(&tool.executable()) {
+    if !tool.is_content() && !listed.contains(&tool.executable()) && manifest.target != WASM_TARGET
+    {
         return Err("the package has no importer executable".into());
     }
     Ok(manifest)
@@ -646,7 +655,7 @@ pub fn check_contract(
     // validates every imported notebook before publishing it.
     if manifest.protocol_version != PROTOCOL_VERSION
         || (expected.imports_notebooks() && !importable_schema(manifest.notebook_schema_version))
-        || manifest.target != TARGET
+        || !(manifest.target == TARGET || manifest.target == WASM_TARGET)
     {
         return Err(format!(
             "importer {} speaks protocol {} for notebook schema {} on {}; this Goodtype needs \
@@ -718,7 +727,7 @@ impl InstallDir {
 
     fn installed_version(&self, version: String) -> Option<(String, PathBuf)> {
         let dir = self.version_dir(&version).ok()?;
-        let entry = if self.1.is_content() {
+        let entry = if self.1.is_content() || dir.join(manifest::FILE).is_file() {
             manifest::FILE.to_owned()
         } else {
             self.1.executable()
@@ -844,11 +853,26 @@ fn install_with_policy(
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            let target = if staging.join(manifest::FILE).is_file() {
+                let declaration = manifest::parse(
+                    &read_bounded(&staging.join(manifest::FILE), 64 * 1024)?,
+                    dir.1,
+                    release.version,
+                )
+                .map_err(manager::manifest_problem)?;
+                if declaration.target_is_wasm() {
+                    WASM_TARGET
+                } else {
+                    TARGET
+                }
+            } else {
+                TARGET
+            };
             let manifest = PackageManifest {
                 version: release.version.into(),
                 protocol_version: 1,
                 notebook_schema_version: 0,
-                target: TARGET.into(),
+                target: target.into(),
                 decoder_commit: String::new(),
                 files,
             };
@@ -876,8 +900,15 @@ fn install_with_policy(
         if let Some(contents) = &declaration.contents {
             content::load(dir.1, &staging, &declaration.strings, contents)?;
         }
+        if release.wasm.is_some() && release.wasm != declaration.wasm.as_ref() {
+            return Err("signed module descriptor differs from manifest".into());
+        }
+        if declaration.wasm.is_some() {
+            wasm::module_bytes(&staging, &declaration)?;
+        }
         approve(&declaration)?;
-        if declaration.contents.is_none()
+        if declaration.wasm.is_none()
+            && declaration.contents.is_none()
             && !matches!(dir.1.kind, Kind::Objects { .. })
             && !(release.url.is_empty() && declaration.uses_session())
         {
@@ -1229,6 +1260,7 @@ impl Activity {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum InstallProblem {
+    MissingFeatures,
     Download,
     Verify,
     Probe,
@@ -1238,6 +1270,9 @@ pub enum InstallProblem {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Approval {
+    unsigned: bool,
+    #[serde(rename = "handoffFolder")]
+    handoff_folder: Option<String>,
     token: String,
     version: String,
     permissions: Vec<manifest::Permission>,
@@ -1481,14 +1516,15 @@ pub async fn importer_status(
     let registry = registry::current(&app).ok();
     let checks = app.state::<registry::Checks>();
     let view = checks.view(registry.as_ref());
-    let active_version = install_dir(&app, tool)?
-        .active()
-        .map(|(version, _)| version);
+    let dir = install_dir(&app, tool)?;
+    let active_version = dir.active().map(|(version, _)| version);
     let active = active_version.as_deref();
     let update = active
         .and_then(|_| select_release(registry.as_ref(), tool, active, true))
         .map(SelectedRelease::view);
-    let release = select_release(registry.as_ref(), tool, active, false).map(SelectedRelease::view);
+    let baseline = selection_baseline(&dir, false);
+    let release = select_release(registry.as_ref(), tool, baseline.as_deref(), false)
+        .map(SelectedRelease::view);
     Ok(ImporterStatus {
         platform_supported: platform_supported(),
         release,
@@ -1606,6 +1642,14 @@ fn select_release<'a>(
         })
 }
 
+/// The installed version that a new release must not fall below. A reinstall over a local
+/// (sideloaded) build ignores it, so the signed release is offered again (ADR 0053 §3).
+fn selection_baseline(dir: &InstallDir, updating: bool) -> Option<String> {
+    dir.active()
+        .filter(|(_, path)| updating || !manager::unsigned(path))
+        .map(|(version, _)| version)
+}
+
 fn start_install(
     app: tauri::AppHandle,
     importers: tauri::State<'_, Importers>,
@@ -1628,7 +1672,7 @@ fn start_install(
     let dir = install_dir(&app, tool)?;
     importer.begin(Activity::Installing)?;
     let registry = registry::current(&app).ok();
-    let active = dir.active().map(|(version, _)| version);
+    let active = selection_baseline(&dir, updating);
     let (candidate, pin, size) =
         match select_release(registry.as_ref(), tool, active.as_deref(), updating) {
             Some(SelectedRelease::Signed(release)) => (Some(release.clone()), None, release.size),
@@ -1658,13 +1702,7 @@ fn start_install(
                 manager::record_install_approval(&app, tool.id, approved)?;
             }
             let release = candidate
-                .map(|release| PinnedRelease {
-                    version: &release.version,
-                    url: &release.url,
-                    size: release.size,
-                    sha256: &release.sha256,
-                    decoder_commit: "",
-                })
+                .map(registry::Release::pin)
                 .or(pin)
                 .ok_or("no compatible addon release is available")?;
             problem = InstallProblem::Download;

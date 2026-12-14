@@ -316,7 +316,7 @@ independently and retain at most 16 KiB locally for explicit diagnostics.
 
 | Method | Direction and payload |
 | --- | --- |
-| `initialize` | Host request. Params and result contain `apiVersion`, `capabilities` and `addon` (`id` and `version`). Both sides MUST match the API and verified identity. The child returns a unique subset of the host's capability offer. |
+| `initialize` | Host request. Params and result contain `apiVersion`, `capabilities` and `addon` (`id` and `version`). Both sides MUST match the API and verified identity. The child returns a unique subset of the host's capability offer (`progress`, `cancel`, `page-batch-v0`, `path-edit-v0`, `scoped-reads-v0`). |
 | `command/invoke` | Host request after initialization. Params contain `command`, `scope` and validated addon `settings` keyed by descriptor ID. The first result has `batch.operations`. Selection commands require `page-batch-v0`. |
 | `command/progress` | Child notification only with negotiated `progress`. Params contain the outstanding `id`, a catalog-defined `phase` and integer `completed` and `total` with `0 ≤ completed ≤ total` and `total > 0`. Host UI updates MUST be coalesced to at most four per second. |
 | `command/cancel` | Host notification with `params.id`, only with negotiated `cancel`. Cancellation precludes publication even if a result races it. The host waits at most 1 s for cooperative shutdown, then terminates the job and ends the session. |
@@ -473,15 +473,16 @@ can retain valid completed results after cancellation.
 ## Content packs
 
 Content packs use the same signed ZIP, staged install, activation and rollback as
-other addons. They omit `entrypoint` and supply empty `permissions`, `commands`
-and `settings`. No executable probe or addon process runs. Debug builds can
-load a local folder for a catalog-known content addon. Registry releases use
+other addons. They omit `entrypoint` and supply empty `commands` and `settings`.
+Their permissions are empty except for `handoff-folder`, which is permitted
+only with a `link-handoff-v0` handoff contribution. No executable probe or addon process runs. Developer mode can
+load a local folder for a catalog-known content addon when Developer mode is enabled. Registry releases use
 `content-update.json` and `content-update.json.sig` beside the ZIP. The
 descriptor uses the release archive and source fields without importer version
 fields and with an empty `decoderCommit`.
 
 `contents` is an object with optional `shapes`, `templates`, `palettes`,
-`themes` and `typstPackages` arrays. At least one must be nonempty. JSON
+`themes`, `typstPackages` and `handoffs` arrays. At least one must be nonempty. JSON
 contributions live at `content/<kind>/<file>.json` with at most 32 files per
 kind and 1 MiB per file. The entire ZIP expands to at most 16 MiB. JSON rejects
 unknown fields and duplicate keys. Labels and search keywords refer to the
@@ -508,15 +509,89 @@ manifest's English and German string tables.
   `rgb(r g b / a%)` values. The host checks text, muted and quiet contrast
   on the panel and surround, and on-accent contrast on blueprint, at 4.5:1.
   A pack may contain up to 8 themes. Missing themes return to Default.
+- A shape item with two explicit ports can declare `stretch` (ADR 0049).
+  `axis` lists the port indices in left-to-right order on a horizontal axis.
+  `roles` lists one role per object in order. A `fixedBody` rule uses one or
+  more `body` parts, a `startLead` and an `endLead`, and optionally a
+  `throughLine`. A body with a through-line and no leads requires
+  `virtualSockets`, two distances from the start port. Optional `leadFloors`
+  default to 4 pack points per end. A `span` rule uses only `span` parts
+  made from lines, open splines or square-corner rectangles and stops at
+  half the authored span or 4 pack points, whichever is larger. At least
+  one span part must meet both ports. The host stores the resolved rule on
+  a Group even for a single shape. Publish these packs after the host
+  supports the declaration.
 - Typst package directories must be `content/typst/preview/<name>/<version>`
   with matching `typst.toml`. A pack may contain up to 16. Goodtype resolves
   regular local Typst packages first, then app-owned offline copies, then
   downloads when allowed. Offline copies support saved labels after addon removal.
 
+## Declarative link handoffs (`link-handoff-v0`)
+
+Content packs MAY declare exactly one `contents.handoffs` file under
+`content/handoffs/<file>.json`, at most 16 KiB. They MUST require
+`link-handoff-v0` and request `handoff-folder`; this is the only permission a
+content pack may request, and only together with a handoff. There is no addon
+process or direct filesystem, registry, network or OS-link capability.
+
+The handoff is a closed JSON object with `route`, `folder`, `version`, `file`,
+`group`, optional `groupTitle` and `title`, optional `details`, optional `subgroup`, and `label`.
+`route` is a catalog-approved kebab-case identifier, unique among enabled,
+compatible addons. The first owner retains the route; a conflicting addon is
+unavailable with a visible reason. `folder` is one Downloads subfolder, 1?48
+ASCII characters from `[A-Za-z0-9 _-]`, with no dots or separators.
+`version` is `{param,value}`; `file` is `{param,pattern}` with the sole supported
+pattern `hex16-pdf` (`^[0-9a-f]{16}\.pdf$`). Addon-defined regexes and paths are
+forbidden. Text rules are `{param,maxLength}`, with limits from 1 through 200;
+`group` is required in a link, while missing display titles use host fallbacks.
+A trailing `.pdf`, case-insensitive, is stripped for display.
+
+Up to four optional details are `{param,enum:{value:stringKey}}` (at most 16
+identifier values) or `{param,integer:[min,max],label:stringKey}` with
+`0 <= min <= max <= 1000000`. Labels MUST exist in both manifest string tables,
+be plain text with no interpolation tokens, and are rendered without evaluation.
+Integer details render as their localized label followed by the formatted number.
+All parameter names are unique. Links are at most 2000 characters; duplicate
+known parameters and invalid values are rejected, unknown parameters ignored.
+
+`subgroup` is an optional closed `{param}` object naming one declared enum detail.
+Other names and integer details MUST be rejected. Links are keyed by the group and the raw
+subgroup value (or the group alone without one) and point to a Library-relative **folder**,
+never a notebook. Older notebook links migrate once to their notebook's parent folder; links
+that no longer resolve inside the current library are dropped. Imports never create or move a
+link: the user links explicitly in the sheet ("Link folder", or "Always use this folder") or in
+the addon's settings.
+
+`followers` (host feature `handoff-followers-v0`, at most 4) lets one subgroup share another's
+link, e.g. `{"subgroup":"solution","follows":"exercise","label":"solutionsFollow",
+"combinedLabel":"exerciseSolution"}`. Both values must be enum values of the subgroup detail,
+a followed subgroup cannot itself follow, and both keys must exist in both string tables. The
+addon's settings show one switch per follower, on by default; while on, the follower uses the
+followed subgroup's link key and the sheet names the link with `combinedLabel`. A pack that
+declares followers must list `handoff-followers-v0` in `requires`.
+
+The sheet chooses a folder, then either a new notebook in it or an existing notebook in it
+(the current notebook is offered too). Every destination is resolved inside the selected
+library by Rust; frontend absolute paths never expand notebook authority.
+
+The host registers `goodtype://` only while a compatible enabled owner exists,
+never overwriting or deleting foreign registration. Pipe forwarding remains
+per-user and rejects remote clients. Reads use one handle whose final path is
+validated against the canonical folder, bounded PDF bytes and magic checks,
+blocking workers and a 60-second deadline. A link only creates an expiring,
+bounded proposal. The user confirms an allowed notebook before copying through
+the ordinary PDF reference and single-undo page-import flow. Downloads are
+never modified. Folder overrides and Rust-recorded remembered targets are
+per-addon policy state and are removed with the addon. Install/enable approval
+and addon details disclose the named Downloads folder and the one-PDF scope.
+
 ## Changelog
 
 | API | Changes | Breaking changes |
 | --- | --- | --- |
+| `goodtype-api 0.1` (2026-12-09) | `handoff-followers-v0`; handoff links point to folders, are created only explicitly, and the Library open sets a one-shot in-memory start folder instead of a persisted last folder. | Additive feature; older hosts reject packs that require it. |
+| `goodtype-api 0.1` (2026-12-01) | Optional enum-backed `subgroup`, validated HTTPS `open` Library entries with persisted last folder, library-contained destination choices, and successful-import-only remembered targets. | Additive. |
+| `goodtype-api 0.1` (2026-11-30) | `link-handoff-v0`: declarative content-pack handoffs, `handoff-folder` permission, per-addon folder and confirmed-target state. | Additive; older hosts reject the required host feature. |
 | `goodtype-api 0.1` | Initial beta specification for manifest v1, index format 1 and session v0. Documents the retained CLI adapter. | Initial version. |
 
 Step 2 implemented strict manifest validation, exact legacy declarations, and the local Addons manager without changing the 0.1 wire contract.
@@ -600,6 +675,265 @@ once and has at most two rounds. Disabled or unavailable addons leave page
 content in place. Detach removes one addon's data from selected objects in
 one undo step.
 
-For local development, the debug Addons page accepts a catalog-known session
+For local development, the Addons page in Developer mode accepts a catalog-known session
 addon folder containing its manifest and Windows executable. The same
 permission approval and AppContainer session apply to local installs.
+
+### Path edits (ADR 0046 amendment)
+
+A catalog-approved `own-object` command with `own-objects` may declare
+`"pathEdit":{"choice":"routing","snap":"ports"}`. The choice names a declared
+choice setting. The session MUST negotiate `path-edit-v0` before use. The
+minimum Connectors version is 0.2.0 and its session always requires the capability.
+
+On `command/invoke` the host sends `command`, device `settings`, the page ID
+and dimensions (`page.id`, `widthPt`, `heightPt`), and the selected source
+`object`. The source contains `id`, `type`, `x`, `y`, `rotation`,
+`scale`, `geometry`, `style`, and only the calling addon's existing
+`addonData` entry, keyed by addon ID when present. There is no notebook path or
+unrelated page data. `refs` contains scoped part snapshots (ID, type, transform,
+bounds, page-space ports and shape geometry when applicable), limited to the
+source's live references and the newly dropped target. `points` contains two
+ordered page-space points, each with `attach` (null or `{objectId,port}`).
+Only the edited end can have a supplied attachment. The addon resolves the
+unchanged end from the caller's entry and the snapshots. The `edit` is either
+`{kind:"choice",value}` or `{kind:"endpoint",end:"start"|"end"}`. A choice
+does not change device settings.
+
+Return exactly one `updateObject` in `batch.operations` with the captured ID,
+line or open-spline `geometry`, and non-null single-entry `addonData`.
+Refs must be a subset of the grant and include any new dropped target.
+Preserve the source transform, style, order and group membership. A recognized
+legacy conversion may supply the captured full style with missing caps filled
+in on an already-owned spline. Existing explicit caps are preserved.
+
+A displayed port drop commits directly in one undo step. Routing choices and
+free endpoint releases follow proposal review or the two direct-apply opt-ins.
+
+## Minimum host features
+
+Manifests may declare `requires: ["end-caps", "group-stretch", "path-edit-v0", "scoped-reads-v0", "link-handoff-v0", "handoff-followers-v0"]`.
+The field is optional and omitted when empty. The host accepts at most 16 unique
+identifier-safe feature names (lowercase ASCII letters/digits separated by hyphens,
+using the same bounded identifier validation as contribution IDs). Unknown requirements
+refuse installation and enablement with "Needs a newer Goodtype" and the feature names.
+An installed incompatible package stays on disk but contributes nothing and cannot launch.
+Content packs use the same gate. `wasm-v0` is accepted only by builds with the
+`wasm-tier` Cargo feature (see the gated Wasm tier); other builds refuse it the same way.
+
+This host implements caps through core ShapeStyle and shared frontend/export cap geometry,
+stretch through core stretch rules and frontend stretch gestures, and path edits through
+Rust revision-bound connector grants and batch validation. Connectors must explicitly
+require `path-edit-v0`; command access remains restricted to `change-routing`. Version
+numbers no longer grant path-edit access. Existing pre-0.2 packages without this declaration
+remain refused; an explicitly declaring package is judged by its contract rather than version.
+
+Released v0.3 hosts deserialize Manifest with `deny_unknown_fields`, so even `requires: []`
+is refused there with their existing generic manifest error. Keep the field absent for packages
+that need no new feature and should work on those hosts.
+
+Released format 1 indexes stay strict. [Index format 2](addon-index-v2.md) carries
+per-release requirements and minimum host versions for pre-download selection.
+The package manifest remains the installation gate. Scoped reads additionally
+negotiate `scoped-reads-v0` at handshake. Shared manifest conformance inputs and
+expected outcomes live in `fixtures/addon-requires`; sibling repositories can copy
+or fetch them at a pinned commit.
+
+### Reaction fan-out
+
+After a committed change, the host partitions affected owned objects in page order into
+calls of at most 32 objects, capped at 16 chunks (512 objects) across all addons per committed change.
+An addon may receive several calls for the same captured page revision and referenced
+object snapshot. Each call sees only changed snapshots and deleted IDs referenced by its own
+objects (a referenced snapshot carries its ports); unknown dependencies disclose nothing. Each reply still has the 32-operation ceiling and may only modify its
+chunk's owned objects. All replies are validated before one history amendment is published;
+a failed chunk leaves the user's change intact. A late reaction is retried once on idle.
+
+
+### Scoped geometry reads (`scoped-reads-v0`)
+
+Native sessions MUST declare `requires: ["scoped-reads-v0"]` (alongside any other
+requirements) and negotiate the capability of the same name. Only object commands,
+tools, path edits and reaction chunks receive reads. The host adds a `reads` object
+to their invocation params:
+
+```json
+{"reads":{"revision":7,"groups":["symbol"],"region":{"x":0,"y":0,"width":214,"height":204},"maxObjects":256,"maxBytes":65536,"maxCalls":16,"maxTotalBytes":262144,"maxRegionSidePt":1024.0}}
+```
+
+`groups` lists only group IDs already present in this invocation's admitted object
+snapshots (selected owned objects and admitted references/changed objects). A group
+read grants no writes or independent grant on a newly discovered nested group.
+`region` is the axis-aligned envelope of admitted objects and completed gesture
+points, expanded by 144 page points (two inches) and clipped to the captured page.
+With no such geometry it is empty. Queries MUST fit wholly inside this region and
+have positive width/height of at most 1024 points each. Bounds and ports are in page
+points; boxes include object transforms and groups enclose their explicit members.
+
+While the invocation is pending, the addon MAY send these JSON-RPC requests over
+its existing stdout and read the response from stdin. IDs MUST be nonempty strings
+of at most 80 bytes; use an addon prefix to distinguish host request IDs. Calls are
+sequential; finish a read before sending the invocation result.
+
+```json
+{"jsonrpc":"2.0","id":"addon-read-1","method":"group/descendants","params":{"revision":7,"groupId":"symbol"}}
+{"jsonrpc":"2.0","id":"addon-read-1","result":{"revision":7,"objects":[{"id":"child","type":"shape","parentId":"symbol","x":30.0,"y":40.0,"rotation":0.0,"scale":2.0,"bounds":{"x":30.0,"y":40.0,"width":40.0,"height":20.0},"ports":[{"x":30.0,"y":50.0}],"geometry":{"kind":"rectangle","widthPt":20.0,"heightPt":10.0,"cornerRadiusPt":0.0}}]}}
+```
+
+Descendants follow only explicit `childIds`, recursively. Each result identifies its
+immediate `parentId`. Siblings are emitted in child-list order, then nested groups
+are visited in reverse sibling order. The requested root itself is omitted. Only
+IDs, kinds, transforms, bounds, ports and shape geometry are returned. No source,
+text, styles, timestamps, ink samples, assets or `addonData` are exposed.
+
+```json
+{"jsonrpc":"2.0","id":"addon-read-2","method":"region/obstacles","params":{"revision":7,"bounds":{"x":20.0,"y":20.0,"width":100.0,"height":100.0}}}
+{"jsonrpc":"2.0","id":"addon-read-2","result":{"revision":7,"objects":[{"id":"unrelated","type":"shape","bounds":{"x":30.0,"y":40.0,"width":40.0,"height":20.0},"ports":[{"x":30.0,"y":50.0}]}]}}
+```
+
+Obstacles include all page objects whose axis-aligned bounds intersect the query
+(inclusive edges), in page object order, including explicit group boxes and members.
+The example shows one entry; all matching entries are returned. Each entry has
+**exactly** `id`, `type`, `bounds`, `ports`; no shape geometry, source, text, ink
+points, asset paths/bytes or addon data. This bounded geometry read deliberately
+includes unrelated parts within the granted region, without granting object access.
+Loose ink strokes are not page objects and are not included.
+
+Both methods read an immutable snapshot captured for that invocation, never a newer
+page. `revision` MUST equal `reads.revision`; existing batch commit preconditions
+still reject edits if the page changed meanwhile. Grants and budgets expire when
+the invocation finishes, even for a warm session. Request objects are closed.
+
+Limits apply to both methods: at most 256 objects and 64 KiB of UTF-8 serialized
+`result` per response; at most 16 requests (including rejected requests) and 256 KiB
+of successful serialized results per invocation. These limits bound routing work,
+large symbol reads and repeated queries without approaching the 4 MiB frame limit.
+A limit failure returns no partial list: routing MUST NOT mistake truncation for a
+clear route. A semantic refusal is:
+
+```json
+{"jsonrpc":"2.0","id":"addon-read-1","error":{"code":-32004,"message":"out-of-scope"}}
+```
+
+Other fixed protocol reason tokens are `revision-mismatch`, `limit-exceeded`, and
+`invalid-params`. Malformed RPC frames, unsupported methods or reads without a live
+grant fail the session. Reads share the invocation deadline and cancellation rules.
+These are protocol diagnostics, not host UI strings.
+
+Connectors should query the completed route's bounding region with useful clearance,
+clamped to `reads.region` and `maxRegionSidePt`, and use unrelated boxes as obstacles
+and the indexed page-space ports as endpoints. Exclude its own path and handle
+endpoint objects/groups and members consistently to avoid routing into their boxes.
+On a cap failure, retry a smaller useful region within the call budget or use a
+conservative routing fallback; never assume an error means no obstacles. The host
+still validates the returned batch and its captured revision at release/commit.
+A Wasm entry receives no `reads` in this step (see the gated Wasm tier below); this feature
+changes no notebook format.
+The shared requirement fixture includes the feature; wire conformance cases are in
+`fixtures/addon-scoped-reads/requests.json`.
+
+
+## Gated Wasm tier (`goodtype-wasm-v0`)
+
+The first-party runtime (Extism, Wasmtime, wasmparser) is compiled only with
+`--features wasm-tier`. Without it, manifests and registry entries still parse, but a Wasm entry,
+`requires: ["wasm-v0"]` or a `wasm32-goodtype-v0` package is refused as needing a newer
+Goodtype, never as corrupt. Native entries default to `native`
+and retain their existing transport, permissions and validation. This is still API 0.1:
+execution selection does not change canonical notebook data.
+
+A module descriptor is `"wasm": {"module":"module.wasm", "sha256":"<64 lowercase hex>",
+"abi":"goodtype-wasm-v0"}`. Commands and tools optionally select `"entry":"wasm"`;
+manifest-level `"reaction":"wasm"` and `"preview":"wasm"` select the corresponding exports.
+Omitted entries use native execution. Preview `native` means the ordinary host preview.
+Wasm entries require the descriptor and `wasm-v0`; a descriptor with no Wasm entries is refused.
+Only capability-free object permissions (`own-objects`, `react-to-changes`, `add-page-objects`)
+are admitted. Catalog ceilings still apply. Paths are fixed to `module.wasm` at the package root.
+
+A portable package uses target `wasm32-goodtype-v0`, omits the native `entrypoint`, and selects
+Wasm for every declared command/tool and for reactions when permitted. A hybrid Windows package
+keeps its native target/entrypoint and selects each entry independently. Inventory sizes/hashes,
+signed ZIP verification, catalog binding, staging, install approval and rollback remain in force.
+The module's bytes are checked against the manifest digest before compilation or Worker delivery.
+Declared exports must exist. No paths or URLs are accepted by the frontend module command.
+
+`commit({revision, gesture, scope, settings})` receives Rust-captured native invocation parameters
+in `scope`; `gesture` is `tool` or `command`. `react({revision, changed, owned, refs, page})`
+receives the captured chunk's changed and owned object snapshots; `refs` contains deleted dependency
+IDs, and `page` contains only page geometry. Both return the existing page-batch envelope. Rust
+owns revision/authorization checks and admits the result through the same batch, ownership,
+path-edit, proposal and undo rules as native replies. No executable is launched for a Wasm entry.
+Wasm entries receive no scoped reads in this step: neither payload carries `reads`, and a module
+has no way to issue `group/descendants` or `region/obstacles`. Obstacle-aware Connectors routing
+under Wasm is therefore still open; until it is designed, obstacle routing needs the native session.
+
+Admission: module <= 1 MiB; input/output <= 32 KiB each; one non-shared 32-bit memory with an
+explicit maximum <= 128 standard pages; at most one table, explicitly bounded <= 1024 entries;
+no start section. Only the spike's vetted `extism:host/env` kernel imports are allowed (no config,
+vars, clocks, random, logging, filesystem, HTTP, process or secrets). SIMD, threads and relaxed
+SIMD are disabled. Exported functions are `() -> i32`: preview plus commit or react; only
+preview/commit/react, memory, __data_end and __heap_base may be exported. Rust uses 1 M call fuel,
+2 M initialization fuel and a 25 ms timeout, WASI off, empty host/path lists and no custom hosts.
+Compiled modules are cached by digest with one cache entry. Malformed, trapped or over-budget
+output never reaches persistence.
+
+Live drag previews use a dedicated bundled Worker with rehashed bytes, no Tauri bridge, a 5 s
+startup watchdog and a 16 ms call watchdog. Failure terminates the Worker and removes marks,
+leaving the ordinary drag preview. Each Worker pins one digest for its gesture. Addon availability
+changes (disable, remove, rollback, install/update) terminate the preview, including pending
+module loads, so it cannot continue showing old-module marks after an addon replacement.
+The host admits at most 128 marks and 512 total path vertices
+(including spline handles), bounded finite coordinates/transforms (absolute value <= 100000,
+positive scale), and <= 32 KiB output. Marks have x/y/rotation/scale and geometry:
+`polyline {points}`, `bezier {points: [start, control1, control2, end]}`, `label {text}`,
+`ring {radius}`, or the W1 open `spline {nodes, closed:false}`. Each geometry includes `kind`.
+Labels are plain text, <= 256 UTF-16 units, without control characters; the host never inserts HTML.
+Ring radii are positive and <= 4096. Optional style `{color,width}` defaults to #2563eb/1.5;
+color is a six-digit hex or black/white/red/blue/green/orange; finite widths clamp to [0.25,8].
+The SVG accessibility name identifies the owning addon. Marks are ephemeral, never notebook data.
+
+### W1 production gate: single lifting procedure
+
+Until packaged WebView2 parity and real pen/mixed-gesture measurements in the W1 report pass,
+normal builds must not enable `wasm-tier` and must keep the normal Tauri CSP unchanged.
+Developer testing explicitly opts into **both** `--features wasm-tier` and
+`--config src-tauri/tauri.wasm-spike.conf.json` (dev URL port 1435); the old `wasm-spike`
+feature remains an alias. Frontend Worker previews now require the Rust-provided
+Developer mode flag (ADR 0053); execution still requires the opt-in Rust runtime
+and experimental CSP. The setting does not enable a runtime omitted at build time.
+There is no environment-variable sideload loader.
+After the outstanding W1 evidence is accepted, enable `wasm-tier` in the shipping build and apply
+only the experimental config's `wasm-unsafe-eval`/`worker-src 'self'` CSP additions to the normal
+config in one reviewed change. Do not claim production acceptance from Rust or Node tests.
+
+#### Library entry for a handoff
+
+A declaration may include `open: {"url":"https://example.org/","label":"openSource"}`.
+The URL must be HTTPS, include a host, contain no credentials, and be at most 512 bytes.
+The label key must exist in both manifest language tables. The Windows Library lists enabled
+handoff owners with this entry beside the notebook creation actions. The host resolves the URL
+from the declaration and opens the default browser; Goodtype makes no network request.
+The command accepts only the addon ID and a Library-relative folder, validated by Rust.
+That folder becomes an in-memory start folder: it applies to the next handoff proposal only,
+is replaced by the next open, and is never persisted (an old persisted `lastFolder` is ignored).
+Default destination: the exact link, then the start folder, then a folder linked for another
+subgroup of the same group, then the Library root. When there is no link but a start folder,
+the sheet first asks "Link folder" or "Just this once". Rust validates every folder at use
+time. Removing the addon removes its links and follower choices.
+
+String table keys accept camelCase as well as existing kebab-case keys; `openSource` is a valid key.
+
+### Local addon development (ADR 0053, step 1)
+
+Enable Developer mode in Settings and accept its trust disclosure to load a local
+folder in release builds. Debug builds always expose this mode. This first step
+accepts catalog IDs only; arbitrary IDs require a separate host catalog change.
+Content packs, AppContainer `stdio-jsonrpc` sessions and WebAssembly modules use
+the normal permission approval, including an unsigned disclosure. Legacy CLI
+packages are refused locally. A local package replaces the catalog installation;
+reinstall from the registry to restore a signed release. Turning Developer mode
+off disables local packages without deleting their files, policy or approvals;
+turning it on restores their previous enabled preference. Workspace metrics,
+WASM previews and raw addon error codes also follow Developer mode. The existing
+`wasm-tier` build opt-in and W1 production acceptance gate still apply; Developer
+mode does not bypass a missing runtime feature or relax the production CSP.

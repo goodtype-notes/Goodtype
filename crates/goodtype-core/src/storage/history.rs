@@ -4,12 +4,17 @@
 //! still the one they were built from, which is what the recorded revision and fingerprint
 //! establish — any disagreement drops both stacks rather than writing over someone else's work.
 
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use serde::Serialize;
 
 use super::{
-    HISTORY_BYTES_LIMIT, HISTORY_LIMIT, NotebookSnapshot, StorageError, invalid_error,
+    HISTORY_BYTES_LIMIT, HISTORY_LIMIT, NotebookSnapshot, StorageError,
+    files::{fingerprint_files, read_limited},
+    invalid_error,
     pages::*,
     paths::*,
     validate::{raise_schema_version, validate_page_bundle_versions},
@@ -32,9 +37,17 @@ pub struct NotebookHistory {
     current_revision: Option<u64>,
     current_fingerprint: Option<u64>,
     last_commit: Option<std::time::Instant>,
+    /// Hash of the bytes this session last loaded or wrote at each Typst and calculation source.
+    /// A source the page stops referencing stays on disk; undo may bring it back only over these.
+    known_sources: HashMap<String, u64>,
 }
 
 impl NotebookHistory {
+    /// A closed notebook drops its observed page histories.
+    pub fn observes(&self, page_id: &str) -> bool {
+        self.current_page_id.as_deref() == Some(page_id)
+    }
+
     /// Adopt `snapshot` as the state the next operation is checked against.
     ///
     /// The three fields move together or not at all: a page ID without its matching fingerprint
@@ -44,28 +57,28 @@ impl NotebookHistory {
         self.current_page_id = Some(snapshot.page.id.clone());
         self.current_revision = Some(snapshot.page.revision);
         self.current_fingerprint = Some(fingerprint);
+        for file in snapshot.blocks.iter().chain(&snapshot.calculations) {
+            self.known_sources
+                .insert(file.path.clone(), source_hash(&file.path, &file.bytes));
+        }
     }
 
-    /// Land a new revision: `previous` becomes what undo returns to, and the redo stack goes,
-    /// because a fresh commit makes anything that was redoable unreachable.
+    /// Land a new revision: undo returns to `previous` if it fits, or stops at this commit.
+    /// A fresh commit makes anything that was redoable unreachable.
     ///
     /// Commit and recovery-restore both do exactly this, so they do it through one method rather
     /// than each reaching into the stacks.
-    pub(crate) fn advance(
-        &mut self,
-        previous: NotebookSnapshot,
-        saved: &NotebookSnapshot,
-        fingerprint: u64,
-    ) {
+    pub(crate) fn advance(&mut self, previous: NotebookSnapshot, saved: &Saved) {
         push_history(
             &mut self.undo,
             &mut self.undo_bytes,
             previous.without_assets(),
+            Some(&saved.previous_ink_bytes),
         );
         self.redo.clear();
         self.redo_bytes = 0;
         self.last_commit = Some(std::time::Instant::now());
-        self.record(saved, fingerprint);
+        self.record(&saved.snapshot, saved.fingerprint);
     }
 
     /// Previous state and timing of the latest retained user edit on this revision.
@@ -88,12 +101,13 @@ impl NotebookHistory {
 
     /// Drop both stacks. They describe a page that is no longer the one on disk, so replaying
     /// either would write over whatever replaced it.
-    fn forget(&mut self) {
+    pub(crate) fn forget(&mut self) {
         self.undo.clear();
         self.redo.clear();
         self.undo_bytes = 0;
         self.redo_bytes = 0;
         self.last_commit = None;
+        self.known_sources.clear();
     }
 
     fn describes(&self, snapshot: &NotebookSnapshot, fingerprint: u64) -> bool {
@@ -111,12 +125,13 @@ pub struct HistoryResult {
     pub can_redo: bool,
 }
 
+/// Observe the first page for tests and the ink storage benchmark.
 pub fn observe_notebook(
     selected_root: &Path,
     history: &mut NotebookHistory,
 ) -> Result<NotebookSnapshot, StorageError> {
-    let snapshot = open_notebook(selected_root)?;
-    observe_snapshot(selected_root, history, snapshot)
+    let (snapshot, loaded) = open_loaded(selected_root, None)?;
+    observe_snapshot(history, snapshot, &loaded)
 }
 
 pub fn observe_page(
@@ -124,8 +139,18 @@ pub fn observe_page(
     page_id: &str,
     history: &mut NotebookHistory,
 ) -> Result<NotebookSnapshot, StorageError> {
-    let snapshot = open_page(selected_root, page_id)?;
-    observe_snapshot(selected_root, history, snapshot)
+    observe_page_loaded(selected_root, page_id, history).map(|(snapshot, _)| snapshot)
+}
+
+/// Observe a page and keep the bytes it was loaded from for a write that follows.
+pub(crate) fn observe_page_loaded(
+    selected_root: &Path,
+    page_id: &str,
+    history: &mut NotebookHistory,
+) -> Result<(NotebookSnapshot, LoadedFiles), StorageError> {
+    let (snapshot, loaded) = open_loaded(selected_root, Some(page_id))?;
+    let snapshot = observe_snapshot(history, snapshot, &loaded)?;
+    Ok((snapshot, loaded))
 }
 
 /// Observe a page and report its undo/redo availability. Used when focus moves between pages so
@@ -142,12 +167,11 @@ pub fn focus_page(
 }
 
 fn observe_snapshot(
-    selected_root: &Path,
     history: &mut NotebookHistory,
     snapshot: NotebookSnapshot,
+    loaded: &LoadedFiles,
 ) -> Result<NotebookSnapshot, StorageError> {
-    let root = canonical_root(selected_root)?;
-    let fingerprint = canonical_fingerprint(&root, &snapshot)?;
+    let fingerprint = loaded.fingerprint()?;
     // A page that is not the one the stacks were built against — or one whose files moved since —
     // makes those stacks unreplayable.
     if !history.describes(&snapshot, fingerprint) {
@@ -174,6 +198,45 @@ pub fn commit_notebook_with_undo(
     commit_notebook_inner(selected_root, history, snapshot, None, true)
 }
 
+/// Apply a symbol endpoint against the revision the user started dragging from.
+pub fn commit_group_stretch(
+    selected_root: &Path,
+    history: &mut NotebookHistory,
+    request: &crate::stretch::StretchRequest,
+) -> Result<HistoryResult, StorageError> {
+    let root = canonical_root(selected_root)?;
+    let (current, loaded) = open_loaded(&root, Some(&request.page_id))?;
+    if current.page.revision != request.revision {
+        return Err(StorageError::RevisionConflict {
+            expected: request.revision,
+            found: current.page.revision,
+        });
+    }
+    ensure_current(history, &current, &loaded, request.revision)?;
+    if current.page.calculation.is_some() {
+        return Err(invalid_error(
+            "computational pages use calculation transactions",
+        ));
+    }
+    let mut snapshot = current.clone();
+    if !crate::stretch::apply(&mut snapshot.page.objects, request).map_err(invalid_error)? {
+        return Ok(history_result(current, history));
+    }
+    snapshot
+        .manifest
+        .modified_at
+        .clone_from(&request.modified_at);
+    commit_current_with_precondition(
+        &root,
+        history,
+        (current, &loaded),
+        &HashSet::new(),
+        snapshot,
+        None,
+        true,
+    )
+}
+
 /// Caller must hold the notebook lock throughout this operation.
 pub fn commit_notebook_with_precondition(
     selected_root: &Path,
@@ -192,27 +255,30 @@ fn commit_notebook_inner(
     require_undo: bool,
 ) -> Result<HistoryResult, StorageError> {
     let root = canonical_root(selected_root)?;
-    let current = open_page(selected_root, &snapshot.page.id)?;
+    let (current, loaded) = open_loaded(selected_root, Some(&snapshot.page.id))?;
     if current.page.calculation.is_some() {
         return Err(invalid_error(
             "computational pages use calculation transactions",
         ));
     }
-    ensure_current(&root, history, &current, snapshot.page.revision)?;
+    ensure_current(history, &current, &loaded, snapshot.page.revision)?;
     commit_current_with_precondition(
         &root,
         history,
-        current,
+        (current, &loaded),
+        &HashSet::new(),
         snapshot,
         precondition,
         require_undo,
     )
 }
 
+/// `untouched_ink` names layers the change reused unaltered; see [`save_and_return`].
 pub(super) fn commit_current_with_precondition(
     root: &Path,
     history: &mut NotebookHistory,
-    current: NotebookSnapshot,
+    (current, loaded): (NotebookSnapshot, &LoadedFiles),
+    untouched_ink: &HashSet<String>,
     snapshot: NotebookSnapshot,
     precondition: Option<super::ProposalPrecondition>,
     require_undo: bool,
@@ -230,9 +296,24 @@ pub(super) fn commit_current_with_precondition(
     {
         return Err(StorageError::HistoryNotRetained);
     }
-    let (saved, fingerprint) = save_and_return(root, &current, snapshot)?;
-    history.advance(current, &saved, fingerprint);
-    Ok(history_result(saved, history))
+    let saved = saved_or_forget(
+        history,
+        save_and_return(root, &current, loaded, untouched_ink, snapshot),
+    )?;
+    history.advance(current, &saved);
+    Ok(history_result(saved.snapshot, history))
+}
+
+/// A save that found an outside change after the page was loaded leaves the stacks describing a
+/// page that is no longer on disk, exactly as a failed fingerprint check does.
+pub(crate) fn saved_or_forget(
+    history: &mut NotebookHistory,
+    result: Result<Saved, StorageError>,
+) -> Result<Saved, StorageError> {
+    if let Err(StorageError::ExternalChange(_)) = &result {
+        history.forget();
+    }
+    result
 }
 
 /// What every page write does to a candidate before it lands on `current`: refs cleanup, version
@@ -256,6 +337,7 @@ fn prepared(
         .filter(|id| !kept.contains(*id))
         .collect::<std::collections::HashSet<_>>();
     crate::addon_data::remove_refs(&mut snapshot.page.objects, &deleted);
+    crate::stretch::reconcile(&current.page.objects, &mut snapshot.page.objects);
     validate_page_bundle_versions(&snapshot)?;
     // A preloaded neighbouring page may carry a timestamp from before another page saved.
     // Keep the current manifest and only advance its bookkeeping time.
@@ -283,21 +365,24 @@ pub fn amend_notebook(
     snapshot: NotebookSnapshot,
 ) -> Result<HistoryResult, StorageError> {
     let root = canonical_root(selected_root)?;
-    let current = open_page(selected_root, &snapshot.page.id)?;
+    let (current, loaded) = open_loaded(selected_root, Some(&snapshot.page.id))?;
     if current.page.calculation.is_some() {
         return Err(invalid_error(
             "computational pages use calculation transactions",
         ));
     }
-    ensure_current(&root, history, &current, snapshot.page.revision)?;
+    ensure_current(history, &current, &loaded, snapshot.page.revision)?;
     if history.undo.is_empty() || !history.redo.is_empty() {
         return Err(invalid_error("there is no undo step to amend"));
     }
     let mut snapshot = prepared(&current, snapshot)?;
     snapshot.page.revision = next_revision(&current)?;
-    let (saved, fingerprint) = save_and_return(&root, &current, snapshot)?;
-    history.record(&saved, fingerprint);
-    Ok(history_result(saved, history))
+    let saved = saved_or_forget(
+        history,
+        save_and_return(&root, &current, &loaded, &HashSet::new(), snapshot),
+    )?;
+    history.record(&saved.snapshot, saved.fingerprint);
+    Ok(history_result(saved.snapshot, history))
 }
 
 pub fn undo_notebook(
@@ -324,14 +409,14 @@ fn restore_notebook(
         .current_page_id
         .clone()
         .ok_or_else(|| invalid_error("page must be observed before undo or redo"))?;
-    let current = open_page(&root, &page_id)?;
+    let (current, mut loaded) = open_loaded(&root, Some(&page_id))?;
     if current.page.calculation.is_some() {
         return Err(invalid_error("computational pages use calculation history"));
     }
     ensure_current(
-        &root,
         history,
         &current,
+        &loaded,
         history.current_revision.unwrap_or(current.page.revision),
     )?;
     let mut target = if undo {
@@ -345,14 +430,20 @@ fn restore_notebook(
     // have advanced since the entry was retained and must never be resurrected from old history.
     target.manifest = current.manifest.clone();
     target.page.revision = next_revision(&current)?;
-    let (restored, fingerprint) = save_and_return(&root, &current, target)?;
+    guard_returning_sources(&root, history, &current, &target, &mut loaded)?;
+    let restored = saved_or_forget(
+        history,
+        save_and_return(&root, &current, &loaded, &HashSet::new(), target),
+    )?;
 
+    let lengths = Some(restored.previous_ink_bytes.as_slice());
     if undo {
         history.undo_bytes -= history.undo.pop().expect("checked undo entry").bytes;
         push_history(
             &mut history.redo,
             &mut history.redo_bytes,
             current.without_assets(),
+            lengths,
         );
     } else {
         history.redo_bytes -= history.redo.pop().expect("checked redo entry").bytes;
@@ -360,11 +451,62 @@ fn restore_notebook(
             &mut history.undo,
             &mut history.undo_bytes,
             current.without_assets(),
+            lengths,
         );
     }
     history.last_commit = None;
-    history.record(&restored, fingerprint);
-    Ok(history_result(restored, history))
+    history.record(&restored.snapshot, restored.fingerprint);
+    Ok(history_result(restored.snapshot, history))
+}
+
+fn source_hash(path: &str, bytes: &[u8]) -> u64 {
+    fingerprint_files(&[(path, bytes)])
+}
+
+/// Sources `target` references that `current` does not were left on disk when their objects
+/// went, so the late guard of the save does not cover them. One that changed since this session
+/// last loaded or wrote it is an outside edit and refuses the restore; the rest join the guarded
+/// set so an edit landing during the save is refused as well.
+fn guard_returning_sources(
+    root: &Path,
+    history: &mut NotebookHistory,
+    current: &NotebookSnapshot,
+    target: &NotebookSnapshot,
+    loaded: &mut LoadedFiles,
+) -> Result<(), StorageError> {
+    let guarded = canonical_paths(current)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect::<HashSet<_>>();
+    let returning = target
+        .blocks
+        .iter()
+        .map(|file| (file, crate::SourceRole::Block))
+        .chain(
+            target
+                .calculations
+                .iter()
+                .map(|file| (file, crate::SourceRole::Calculation)),
+        )
+        .filter(|(file, _)| !guarded.contains(&file.path));
+    for (file, role) in returning {
+        // An absent file has nothing to lose; the save creates it.
+        let Ok(path) = resolve_existing(root, &file.path) else {
+            continue;
+        };
+        let bytes = read_limited(path, role.max_bytes())?;
+        if bytes != file.bytes
+            && history.known_sources.get(&file.path) != Some(&source_hash(&file.path, &bytes))
+        {
+            history.forget();
+            return Err(StorageError::ExternalChange(format!(
+                "{} changed outside Goodtype; nothing was replaced, reopen the page before undoing",
+                file.path
+            )));
+        }
+        loaded.guard_also(file.path.clone(), role.max_bytes(), bytes);
+    }
+    Ok(())
 }
 
 /// The revision a write over `current` lands at. A stored page can carry any `u64`, so the
@@ -377,10 +519,11 @@ fn next_revision(current: &NotebookSnapshot) -> Result<u64, StorageError> {
         .ok_or_else(|| invalid_error("page revision overflow"))
 }
 
+/// `loaded` holds the bytes `current` was decoded from; their fingerprint is what must match.
 pub(super) fn ensure_current(
-    root: &Path,
     history: &mut NotebookHistory,
     current: &NotebookSnapshot,
+    loaded: &LoadedFiles,
     expected: u64,
 ) -> Result<(), StorageError> {
     if history.current_page_id.as_deref() == Some(current.page.id.as_str())
@@ -389,7 +532,7 @@ pub(super) fn ensure_current(
             .current_revision
             .is_none_or(|revision| revision == current.page.revision)
     {
-        let fingerprint = canonical_fingerprint(root, current)?;
+        let fingerprint = loaded.fingerprint()?;
         match history.current_fingerprint {
             Some(observed) if observed == fingerprint => return Ok(()),
             Some(_) => {
@@ -412,19 +555,30 @@ pub(super) fn ensure_current(
     })
 }
 
-fn push_history(stack: &mut Vec<HistoryEntry>, total: &mut usize, snapshot: NotebookSnapshot) {
-    push_history_bounded(stack, total, snapshot, HISTORY_BYTES_LIMIT);
+/// `ink_bytes` are the validated encoded lengths of `snapshot.ink_layers` when the write that
+/// replaced it already established them.
+fn push_history(
+    stack: &mut Vec<HistoryEntry>,
+    total: &mut usize,
+    snapshot: NotebookSnapshot,
+    ink_bytes: Option<&[usize]>,
+) {
+    push_history_bounded(stack, total, snapshot, ink_bytes, HISTORY_BYTES_LIMIT);
 }
 
 fn push_history_bounded(
     stack: &mut Vec<HistoryEntry>,
     total: &mut usize,
     snapshot: NotebookSnapshot,
+    ink_bytes: Option<&[usize]>,
     byte_limit: usize,
 ) {
     // This is a bounded payload proxy, not a claim about allocator or `String` capacity. Counting
     // encoded ink avoids turning every retained sample into JSON merely to enforce the budget.
-    let Some(bytes) = retainable_bytes(&snapshot, byte_limit) else {
+    let Some(bytes) = retainable_bytes(&snapshot, ink_bytes, byte_limit) else {
+        // Replaying older entries would skip the snapshot that could not be retained.
+        stack.clear();
+        *total = 0;
         return;
     };
     while stack.len() == HISTORY_LIMIT || *total + bytes > byte_limit {
@@ -440,8 +594,12 @@ fn retained_size_fits(bytes: Result<usize, StorageError>, limit: usize) -> Optio
 
 // Every accepted push evicts older entries until the new entry fits. A commit clears redo,
 // so the candidate will be its first entry after undo. Assets are never retained.
-fn retainable_bytes(snapshot: &NotebookSnapshot, limit: usize) -> Option<usize> {
-    retained_size_fits(retained_payload_bytes(snapshot), limit)
+fn retainable_bytes(
+    snapshot: &NotebookSnapshot,
+    ink_bytes: Option<&[usize]>,
+    limit: usize,
+) -> Option<usize> {
+    retained_size_fits(payload_bytes(snapshot, true, ink_bytes), limit)
 }
 
 /// Whether the next commit can retain both its undo state and its redo state after undo.
@@ -452,16 +610,16 @@ pub fn history_preflight(
     candidate: &NotebookSnapshot,
 ) -> bool {
     let retained = |snapshot: &NotebookSnapshot| {
-        retained_size_fits(payload_bytes(snapshot, false), HISTORY_BYTES_LIMIT).is_some()
+        retained_size_fits(payload_bytes(snapshot, false, None), HISTORY_BYTES_LIMIT).is_some()
     };
     retained(current) && retained(candidate)
 }
 
-fn retained_payload_bytes(snapshot: &NotebookSnapshot) -> Result<usize, StorageError> {
-    payload_bytes(snapshot, true)
-}
-
-fn payload_bytes(snapshot: &NotebookSnapshot, include_assets: bool) -> Result<usize, StorageError> {
+fn payload_bytes(
+    snapshot: &NotebookSnapshot,
+    include_assets: bool,
+    ink_bytes: Option<&[usize]>,
+) -> Result<usize, StorageError> {
     let mut bytes = serde_json::to_vec(&snapshot.manifest)?.len();
     bytes = bytes
         .checked_add(serde_json::to_vec(&snapshot.page)?.len())
@@ -477,12 +635,22 @@ fn payload_bytes(snapshot: &NotebookSnapshot, include_assets: bool) -> Result<us
             .and_then(|value| value.checked_add(file.bytes.len()))
             .ok_or_else(|| invalid_error("history payload size overflow"))?;
     }
-    for layer in &snapshot.ink_layers {
+    let known = ink_bytes.filter(|lengths| lengths.len() == snapshot.ink_layers.len());
+    for (index, layer) in snapshot.ink_layers.iter().enumerate() {
+        let length = match known {
+            Some(lengths) => lengths[index],
+            None => crate::ink_codec::encoded_len(layer)?,
+        };
         bytes = bytes
-            .checked_add(crate::ink_codec::encoded_len(layer)?)
+            .checked_add(length)
             .ok_or_else(|| invalid_error("history payload size overflow"))?;
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+fn retained_payload_bytes(snapshot: &NotebookSnapshot) -> Result<usize, StorageError> {
+    payload_bytes(snapshot, true, None)
 }
 
 pub(crate) fn history_result(
@@ -530,6 +698,7 @@ mod tests {
             &mut history.undo,
             &mut history.undo_bytes,
             observed.clone(),
+            None,
             usize::MAX,
         );
         let before = fs::read(root.join(&observed.calculations[0].path)).unwrap();
@@ -663,7 +832,7 @@ mod tests {
         assert!(!super::history_preflight(&history, &snapshot(), &candidate));
         let mut stack = Vec::new();
         let mut bytes = 0;
-        super::push_history(&mut stack, &mut bytes, candidate.clone());
+        super::push_history(&mut stack, &mut bytes, candidate.clone(), None);
         assert!(stack.is_empty());
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("notebook");
@@ -689,12 +858,54 @@ mod tests {
             before,
             super::canonical_fingerprint(&root, &open_notebook(&root).unwrap()).unwrap()
         );
-        // Without the requirement, an oversized snapshot is skipped by history, as before.
+        // Without the requirement, an oversized snapshot cannot be retained in history.
         // A small synthetic budget exercises this without violating canonical source limits.
         let mut stack = Vec::new();
         let mut bytes = 0;
-        push_history_bounded(&mut stack, &mut bytes, current, 1);
+        push_history_bounded(&mut stack, &mut bytes, current, None, 1);
         assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn undo_and_redo_stop_at_an_oversized_predecessor() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("notebook");
+        let a = snapshot();
+        let mut b = a.clone();
+        b.page.revision = 2;
+        let mut c = b.clone();
+        c.page.revision = 3;
+        let mut d = b.clone();
+        d.page.revision = 4;
+        create_notebook(&root, &d).unwrap();
+        let mut history = NotebookHistory::default();
+        let d = observe_notebook(&root, &mut history).unwrap();
+
+        let a = a.without_assets();
+        let b = b.without_assets();
+        let byte_limit =
+            super::retained_payload_bytes(&a).unwrap() + super::retained_payload_bytes(&b).unwrap();
+        c.blocks[0].bytes.resize(byte_limit + 1, b' ');
+        for previous in [a, b, c.without_assets()] {
+            push_history_bounded(
+                &mut history.undo,
+                &mut history.undo_bytes,
+                previous,
+                None,
+                byte_limit,
+            );
+        }
+
+        assert!(matches!(
+            undo_notebook(&root, &mut history),
+            Err(StorageError::InvalidNotebook(reason)) if reason == "nothing to undo or redo"
+        ));
+        assert!(matches!(
+            redo_notebook(&root, &mut history),
+            Err(StorageError::InvalidNotebook(reason)) if reason == "nothing to undo or redo"
+        ));
+        assert_eq!(history.undo_bytes, 0);
+        assert_eq!(open_notebook(&root).unwrap().page.revision, d.page.revision);
     }
 
     #[test]
@@ -703,8 +914,14 @@ mod tests {
         let one_snapshot = super::retained_payload_bytes(&value).unwrap();
         let mut stack = Vec::new();
         let mut bytes = 0;
-        push_history_bounded(&mut stack, &mut bytes, value.clone(), one_snapshot + 1);
-        push_history_bounded(&mut stack, &mut bytes, value, one_snapshot + 1);
+        push_history_bounded(
+            &mut stack,
+            &mut bytes,
+            value.clone(),
+            None,
+            one_snapshot + 1,
+        );
+        push_history_bounded(&mut stack, &mut bytes, value, None, one_snapshot + 1);
         assert_eq!(stack.len(), 1);
         assert!(bytes <= one_snapshot + 1);
     }

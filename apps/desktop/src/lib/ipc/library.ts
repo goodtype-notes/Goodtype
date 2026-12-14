@@ -52,8 +52,11 @@ export function createLibraryNotebook(parent: string, name: string): Promise<str
   return invoke<string>("create_library_notebook", { parent, name });
 }
 
-export function renameLibraryEntry(path: string, name: string): Promise<string> {
-  return invoke<string>("rename_library_entry", { path, name });
+/** `warning` is set when the rename succeeded but its favourite could not be dropped. */
+export type LibraryRenameResult = { path: string; warning: string | null };
+
+export function renameLibraryEntry(path: string, name: string): Promise<LibraryRenameResult> {
+  return invoke<LibraryRenameResult>("rename_library_entry", { path, name });
 }
 
 export type LibraryMoveResult = {
@@ -70,9 +73,12 @@ export function moveLibraryEntries(
   return invoke<LibraryMoveResult>("move_library_entries", { paths, destination });
 }
 
-/** Moves to the library's trash rather than deleting outright. */
-export function deleteLibraryEntry(path: string): Promise<void> {
-  return invoke("delete_library_entry", { path });
+/**
+ * Moves to the library's trash rather than deleting outright. Answers with a warning when the
+ * entry is in the trash but its favourite could not be dropped.
+ */
+export function deleteLibraryEntry(path: string): Promise<string | null> {
+  return invoke<string | null>("delete_library_entry", { path });
 }
 
 export function libraryFavourites(): Promise<string[]> {

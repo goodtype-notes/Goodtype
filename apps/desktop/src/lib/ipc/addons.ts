@@ -43,23 +43,31 @@ export async function mathRecognitionAddon(): Promise<RecognitionAddon | undefin
 
 export type AddonPermission =
   | "picked-import-file" | "derived-import-artwork" | "publish-import-batch"
-  | "selected-ink" | "add-page-objects" | "read-pages" | "own-objects" | "react-to-changes";
+  | "handoff-folder" | "selected-ink" | "add-page-objects" | "read-pages" | "own-objects" | "react-to-changes";
 
 type Release = { version: string; sizeBytes: number };
 
-export type AddonApproval = { token: string; version: string; permissions: AddonPermission[] };
+export type InstallProblem = "missingFeatures" | "download" | "verify" | "probe" | "policy" | "unavailable";
+
+export type AddonApproval = {
+  unsigned?: boolean; handoffFolder?: string | null; token: string; version: string; permissions: AddonPermission[] };
 
 export type ManagedAddon = {
+  handoffFolder?: string | null;
   id: string;
   name: { en: string; de: string };
   summary: AddonName | null;
   repository: string;
   /** Older catalogs supply kind through addon_catalog. */
   kind?: string;
-  problem?: "download" | "verify" | "probe" | "policy" | "unavailable" | null;
+  needsNewerApp?: boolean;
+  minGoodtype?: string | null;
+  missingFeatures?: string | null;
+  problem?: InstallProblem | null;
+  unsigned?: boolean;
   installed: string | null;
   previous: string | null;
-  status: "unsupported-os" | "unpublished" | "available" | "enabled" | "disabled" | "incompatible-api" | "verification-failed" | "needs-reinstall";
+  status: "missing-features" | "unsupported-os" | "unpublished" | "available" | "enabled" | "disabled" | "incompatible-api" | "verification-failed" | "needs-reinstall";
   expectedApi: string;
   foundApi: string | null;
   permissions: AddonPermission[];
@@ -69,7 +77,7 @@ export type ManagedAddon = {
   timeoutSeconds: number;
   outputBytes: number;
   /** "sandbox": AppContainer, no network, own files only. "job": user access, memory/time limits. */
-  isolation: "sandbox" | "job" | "content";
+  isolation: "sandbox" | "job" | "content" | "wasm";
   release: Release | null;
   update: Release | null;
   directApply: boolean;
@@ -103,7 +111,7 @@ export const installAddon = (id: string, approved: AddonPermission[]) =>
 export const updateAddon = (id: string, approved: AddonPermission[]) =>
   invoke<void>("addon_update", { id, approved });
 
-export type RegistryProblem = "offline" | "status" | "signature" | "expired" | "rollback" | "invalid";
+export type RegistryProblem = "notFound" | "offline" | "status" | "signature" | "expired" | "rollback" | "invalid";
 export type RegistryCheck = { lastCheck: number | null; checking: boolean; problem: RegistryProblem | null; expired: boolean };
 export type AddonManager = {
   allowDirectApply: boolean;
@@ -157,10 +165,10 @@ export type AddonReview = {
   status: "pending";
   addon: AddonName;
   items: import("./helper").ProposalItem[];
-  anchor: { x: number; y: number; width: number; height: number };
+  anchor: { x: number; y: number; width: number; height: number } | null;
   /** Unsupported math: the recognized LaTeX, shown for correction. */
   latex: string | null;
-  kind: "blocks";
+  kind: "blocks" | "pathChoice" | "pathStart" | "pathEnd";
 };
 
 export type AddonSelection = {
@@ -199,14 +207,19 @@ export type AddonTool = {
 export type AddonPoint = { x: number; y: number; attach: { objectId: string; port: number } | null };
 export type AddonObjectAction =
   | { kind: "tool"; id: string; points: AddonPoint[]; style?: import("../model").ShapeStyle; pen?: { strokeColor: string; strokeWidthPt: number } }
-  | { kind: "command"; id: string; selected: string[] };
-export const addonObjectAction = (root: string, pageId: string, revision: number, addonId: string, action: AddonObjectAction) =>
-  invoke<import("./types").HistoryResult | null>("addon_object_action", { request: { root, pageId, revision, addonId, action } });
+  | { kind: "command"; id: string; selected: string[] }
+  | { kind: "pathEdit"; id: string; objectId: string; edit: PathEdit };
+export type PathEdit =
+  | { kind: "endpoint"; end: "start" | "end"; point: { x: number; y: number }; attach: AddonPoint["attach"] }
+  | { kind: "choice"; value: string };
+export const addonObjectAction = (root: string, pageId: string, revision: number, addonId: string, action: AddonObjectAction, requestId?: string) =>
+  invoke<import("./types").HistoryResult | { review: AddonReview; direct: boolean } | null>(
+    "addon_object_action", { request: { root, pageId, revision, addonId, action, requestId } });
 
 export const prepareAddonReactions = (root: string, pageId: string, revision: number, baseRevision: number, retry: boolean) =>
-  invoke<{ token: string | null; retry: boolean }>("addon_react", { root, pageId, revision, baseRevision, retry });
+  invoke<{ token: string | null; retry: boolean; failed: AddonName | null; owner: AddonName | null; count: number }>("addon_react", { root, pageId, revision, baseRevision, retry });
 export const applyAddonReaction = (token: string) =>
-  invoke<[import("./types").HistoryResult | null, boolean]>("addon_apply_reaction", { token });
+  invoke<[import("./types").HistoryResult | null, boolean, AddonName | null, number]>("addon_apply_reaction", { token });
 
 export type AddonContribution = {
   addonId: string;
@@ -220,7 +233,7 @@ export type AddonContribution = {
 };
 export type ContributionCommand = { id: string; label: string } & (
   | { surface: "insert-form" | "page-generator"; form: AddonField[] }
-  | { surface: "own-object" }
+  | { surface: "own-object"; pathEdit?: { choice: string; snap: "ports" } }
   | { surface: "export"; format: { extension: string; label: string; assets: boolean } }
 );
 export type ContributionEntry = { addon: AddonContribution; command: ContributionCommand };

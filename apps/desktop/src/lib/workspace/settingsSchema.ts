@@ -1,5 +1,5 @@
 import { contributionText, type AddonContribution } from "../ipc/addons";
-import type { AppSettings, HelperPermission } from "../settings";
+import { clampPageLimit, type AppSettings, type HelperPermission } from "../settings";
 import { LANGUAGES, translate, formatNumber, type Translator } from "../i18n";
 import { addonPaletteId, paletteTools } from "../notebook/palette";
 
@@ -54,6 +54,13 @@ export type SettingControl =
       step: number;
       /** How the number is shown. A raw 0.35 means nothing to the writer on its own. */
       format: (value: number) => string;
+      read: (settings: AppSettings) => number;
+      write: (settings: AppSettings, value: number) => AppSettings;
+    }
+  | {
+      kind: "number";
+      min: number;
+      max: number;
       read: (settings: AppSettings) => number;
       write: (settings: AppSettings, value: number) => AppSettings;
     };
@@ -192,6 +199,22 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
         },
       },
       {
+        id: "handwritingIndex",
+        label: t("workspace.handwritingIndex"),
+        hint: t("workspace.handwritingIndexHint"),
+        keywords: [t("settingsSearch.handwritingIndex")],
+        control: {
+          kind: "choice",
+          options: [
+            { value: "on", label: t("workspace.handwritingIndexOn") },
+            { value: "plugged", label: t("workspace.handwritingIndexPlugged"), hint: t("workspace.handwritingIndexPluggedHint") },
+            { value: "off", label: t("workspace.handwritingIndexOff") },
+          ],
+          read: (settings) => settings.handwritingIndex,
+          write: (settings, value) => ({ ...settings, handwritingIndex: value as AppSettings["handwritingIndex"] }),
+        },
+      },
+      {
         id: "penSideButton",
         label: t("workspace.penSideButton"),
         hint: t("workspace.holdTheButtonOnTheBarrelWhile"),
@@ -260,6 +283,17 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
             ...settings,
             undoScope: value as AppSettings["undoScope"],
           }),
+        },
+      },
+      {
+        id: "snapToObjects",
+        label: t("settings.snapToObjects"),
+        hint: t("settings.snapToObjectsHint"),
+        keywords: t("settings.snapToObjectsSearch").split(" "),
+        control: {
+          kind: "toggle",
+          read: (settings) => settings.snapToObjects,
+          write: (settings, value) => ({ ...settings, snapToObjects: value }),
         },
       },
       {
@@ -392,6 +426,7 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
       { id: "helperEnabled", label: t("helper.enable"), keywords: [...t("helper.search").split(" "), ...t("codex.search").split(" ")], control: { kind: "toggle", read: s => s.aiHelper.enabled, write: (s, enabled) => ({ ...s, aiHelper: { ...s.aiHelper, enabled } }) } },
       { id: "helperUsage", label: t("helper.usage"), hint: t("helper.usageHint"), control: { kind: "choice", options: [{ value: "low", label: t("helper.low"), hint: t("helper.lowHint") }, { value: "balanced", label: t("helper.balanced"), hint: t("helper.balancedHint") }, { value: "detailed", label: t("helper.detailed"), hint: t("helper.detailedHint") }], read: s => s.aiHelper.usage, write: (s, usage) => ({ ...s, aiHelper: { ...s.aiHelper, usage: usage as AppSettings["aiHelper"]["usage"] } }) } },
       { id: "helperWebSearch", label: t("helper.webSearch"), hint: t("helper.webHint"), control: { kind: "toggle", read: s => s.aiHelper.webSearch, write: (s, webSearch) => ({ ...s, aiHelper: { ...s.aiHelper, webSearch } }) } },
+      { id: "helperPageLimit", label: t("helper.pageLimit"), hint: t("helper.pageLimitHint"), control: { kind: "number", min: 1, max: 100, read: s => s.aiHelper.pageLimit, write: (s, pageLimit) => ({ ...s, aiHelper: { ...s.aiHelper, pageLimit: clampPageLimit(pageLimit) } }) } },
       ...(["pages", "presets", "pageNames"] as const).map(key => {
         const name = ({ pages: "Pages", presets: "Presets", pageNames: "Names" } as const)[key];
         return { id: `helperPermission${name}`, label: t(`helper.permission${name}`), hint: t(`helper.permission${name}Hint`), control: { kind: "choice" as const, options: (["allow", "ask", "never"] as const).map(value => {
@@ -399,6 +434,17 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
           return { value, label: t(`helper.permission${word}`), hint: t(`helper.permission${word}Hint`) };
         }), read: (s: AppSettings) => s.aiHelper.permissions[key], write: (s: AppSettings, value: string) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, [key]: value as HelperPermission } } }) } };
       }),
+      ...(["blocks", "pageText", "newPages", "cells"] as const).map(key => {
+        const name = ({ blocks: "Blocks", pageText: "PageText", newPages: "NewPages", cells: "Cells" } as const)[key];
+        return { id: `helperChange${name}`, label: t(`helper.change${name}`), hint: t(`helper.change${name}Hint`), control: { kind: "choice" as const, options: [
+          { value: "ask", label: t("helper.changeReview"), hint: t("helper.changeReviewHint") },
+          { value: "never", label: t("helper.changeOff"), hint: t("helper.changeOffHint") },
+        ], read: (s: AppSettings) => s.aiHelper.permissions[key], write: (s: AppSettings, value: string) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, [key]: value as HelperPermission } } }) } };
+      }),
+      { id: "helperSearch", label: t("helper.search_pages"), hint: t("helper.search_pagesHint"), control: { kind: "choice", options: [
+        { value: "allow", label: t("helper.permissionAllow"), hint: t("helper.search_pagesAllowHint") },
+        { value: "never", label: t("helper.changeOff"), hint: t("helper.search_pagesOffHint") },
+      ], read: s => s.aiHelper.permissions.search, write: (s, value) => ({ ...s, aiHelper: { ...s.aiHelper, permissions: { ...s.aiHelper.permissions, search: value as HelperPermission } } }) } },
     ],
   },
 ];
@@ -413,6 +459,10 @@ export function settingGroups(t: Translator = translate, fonts: string[] = [], a
     icon: "M4 4h7v5h2V4h7v7h-5v2h5v7h-7v-5h-2v5H4v-7h5v-2H4z",
     items: [
       {
+        id: "developerMode",
+        label: t("developer.title"), hint: t("developer.hint"),
+        control: { kind: "toggle", read: settings => settings.developerMode || Boolean(settings.developerModeForced), locked: settings => Boolean(settings.developerModeForced), write: (settings, developerMode) => ({ ...settings, developerMode }) },
+      }, {
         id: "addons:direct-apply",
         label: t("addons.manager.global"),
         hint: t("addons.manager.globalHint"),

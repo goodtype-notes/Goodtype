@@ -20,6 +20,7 @@ mod history;
 mod pages;
 mod paths;
 mod proposal;
+mod recognition;
 mod recovery;
 mod search;
 mod validate;
@@ -29,6 +30,8 @@ mod write;
 mod addon_data_tests;
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+mod save_gate_tests;
 
 pub use crate::object::{MAX_IMAGE_BYTES, MAX_PDF_BYTES};
 pub use calculations::{
@@ -37,7 +40,7 @@ pub use calculations::{
 };
 pub use delta::{PageDelta, commit_page_delta, commit_page_delta_with_precondition};
 pub use history::{
-    HistoryResult, NotebookHistory, amend_notebook, commit_notebook,
+    HistoryResult, NotebookHistory, amend_notebook, commit_group_stretch, commit_notebook,
     commit_notebook_with_precondition, commit_notebook_with_undo, focus_page, history_preflight,
     observe_notebook, observe_page, redo_notebook, undo_notebook,
 };
@@ -50,11 +53,19 @@ pub use pages::{
     save_notebook, undo_structure,
 };
 pub use proposal::*;
+pub use recognition::{
+    InkRecognition, PageRecognition, RECOGNITION_SCHEMA_VERSION, RecognitionInk, RecognitionStroke,
+    RecognizedLine, RecognizedRegion, RecognizedWord, read_recognition, recognition_ink,
+    stale_recognition_pages, store_recognition,
+};
 pub use recovery::{
     RecoveryCandidate, discard_recovery_candidate, list_recovery_candidates,
     restore_recovery_candidate,
 };
-pub use search::{SearchHit, search_notebook};
+pub use search::{
+    MatchBox, PdfBackgroundPage, SearchHit, match_excerpt, pdf_background_pages, search_needle,
+    search_notebook, search_page_handwriting,
+};
 pub use validate::raise_schema_version;
 pub(crate) use validate::validate_ink_layer;
 pub use write::{
@@ -71,8 +82,8 @@ pub use write::{
 /// `MAX_INK_BYTES` only having to stay above what that many quantized samples serialize to.
 pub(crate) const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_INK_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_INK_STROKES_PER_LAYER: usize = 20_000;
-pub(crate) const MAX_INK_POINTS_PER_LAYER: usize = 750_000;
+pub const MAX_INK_STROKES_PER_LAYER: usize = 20_000;
+pub const MAX_INK_POINTS_PER_LAYER: usize = 750_000;
 pub(crate) const MAX_RECOVERY_BYTES: usize = 192 * 1024 * 1024;
 pub(crate) const HISTORY_LIMIT: usize = 100;
 /// Per undo or redo stack. A large ink page must not multiply without a memory ceiling.

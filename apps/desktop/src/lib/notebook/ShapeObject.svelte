@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "../i18n";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
+  import ShapeMarks from "./ShapeMarks.svelte";
   import type { Point } from "../geometry/coordinates";
   import {
     anchorPoints,
@@ -10,15 +11,22 @@
     moveShapeAnchor,
     removeSplineNode,
     resizeShape,
+    ROTATE_HANDLE_SCREEN_PX,
     rotateShape,
     rotationHandlePoint,
+    selectionAnchors,
     toggleSplineClosed,
     type ShapeAnchor,
   } from "../shape/edit";
-  import { describeShape, shapeBounds, shapeDashArray, shapePath } from "../shape/geometry";
+  import { describeShape, shapeBounds, shapeCaps, shapePath } from "../shape/geometry";
   import { toLocalPoint, toPagePoint } from "../shape/hit";
   import { SNAP_RADIUS_SCREEN_PT, snapPoint, snapTargets } from "../shape/snap";
+  import type { ObjectMoveSnap } from "../geometry/alignSnap";
   import type { ShapeEditCommit, ShapeView } from "./pageView";
+
+  import { nearbyPorts, type Port } from "./addonPorts";
+  import type { PathEdit } from "../ipc/addons";
+  import { endGesture } from "./objectGestureEnd";
 
   type Gesture = {
     kind: "move" | "resize" | "anchor" | "rotate";
@@ -31,6 +39,7 @@
     grabbed?: { x: number; y: number };
     /// Ends of other shapes a dragged line end may meet, on the page.
     targets: Point[];
+    pathEdit?: typeof endpointEdit;
   };
 
   let {
@@ -43,10 +52,13 @@
     zoom = 1,
     endSnap = false,
     snapShapes = [],
+    moveSnap,
     toPageDelta,
     onSelect,
     onChange,
+    onGhost,
     onEditingChange,
+    endpointEdit,
   }: {
     shape: ShapeView;
     selected?: boolean;
@@ -65,19 +77,37 @@
     /// Whether a dragged line end meets the ends and corners of `snapShapes`; Alt bypasses it.
     endSnap?: boolean;
     snapShapes?: readonly ShapeView[];
+    /// Pulls a dragged shape onto other objects' edges, centres and ports; Alt bypasses it.
+    moveSnap?: ObjectMoveSnap;
     toPageDelta: (screenDx: number, screenDy: number) => Point;
     onSelect?: () => void;
     onChange?: (shape: ShapeView, commit?: ShapeEditCommit) => void;
+    onGhost?: (phase: "start" | "move" | "end", shape: ShapeView) => void;
+    endpointEdit?: {
+      name: string; owned: boolean; ports: Port[]; pointAt: (x: number, y: number) => Point | null;
+      apply: (edit: PathEdit) => void;
+    };
     onEditingChange?: (editing: boolean) => void;
   } = $props();
 
   let preview = $state.raw(untrack(() => shape));
-  let gesture = $state<Gesture | null>(null);
+  let gesture = $state.raw<Gesture | null>(null);
+  onDestroy(() => { if (gesture) onGhost?.("end", preview); });
   /// The end a dragged line handle has met, marked until the drag ends.
+  let portRings = $state<Port[]>([]);
+  let portSnap = $state<Port>();
   let snapRing = $state<Point | null>(null);
-  const path = $derived(shapePath(preview.geometry));
-  const bounds = $derived(shapeBounds(preview.geometry));
-  const anchors = $derived(anchorPoints(preview.geometry));
+  /// The curve knot last touched, whose tangent arms show while the curve is only selected.
+  let activeNode = $state<number | null>(null);
+  const marks = $derived(shapeCaps(preview.geometry, preview.style));
+  const hitPath = $derived([
+    marks.shaft ? shapePath(marks.shaft) : "",
+    ...marks.caps.map((cap) => cap.path),
+  ].join(" "));
+  const bounds = $derived(shapeBounds(preview.geometry, preview.style));
+  const anchors = $derived(
+    editing ? anchorPoints(preview.geometry) : selectionAnchors(preview.geometry, activeNode),
+  );
   const closed = $derived(
     preview.geometry.kind === "rectangle" ||
       preview.geometry.kind === "ellipse" ||
@@ -86,15 +116,18 @@
   const label = $derived($t("workspace.readingPosition", { "value1": describeShape(preview.geometry, $t), "value2": preview.readingOrder + 1 }));
   const controlScale = $derived(1 / Math.max(zoom * preview.scale, 0.05));
   const spline = $derived(preview.geometry.kind === "spline" ? preview.geometry : null);
-  const rotationHandle = $derived(rotationHandlePoint(preview.geometry, 28 * controlScale));
+  const rotationHandle = $derived(rotationHandlePoint(preview.geometry, ROTATE_HANDLE_SCREEN_PX * controlScale, preview.style));
   /// A line is defined by its two ends, so selecting one goes straight to those handles: dragging
   /// either end fixes a slightly wrong angle or length in one move. The box, rotate and resize
   /// controls only restate what the ends already do.
   const endsOnly = $derived(preview.geometry.kind === "line");
-  const showAnchors = $derived(editing || endsOnly);
 
   $effect(() => {
     if (!gesture) preview = shape;
+  });
+
+  $effect(() => {
+    if (!selected) activeNode = null;
   });
 
   function begin(event: PointerEvent, kind: Gesture["kind"], anchor?: ShapeAnchor) {
@@ -102,6 +135,7 @@
     event.preventDefault();
     event.stopPropagation();
     onSelect?.();
+    if (anchor && typeof anchor !== "string" && !("handle" in anchor)) activeNode = anchor.node;
     (event.currentTarget as SVGElement).setPointerCapture(event.pointerId);
     gesture = {
       kind,
@@ -111,10 +145,13 @@
       start: preview,
       anchor,
       grabbed: kind === "rotate" ? rotationHandle : undefined,
+      pathEdit: endpoint(preview, anchor) ? endpointEdit : undefined,
       targets: endSnap && (anchor === "line-start" || anchor === "line-end")
         ? snapTargets(snapShapes, preview.id)
         : [],
     };
+    if (kind === "move") moveSnap?.begin([preview.id]);
+    onGhost?.("start", preview);
   }
 
   function update(event: PointerEvent) {
@@ -122,7 +159,8 @@
     event.preventDefault();
     const page = toPageDelta(event.clientX - gesture.clientX, event.clientY - gesture.clientY);
     if (gesture.kind === "move") {
-      preview = moveShape(gesture.start, page);
+      preview = moveShape(gesture.start, moveSnap ? moveSnap.adjust(page, event.altKey) : page);
+      onGhost?.("move", preview);
       return;
     }
     // Rotation is decided in page space, because the angle is between the pointer and the shape
@@ -130,18 +168,26 @@
     // brought back through its own rotation and scale first.
     if (gesture.kind === "rotate") {
       preview = rotateShape(gesture.start, gesture.grabbed!, page, event.shiftKey);
+      onGhost?.("move", preview);
       return;
     }
     const local = localDelta(page, gesture.start.rotation, gesture.start.scale);
     if (gesture.kind === "resize") {
       preview = resizeShape(gesture.start, local, event.shiftKey);
+      onGhost?.("move", preview);
       return;
     }
-    const snapped = snappedLineEnd(gesture, local, event);
-    snapRing = snapped?.target ?? null;
+    const port = samplePort(gesture, event);
+    const point = endpoint(gesture.start, gesture.anchor)?.point;
+    const target = port && toLocalPoint(gesture.start, port);
+    const snapped = target && point
+      ? { target: port, local: { x: target.x - point.x, y: target.y - point.y } }
+      : snappedLineEnd(gesture, local, event);
+    snapRing = port ? null : snapped?.target ?? null;
     preview = snapped
       ? moveShapeAnchor(gesture.start, gesture.anchor!, snapped.local)
       : moveShapeAnchor(gesture.start, gesture.anchor!, local, event.shiftKey);
+    onGhost?.("move", preview);
   }
 
   /// A dragged line end that has come near another shape's end: the target, and the delta in the
@@ -160,19 +206,68 @@
     return { target, local: { x: onTarget.x - end.x, y: onTarget.y - end.y } };
   }
 
-  function finish(event: PointerEvent) {
-    if (!gesture || event.pointerId !== gesture.pointerId) return;
-    const changed = preview !== gesture.start;
-    gesture = null;
-    snapRing = null;
-    if (changed) onChange?.(preview);
+  function endpoint(view: ShapeView, anchor?: ShapeAnchor) {
+    const geometry = view.geometry;
+    if (geometry.kind === "line") {
+      if (anchor === "line-start") return { end: "start" as const, point: geometry.start };
+      if (anchor === "line-end") return { end: "end" as const, point: geometry.end };
+    }
+    if (geometry.kind === "spline" && !geometry.closed && anchor && typeof anchor !== "string" && !("handle" in anchor)) {
+      if (anchor.node === 0) return { end: "start" as const, point: geometry.nodes[0].point };
+      if (anchor.node === geometry.nodes.length - 1) return { end: "end" as const, point: geometry.nodes[anchor.node].point };
+    }
   }
 
-  function cancel(event: PointerEvent) {
+  function samplePort(active: Gesture, event: PointerEvent) {
+    const raw = active.pathEdit?.pointAt(event.clientX, event.clientY);
+    const sample = raw && !event.altKey && active.pathEdit
+      ? nearbyPorts(raw, active.pathEdit.ports, zoom) : null;
+    portRings = sample?.nearby ?? [];
+    portSnap = sample?.snapped;
+    return portSnap;
+  }
+
+  function finish(event: PointerEvent) {
     if (!gesture || event.pointerId !== gesture.pointerId) return;
-    preview = gesture.start;
+    const active = gesture;
+    const moved = event.clientX !== active.clientX || event.clientY !== active.clientY || preview !== active.start;
+    if (event.type === "pointerup" && moved) update(event);
+    const result = endGesture(event.type, active.start, preview, (start, next) =>
+      start.x === next.x && start.y === next.y && start.rotation === next.rotation && start.scale === next.scale &&
+      (start.geometry === next.geometry || JSON.stringify(start.geometry) === JSON.stringify(next.geometry)));
+    preview = result.value;
+    const port = portSnap;
+    const end = endpoint(preview, active.anchor);
+    clearGesture();
+    if (result.kind === "revert") return;
+    // An endpoint can attach or detach without changing its page position.
+    if (moved && active.pathEdit && end && (port || active.pathEdit.owned)) {
+      active.pathEdit.apply({ kind: "endpoint", end: end.end,
+        point: toPagePoint(preview, end.point), attach: port?.attach ?? null });
+    } else if (result.kind === "commit") onChange?.(preview);
+  }
+
+  // A drag the shape never gets to end (undo, delete or a page change unmounts it) must not leave
+  // its guides on the page.
+  onDestroy(() => {
+    if (gesture?.kind === "move") moveSnap?.end();
+  });
+
+  function clearGesture() {
     gesture = null;
+    moveSnap?.end();
+    onGhost?.("end", preview);
     snapRing = null;
+    portRings = [];
+    portSnap = undefined;
+  }
+
+  function cancelOnEscape(event: KeyboardEvent) {
+    if (!gesture || event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    preview = gesture.start;
+    clearGesture();
   }
 
   function objectKeydown(event: KeyboardEvent) {
@@ -269,22 +364,11 @@
     data-object-id={preview.id}
     transform={`translate(${preview.x} ${preview.y}) rotate(${preview.rotation}) scale(${preview.scale})`}
   >
-    <path
-      class="shape-mark"
-      d={path}
-      fill={closed ? (preview.style.fillColor ?? "none") : "none"}
-      stroke={preview.style.strokeColor}
-      stroke-width={preview.style.strokeWidthPt}
-      stroke-dasharray={shapeDashArray(preview.style)?.join(" ")}
-      stroke-dashoffset={preview.style.patternOffsetPt}
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      opacity={preview.style.opacity}
-    ></path>
+    <ShapeMarks {marks} style={preview.style} {closed} />
     <path
       class:closed
       class="shape-hit"
-      d={path}
+      d={hitPath}
       fill={closed ? "transparent" : "none"}
       stroke="transparent"
       stroke-width={Math.max(preview.style.strokeWidthPt, 44 * controlScale)}
@@ -295,7 +379,8 @@
       onpointerdown={(event) => begin(event, "move")}
       onpointermove={update}
       onpointerup={finish}
-      onpointercancel={cancel}
+      onpointercancel={finish}
+      onlostpointercapture={finish}
       ondblclick={(event) => {
         event.stopPropagation();
         onEditingChange?.(true);
@@ -308,6 +393,7 @@
 {#if selected}
 <svg
   class="shape-object shape-controls"
+  style:--selection-scale={controlScale}
   class:grabbable
   class:editing
   viewBox={`0 0 ${pageWidthPt} ${pageHeightPt}`}
@@ -324,61 +410,60 @@
         y={bounds.top}
         width={Math.max(bounds.right - bounds.left, controlScale)}
         height={Math.max(bounds.bottom - bounds.top, controlScale)}
-        stroke-width={1.5 * controlScale}
-        stroke-dasharray={`${4 * controlScale} ${3 * controlScale}`}
       ></rect>
       {/if}
-      {#if !showAnchors}
+      {#if !editing && !endsOnly}
         <line
-          class="handle-line"
+          class="selection-stem"
           x1={(bounds.left + bounds.right) / 2}
           y1={bounds.top}
           x2={rotationHandle.x}
           y2={rotationHandle.y}
-          stroke-width={1.2 * controlScale}
         ></line>
         <circle
-          class="control-hit rotate"
+          class="selection-hit control-hit rotate"
           cx={rotationHandle.x}
           cy={rotationHandle.y}
-          r={22 * controlScale}
           role="button"
           tabindex={grabbable ? 0 : -1}
           aria-label={$t("workspace.rotateCurrentlyDegreesHoldShiftToSnap", { "value1": describeShape(preview.geometry, $t), "value2": Math.round(preview.rotation) })}
           onpointerdown={(event) => begin(event, "rotate")}
           onpointermove={update}
           onpointerup={finish}
-          onpointercancel={cancel}
+          onpointercancel={finish}
+          onlostpointercapture={finish}
           onkeydown={objectKeydown}
         ></circle>
-        <circle class="control" cx={rotationHandle.x} cy={rotationHandle.y} r={4.5 * controlScale}></circle>
+        <circle class="selection-dot rotate-dot control" cx={rotationHandle.x} cy={rotationHandle.y}></circle>
+      {/if}
+      <!-- Rectangles and ellipses resize from their own corners and sides; a curve has only knots. -->
+      {#if !editing && spline}
         <circle
-          class="control-hit"
+          class="selection-hit control-hit"
           cx={bounds.right}
           cy={bounds.bottom}
-          r={22 * controlScale}
           role="button"
           tabindex={grabbable ? 0 : -1}
           aria-label={$t("workspace.resizeHoldShiftToKeepProportions", { "value1": describeShape(preview.geometry, $t) })}
           onpointerdown={(event) => begin(event, "resize")}
           onpointermove={update}
           onpointerup={finish}
-          onpointercancel={cancel}
+          onpointercancel={finish}
+          onlostpointercapture={finish}
           onkeydown={objectKeydown}
         ></circle>
-        <circle class="control" cx={bounds.right} cy={bounds.bottom} r={5 * controlScale}></circle>
-      {:else}
+        <circle class="selection-dot control" cx={bounds.right} cy={bounds.bottom}></circle>
+      {/if}
         {#each anchors as item, index (`${anchorName(item.anchor)}-${index}`)}
           {#if typeof item.anchor !== "string" && "handle" in item.anchor}
             {@const knot = nodePoint(item.anchor)}
             {#if knot}
               <line
-                class="handle-line"
+                class="selection-stem"
                 x1={knot.x}
                 y1={knot.y}
                 x2={item.point.x}
                 y2={item.point.y}
-                stroke-width={1.2 * controlScale}
               ></line>
             {/if}
           {/if}
@@ -386,52 +471,62 @@
         {#each anchors as item, index (`${anchorName(item.anchor)}-${index}`)}
           {@const handle = typeof item.anchor !== "string" && "handle" in item.anchor}
           <circle
-            class="control-hit"
+            class="selection-hit control-hit anchor"
             cx={item.point.x}
             cy={item.point.y}
-            r={22 * controlScale}
             role="button"
             tabindex={grabbable ? 0 : -1}
             aria-label={$t("workspace.move2", { "value1": anchorName(item.anchor) })}
             onpointerdown={(event) => begin(event, "anchor", item.anchor)}
             onpointermove={update}
             onpointerup={finish}
-            onpointercancel={cancel}
+            onpointercancel={finish}
+            onlostpointercapture={finish}
             onkeydown={(event) => anchorKeydown(event, item.anchor)}
-          ></circle>
+          >
+            {#if endpointEdit && endpoint(preview, item.anchor)}
+              <title>{$t("addons.pathEndpoint", { addon: endpointEdit.name })}</title>
+            {/if}
+          </circle>
           <circle
             class:handle
-            class="control"
+            class="selection-dot control"
             cx={item.point.x}
             cy={item.point.y}
-            r={(handle ? 3.5 : 5) * controlScale}
           ></circle>
         {/each}
-      {/if}
   </g>
+  {#each portRings as port}
+    {@const snapped = portSnap?.attach.objectId === port.attach.objectId && portSnap.attach.port === port.attach.port}
+    <circle class="snap-ring" class:port-winner={snapped} cx={port.x} cy={port.y} r={(snapped ? 6 : 4) / zoom} stroke-width={1.5 / zoom}>
+      {#if snapped && gesture?.pathEdit}<title>{$t("addons.pathEndpoint", { addon: gesture.pathEdit.name })}</title>{/if}
+    </circle>
+  {/each}
+  {#if portSnap && gesture?.pathEdit}
+    <text class="port-name" x={portSnap.x + 9 / zoom} y={portSnap.y - 9 / zoom} font-size={12 / zoom}>{gesture.pathEdit.name}</text>
+  {/if}
   {#if snapRing}
     <circle class="snap-ring" cx={snapRing.x} cy={snapRing.y} r={4 / zoom} stroke-width={1.5 / zoom}></circle>
   {/if}
 </svg>
 {/if}
 
+<svelte:window onkeydowncapture={cancelOnEscape} />
+
 <style>
+  .port-winner { fill: var(--selection-color); }
+  .port-name { fill: var(--ink); pointer-events: none; }
   .shape-object { position: absolute; inset: 0; display: block; overflow: visible; pointer-events: none; touch-action: none; user-select: none; }
-  .shape-mark { pointer-events: none; }
   .shape-controls { z-index: 2147483647; }
   .shape-hit { pointer-events: none; cursor: move; outline: none; }
   .grabbable .shape-hit { pointer-events: stroke; }
   .grabbable .shape-hit.closed { pointer-events: all; }
   .shape-hit:focus-visible { stroke: var(--blueprint-light); opacity: 0.32; }
-  .selection-box { fill: none; stroke: var(--blueprint); pointer-events: none; }
   .control-hit { fill: transparent; pointer-events: none; cursor: nwse-resize; outline: none; }
   .grabbable .control-hit { pointer-events: all; }
   .control-hit.rotate { cursor: grab; }
   .control-hit.rotate:active { cursor: grabbing; }
-  .editing .control-hit { cursor: move; }
-  .control-hit:focus-visible { fill: var(--accent-fill); }
-  .control { fill: var(--paper); stroke: var(--blueprint); stroke-width: 1.5px; pointer-events: none; }
-  .control.handle { fill: var(--blueprint); }
-  .handle-line { stroke: var(--blueprint); opacity: 0.72; pointer-events: none; }
-  .snap-ring { fill: none; stroke: var(--paper-select); pointer-events: none; }
+  .control-hit.anchor, .editing .control-hit { cursor: move; }
+  .control.handle { fill: var(--selection-color); }
+  .snap-ring { fill: none; stroke: var(--selection-color); pointer-events: none; }
 </style>

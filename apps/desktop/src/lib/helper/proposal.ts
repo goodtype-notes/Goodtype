@@ -1,6 +1,8 @@
 import { keepOnPage } from "../geometry/placement";
 import { transcriptionPlacement } from "../notebook/transcription";
-import type { Proposal } from "../ipc/helper";
+import { cellProblemKeys, type Proposal } from "../ipc/helper";
+import type { Translator } from "../i18n";
+import { errorDetails, errorReason } from "../ipc/errors";
 
 /** A failed follow-up must leave the current proposal usable and the revision editor open. */
 export async function sendProposalRevision(proposal: Proposal, text: string, send: (prompt: string) => Promise<boolean>): Promise<void> {
@@ -8,10 +10,10 @@ export async function sendProposalRevision(proposal: Proposal, text: string, sen
 }
 export async function acceptProposal(proposal:Proposal, env:{current:()=>{root:string;pageId:string};persist:()=>Promise<boolean>;submit:(p:Proposal)=>Promise<void>}) {
   const captured={...env.current()}, version=proposal.version;
-  if(captured.root!==proposal.root || (!proposal.newPage && captured.pageId!==proposal.pageId)) throw new Error("wrong_page");
+  if(captured.root!==proposal.root) throw new Error("wrong_page");
   if(!await env.persist()) throw new Error("flush_failed");
   const now=env.current();
-  if(now.root!==captured.root || now.pageId!==captured.pageId || version!==proposal.version) throw new Error("wrong_page");
+  if(now.root!==captured.root || version!==proposal.version) throw new Error("wrong_page");
   await env.submit({...proposal,version});
 }
 
@@ -106,4 +108,36 @@ export function presetError(error: string) {
   if (/busy/i.test(error)) return "helper.detail_busy";
   if (/changed|final|ended|revoked|authorization|scope/i.test(error)) return "proposal.presetChanged";
   return "proposal.presetFailed";
+}
+
+/** A proposal that one click can apply: a block insert/edit or Page text without overflow. Others need the full review. */
+export function quickApplicable(proposal: Proposal) {
+  return proposal.status === "pending" && !proposal.batch && !proposal.newPage && !proposal.cell && !proposal.preset
+    && proposal.kind !== "preset_install" && !proposal.overflow;
+}
+
+/** A conversation slot: the proposals of one turn, and whether it is the newest one (scope questions go there). */
+export type ReviewSlot = { filter: (proposal: Proposal) => boolean; last: boolean };
+
+export function decodeProposalFailure(e: unknown) {
+  const reason = errorReason(e);
+  let code = e && typeof e === "object" && "code" in e && typeof e.code === "string" ? e.code : reason;
+  if (code === reason || code === "operation_failed") {
+    if (["proposal changed", "proposal changed, wrong destination or already inserted", "proposal is final", "proposal session ended", "session ended", "scope changed"].includes(reason)) code = "proposal_changed";
+    if (reason === "edited proposal no longer fits page") code = "does_not_fit";
+  }
+  const error = errorDetails(e);
+  if (compileDiagnostics(error)) code = "compile_failed";
+  return { code, error };
+}
+
+export function proposalFailureMessage(code: string, error: string, preset: boolean, pageText: boolean, page: string | number, t: Translator) {
+  return code === "revision_failed" ? t("proposal.revisionFailed") : code in cellProblemKeys ? t(cellProblemKeys[code as keyof typeof cellProblemKeys]) : preset ? t(presetError(code + " " + error)) : code === "history_not_retained" ? t("proposal.history")
+    : code === "wrong_page" ? (pageText ? t("proposal.targetChanged", { page }) : t("proposal.wrongPage"))
+    : code === "busy" ? t("helper.detail_busy")
+    : (code === "proposal_stale" || code === "cell_proposal_stale") ? t("proposal.stale")
+    : code === "proposal_changed" ? t("helper.detail_changed")
+    : code === "does_not_fit" ? t("proposal.doesNotFit")
+    : code === "operation_failed" ? t("helper.detail_failed")
+    : t("proposal.failed", { details: error });
 }

@@ -17,8 +17,8 @@ use crate::{
 };
 
 use super::{
-    HISTORY_LIMIT, MAX_IMAGE_BYTES, MAX_JSON_BYTES, NotebookSnapshot, StorageError, StoredFile,
-    files::*, invalid, invalid_error, paths::*, recovery::*, validate::*, write::*,
+    HISTORY_LIMIT, MAX_IMAGE_BYTES, MAX_INK_BYTES, MAX_JSON_BYTES, NotebookSnapshot, StorageError,
+    StoredFile, files::*, invalid, invalid_error, paths::*, recovery::*, validate::*, write::*,
 };
 
 pub fn create_notebook(
@@ -33,6 +33,7 @@ pub fn create_notebook(
     save_to_root(&root, snapshot).map(|_| ())
 }
 
+/// Test support for saving a snapshot over an existing notebook.
 pub fn save_notebook(
     selected_root: &Path,
     snapshot: &NotebookSnapshot,
@@ -47,27 +48,38 @@ pub fn save_notebook(
 }
 
 pub fn open_notebook(selected_root: &Path) -> Result<NotebookSnapshot, StorageError> {
-    let root = canonical_root(selected_root)?;
-    recover_interrupted_transaction(&root)?;
-    let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
-    validate_manifest(&manifest)?;
-    validate_manifest_files(&root, &manifest)?;
-    let page_id = manifest
-        .pages
-        .first()
-        .expect("validated non-empty page list")
-        .id
-        .clone();
-    load_page(&root, manifest, &page_id)
+    open_loaded(selected_root, None).map(|(snapshot, _)| snapshot)
 }
 
 pub fn open_page(selected_root: &Path, page_id: &str) -> Result<NotebookSnapshot, StorageError> {
+    open_loaded(selected_root, Some(page_id)).map(|(snapshot, _)| snapshot)
+}
+
+/// Open a page together with the exact bytes of its canonical files, which a following write
+/// fingerprints and protects instead of reading them again. `None` opens the first page.
+pub(crate) fn open_loaded(
+    selected_root: &Path,
+    page_id: Option<&str>,
+) -> Result<(NotebookSnapshot, LoadedFiles), StorageError> {
     let root = canonical_root(selected_root)?;
     recover_interrupted_transaction(&root)?;
-    let manifest: NotebookManifest = read_json(&root, layout::MANIFEST)?;
+    let manifest_bytes = read_limited(resolve_existing(&root, layout::MANIFEST)?, MAX_JSON_BYTES)?;
+    let manifest: NotebookManifest = serde_json::from_slice(&manifest_bytes)?;
     validate_manifest(&manifest)?;
     validate_manifest_files(&root, &manifest)?;
-    load_page(&root, manifest, page_id)
+    let page_id = match page_id {
+        Some(page_id) => page_id.to_owned(),
+        None => manifest
+            .pages
+            .first()
+            .expect("validated non-empty page list")
+            .id
+            .clone(),
+    };
+    let (snapshot, mut loaded) = read_page(&root, manifest, &page_id)?;
+    loaded.insert(layout::MANIFEST.to_owned(), manifest_bytes);
+    let loaded = LoadedFiles::capture(&snapshot, loaded)?;
+    Ok((snapshot, loaded))
 }
 
 /// A calculation owns cell order. Only parts still referenced by the manifest participate.
@@ -142,13 +154,26 @@ fn load_page(
     manifest: NotebookManifest,
     page_id: &str,
 ) -> Result<NotebookSnapshot, StorageError> {
+    read_page(root, manifest, page_id).map(|(snapshot, _)| snapshot)
+}
+
+/// Load and validate one page, returning the exact bytes of every page file it decoded.
+fn read_page(
+    root: &Path,
+    manifest: NotebookManifest,
+    page_id: &str,
+) -> Result<(NotebookSnapshot, HashMap<String, Vec<u8>>), StorageError> {
+    let mut loaded = HashMap::new();
     let reference = page_reference(&manifest, page_id)?;
-    let page: Page = read_json(root, &reference.path)?;
-    let ink_layers = page
-        .ink_layers
-        .iter()
-        .map(|reference| read_ink(root, &reference.path))
-        .collect::<Result<Vec<_>, _>>()?;
+    let page_bytes = read_limited(resolve_existing(root, &reference.path)?, MAX_JSON_BYTES)?;
+    let page: Page = serde_json::from_slice(&page_bytes)?;
+    loaded.insert(reference.path.clone(), page_bytes);
+    let mut ink_layers = Vec::with_capacity(page.ink_layers.len());
+    for reference in &page.ink_layers {
+        let bytes = read_limited(resolve_existing(root, &reference.path)?, MAX_INK_BYTES)?;
+        ink_layers.push(decode_ink(&reference.path, &bytes)?);
+        loaded.insert(reference.path.clone(), bytes);
+    }
 
     let block_paths = referenced_paths(&manifest, &page, SourceRole::Block);
     let asset_paths = referenced_paths(&manifest, &page, SourceRole::Asset);
@@ -159,6 +184,9 @@ fn load_page(
         &referenced_paths(&manifest, &page, SourceRole::Calculation),
         SourceRole::Calculation.max_bytes(),
     )?;
+    for file in blocks.iter().chain(&calculations) {
+        loaded.insert(file.path.clone(), file.bytes.clone());
+    }
     let snapshot = NotebookSnapshot {
         calculations,
         manifest,
@@ -168,7 +196,7 @@ fn load_page(
         ink_layers,
     };
     validate_snapshot(root, &snapshot)?;
-    Ok(snapshot)
+    Ok((snapshot, loaded))
 }
 
 /// Where a new page lands in the manifest.
@@ -332,9 +360,19 @@ fn create_page_inner(
     let geometry = geometry
         .cloned()
         .unwrap_or_else(|| manifest.default_page.geometry.clone());
-    let background = background
-        .cloned()
-        .unwrap_or_else(|| manifest.default_page.background.clone());
+    let background = if let Some(background) = background {
+        background.clone()
+    } else {
+        let mut inherited = None;
+        for reference in manifest.pages[..insert_at].iter().rev() {
+            let page: Page = read_json(&root, &reference.path)?;
+            if !matches!(page.background, PageBackground::Pdf { .. }) {
+                inherited = Some(page.background);
+                break;
+            }
+        }
+        inherited.unwrap_or_else(|| manifest.default_page.background.clone())
+    };
     // The paper chosen for this page becomes the notebook's paper for new pages: the writer asked
     // for whatever they added last to be what the next add offers, starting from the paper the
     // notebook was created with. A PDF page is a document, not paper, so it never becomes it.
@@ -466,9 +504,9 @@ fn create_calculation_page_inner(
     let fresh = fresh_page_identifiers(&root, &guard.manifest, crate::CALCULATION_SCHEMA_VERSION);
     let part_id = format!("part-{}", fresh.id);
     let previous = continue_page_id
-        .map(|page_id| open_page(&root, page_id))
+        .map(|page_id| open_loaded(&root, Some(page_id)))
         .transpose()?;
-    let (source_path, document) = if let Some(previous) = &previous {
+    let (source_path, document) = if let Some((previous, _)) = &previous {
         let reference = previous
             .page
             .calculation
@@ -568,7 +606,7 @@ fn create_calculation_page_inner(
     };
     validate_snapshot(&root, &snapshot)?;
     guard.ensure_unchanged("adding a computational page")?;
-    if let Some(previous) = previous {
+    if let Some((previous, files)) = previous {
         // The new view is unreferenced until the existing recovery transaction publishes the manifest.
         write_json(&root, &fresh.page_path, &snapshot.page)?;
         let mut candidate = previous.clone();
@@ -579,7 +617,7 @@ fn create_calculation_page_inner(
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid_error("page revision overflow"))?;
-        super::write::save_transactional(&root, &previous, &candidate)?;
+        super::write::save_transactional(&root, &previous, &files, &candidate)?;
     } else {
         guard.commit_snapshot(&snapshot, "adding a computational page")?;
     }
@@ -969,11 +1007,15 @@ pub fn delete_page(
     manifest.pages.remove(index);
     manifest.modified_at = modified_at.to_owned();
 
-    let manifest = guard.commit("deleting a page")?;
+    // Load the surviving page against the proposed list first, so a damaged page refuses the
+    // delete instead of failing after the manifest is published.
     let neighbor = manifest.pages[index.min(manifest.pages.len() - 1)]
         .id
         .clone();
-    open_page(&root, &neighbor)
+    validate_manifest_files(&root, manifest)?;
+    let snapshot = load_page(&root, manifest.clone(), &neighbor)?;
+    guard.commit("deleting a page")?;
+    Ok(snapshot)
 }
 
 /// Remove several page references in one manifest write, so they are one step to undo. As with
@@ -1013,7 +1055,6 @@ pub fn delete_pages(
         .retain(|page| !doomed.contains(page.id.as_str()));
     manifest.modified_at = modified_at.to_owned();
 
-    let manifest = guard.commit("deleting pages")?;
     let open = if manifest.pages.iter().any(|page| page.id == active_page_id) {
         active_page_id.to_owned()
     } else {
@@ -1021,7 +1062,10 @@ pub fn delete_pages(
             .id
             .clone()
     };
-    open_page(&root, &open)
+    validate_manifest_files(&root, manifest)?;
+    let snapshot = load_page(&root, manifest.clone(), &open)?;
+    guard.commit("deleting pages")?;
+    Ok(snapshot)
 }
 
 /// Reorder the manifest page list. `ordered_ids` must be a permutation of the current page IDs;
@@ -1053,14 +1097,17 @@ pub fn reorder_pages(
         .collect();
     manifest.modified_at = modified_at.to_owned();
 
+    validate_manifest_files(&root, manifest)?;
+    let snapshot = load_page(&root, manifest.clone(), active_page_id)?;
     guard.commit("reordering pages")?;
-    open_page(&root, active_page_id)
+    Ok(snapshot)
 }
 
 #[derive(Clone, Debug)]
 struct StructureSnapshot {
     manifest: NotebookManifest,
     active_page_id: String,
+    guarded_pages: std::collections::BTreeMap<String, u64>,
 }
 
 /// Session-only history for changes to the manifest page list.
@@ -1104,6 +1151,11 @@ pub fn observe_structure(
     }
     history.current = Some(StructureSnapshot {
         manifest: guard.manifest,
+        guarded_pages: history
+            .current
+            .as_ref()
+            .map(|s| s.guarded_pages.clone())
+            .unwrap_or_default(),
         active_page_id: active_page_id.to_owned(),
     });
     history.current_manifest_bytes = Some(fingerprint);
@@ -1126,6 +1178,7 @@ pub fn advance_structure(
     history.redo.clear();
     history.current = Some(StructureSnapshot {
         manifest: guard.manifest,
+        guarded_pages: std::collections::BTreeMap::new(),
         active_page_id: snapshot.page.id.clone(),
     });
     history.current_manifest_bytes = Some(fingerprint);
@@ -1173,6 +1226,8 @@ fn restore_structure(
         .as_ref()
         .cloned()
         .ok_or_else(|| invalid_error("page structure must be observed before undo or redo"))?;
+    check_structure_guards(guard.root(), &guard.manifest, &current.guarded_pages)?;
+    check_structure_guards(guard.root(), &target.manifest, &target.guarded_pages)?;
     // Restore only page references; newer schema and other notebook settings stay current.
     guard.manifest.pages = target.manifest.pages.clone();
     guard.manifest.modified_at = modified_at.to_owned();
@@ -1181,6 +1236,7 @@ fn restore_structure(
     let snapshot = load_page(&root, guard.manifest.clone(), &target.active_page_id)?;
     let fingerprint = manifest_fingerprint_bytes(&guard.manifest)?;
     let active_page_id = target.active_page_id.clone();
+    let guarded_pages = target.guarded_pages.clone();
     guard.commit(if undo {
         "undoing a page-list change"
     } else {
@@ -1195,6 +1251,7 @@ fn restore_structure(
     }
     history.current = Some(StructureSnapshot {
         manifest: snapshot.manifest.clone(),
+        guarded_pages,
         active_page_id,
     });
     history.current_manifest_bytes = Some(fingerprint);
@@ -1407,6 +1464,66 @@ mod tests {
         let redone = redo_structure(&root, "2026-10-12T10:03:00Z", &mut structure).unwrap();
         assert_eq!(redone.snapshot.manifest.pages.len(), 2);
         assert_eq!(redone.snapshot.manifest.schema_version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn new_pages_inherit_the_nearest_non_pdf_page_above_unless_explicit() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("notebook");
+        let first = snapshot();
+        create_notebook(&root, &first).unwrap();
+        let chosen = PageBackground::Plain {
+            color: "#f4efe3".into(),
+        };
+        create_page(
+            &root,
+            "2026-11-01T10:00:00Z",
+            &PagePosition::Last,
+            Some(&chosen),
+            None,
+        )
+        .unwrap();
+        // The default has changed, but an insertion after page 1 inherits page 1.
+        let inserted = create_page(
+            &root,
+            "2026-11-01T10:01:00Z",
+            &PagePosition::After {
+                page_id: first.page.id.clone(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inserted.page.background, first.page.background);
+        let source = store_pdf_reference(&root, "lecture.pdf", b"%PDF-1.7 fixture").unwrap();
+        import_pdf_pages(
+            &root,
+            "2026-11-01T10:02:00Z",
+            &PagePosition::Last,
+            &source,
+            std::slice::from_ref(&first.page.geometry),
+            None,
+            None,
+        )
+        .unwrap();
+        let inherited = create_page(
+            &root,
+            "2026-11-01T10:03:00Z",
+            &PagePosition::Last,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inherited.page.background, chosen);
+        let explicit = create_page(
+            &root,
+            "2026-11-01T10:04:00Z",
+            &PagePosition::Last,
+            Some(&first.page.background),
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit.page.background, first.page.background);
     }
 
     #[test]
@@ -1673,6 +1790,8 @@ mod tests {
                 pattern: StrokePattern::Solid,
                 pattern_spacing: 1.0,
                 pattern_offset_pt: 0.0,
+                start_cap: Default::default(),
+                end_cap: Default::default(),
             },
         });
         with_shape.page.reading_order.push("shape-1".into());
@@ -2203,6 +2322,55 @@ fixture",
     }
 
     #[test]
+    fn page_list_changes_refuse_a_damaged_destination_before_publishing() {
+        let temporary = tempfile::tempdir().unwrap();
+        let notebook_root = temporary.path().join("notebook");
+        create_notebook(&notebook_root, &snapshot()).unwrap();
+        create_page(
+            &notebook_root,
+            "2026-12-09T10:00:00Z",
+            &PagePosition::Last,
+            None,
+            None,
+        )
+        .unwrap();
+        std::fs::write(notebook_root.join("pages/page-002.json"), b"{").unwrap();
+        let manifest_path = notebook_root.join(crate::layout::MANIFEST);
+        let manifest = std::fs::read(&manifest_path).unwrap();
+
+        assert!(delete_page(&notebook_root, "page-001", "2026-12-09T10:01:00Z").is_err());
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+        assert!(
+            delete_pages(
+                &notebook_root,
+                &["page-001".into()],
+                "2026-12-09T10:02:00Z",
+                "page-001",
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+        assert!(
+            reorder_pages(
+                &notebook_root,
+                &["page-001".into(), "page-002".into()],
+                "2026-12-09T10:03:00Z",
+                "page-002",
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+        assert_eq!(
+            open_page(&notebook_root, "page-001")
+                .unwrap()
+                .manifest
+                .pages
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn page_structure_changes_undo_and_redo_without_deleting_page_files() {
         let temporary = tempfile::tempdir().unwrap();
         let notebook_root = temporary.path().join("notebook");
@@ -2274,3 +2442,5 @@ fixture",
         assert_eq!(plan.steps[0].page_id, second.page.id);
     }
 }
+
+include!("proposal_batch.rs");

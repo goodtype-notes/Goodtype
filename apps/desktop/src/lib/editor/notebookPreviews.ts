@@ -1,7 +1,9 @@
-import { createCompileQueue } from "./compileQueue";
+import { get } from "svelte/store";
+import { CompileTimedOut, createCompileQueue } from "./compileQueue";
 import { getCachedTypst, setCachedTypst, typstCacheEpoch } from "./typstCache";
 import { compileTypst, compileCacheSource, type TypstCompileRequest } from "../ipc/typst";
 import { errorDetails } from "../ipc/errors";
+import { t } from "../i18n";
 import type { TypstCompileResult } from "./typst";
 
 type PreviewContext = { root: string; pageId: string; blockId: string; current: () => boolean };
@@ -35,7 +37,7 @@ export function createNotebookPreviews(native: boolean, measured: (ms: number) =
         } catch (cause) {
           if (!foreground || !current()) return null;
           result = { generation: request.generation, svg: null, widthPt: null, heightPt: null, padPt: 0,
-            diagnostics: [{ severity: "error", message: errorDetails(cause) }] };
+            diagnostics: [{ severity: "error", message: cause instanceof CompileTimedOut ? get(t)("editor.compileTimedOut") : errorDetails(cause) }] };
         }
       }
     }

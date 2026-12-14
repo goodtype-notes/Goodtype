@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t, formatNumber, displayLocale } from "../i18n";
+  import { t, formatNumber, displayLocale, notice, renderMessage, type UiText } from "../i18n";
   import { centredDash } from "./dash";
   import { untrack } from "svelte";
   import { MM_PER_PT } from "../settings";
@@ -92,10 +92,10 @@
     return Math.min(Math.max(value, minimumMm), maximumMm);
   }
 
-  const PATTERNS: { id: StrokePattern; label: string; dasharray: number[] | null }[] = [
-    { id: "solid", label: $t("workspace.solid"), dasharray: null },
-    { id: "dashed", label: $t("workspace.dashed"), dasharray: [7, 5] },
-    { id: "dotted", label: $t("workspace.dotted"), dasharray: [0.01, 5] },
+  const PATTERNS: { id: StrokePattern; label: UiText; dasharray: number[] | null }[] = [
+    { id: "solid", label: notice("workspace.solid"), dasharray: null },
+    { id: "dashed", label: notice("workspace.dashed"), dasharray: [7, 5] },
+    { id: "dotted", label: notice("workspace.dotted"), dasharray: [0.01, 5] },
   ];
 
   // The draft a new chip is built in; an existing chip edits the real pattern live instead.
@@ -136,8 +136,9 @@
   {#if onPatternChange}
     <div class="segments" role="group" aria-label={$t("workspace.linePattern")}>
       {#each PATTERNS as choice (choice.id)}
+        {@const label = renderMessage(choice.label, $t)}
         <button type="button" class:current={shownPattern === choice.id} aria-pressed={shownPattern === choice.id}
-          aria-label={choice.label} title={choice.label}
+          aria-label={label} title={label}
           onclick={() => adding ? (draftPattern = choice.id) : onPatternChange?.(choice.id)}>
           <svg viewBox="0 0 40 12" aria-hidden="true"><path d="M5 6H35" use:centredDash={choice.dasharray} /></svg>
         </button>
@@ -147,10 +148,10 @@
 
   <div class="settings">
     <!-- Logarithmic: everyday nibs (0.1–1 mm) get half the track instead of a few pixels. -->
-    <StepSlider name="Width" value={mm} min={minimumMm} max={maximumMm} step={0.05} log
+    <StepSlider name={$t("workspace.widthCaption")} value={mm} min={minimumMm} max={maximumMm} step={0.05} log
       valueText={$t("workspace.mm2", { "value1": formatNumber(mm, { minimumFractionDigits: 2, maximumFractionDigits: 2 }, $displayLocale) })} label={$t("workspace.strokeWidth")} spokenValue={$t("workspace.millimetres", { "value1": formatNumber(mm, { minimumFractionDigits: 2, maximumFractionDigits: 2 }, $displayLocale) })} onInput={(next) => (mm = next)} />
     {#if onSpacingChange && shownPattern !== "solid"}
-      <StepSlider name="Spacing" label={$t("workspace.patternSpacing")} value={shownSpacing} min={MIN_PATTERN_SPACING} max={MAX_PATTERN_SPACING} step={0.05}
+      <StepSlider name={$t("workspace.spacingCaption")} label={$t("workspace.patternSpacing")} value={shownSpacing} min={MIN_PATTERN_SPACING} max={MAX_PATTERN_SPACING} step={0.05}
         valueText={`${Math.round(shownSpacing * 100)}%`}
         onInput={(next) => adding ? (draftSpacing = next) : onSpacingChange?.(next)} />
     {/if}

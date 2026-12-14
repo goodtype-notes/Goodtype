@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { focusTrap, isSheetCommitKey } from "./focus";
   import { onMount } from "svelte";
   import { contributionText, type ContributionEntry } from "../ipc/addons";
   import { locale, t } from "../i18n";
@@ -114,11 +115,9 @@
   }
 
   function keydown(event: KeyboardEvent) {
-    const onButton = (event.target as HTMLElement).closest("button");
-    if (event.key === "Enter" && !onButton && !(event.target instanceof HTMLSelectElement)) {
-      event.preventDefault();
-      run();
-    }
+    if (!isSheetCommitKey(event)) return;
+    event.preventDefault();
+    run();
   }
 </script>
 
@@ -126,6 +125,8 @@
   class="export-panel"
  
   role="dialog"
+  aria-modal="true"
+  use:focusTrap={trigger}
   tabindex="-1"
   aria-labelledby="export-title"
   aria-describedby="export-headline"

@@ -16,6 +16,21 @@ Choose **Lasso select** and draw a loop around the graph. Drag the selection to 
 
 ![The lasso encloses the graph while its heading stays outside the selection](media/selection.png)
 
+Select a stretchable shape-pack symbol and drag either end dot. The opposite port
+stays in place while the symbol turns and changes length. Hold Shift to snap to
+15-degree angles. Drag the symbol body to move the whole group, or tap it again
+to edit its parts.
+
+### Line things up
+
+While you drag shapes, symbols, images, Typst blocks or selected ink, thin guide lines appear and the
+object snaps to the edges and centres of shapes, groups, images and Typst blocks, and to their
+connection points, so wires come out straight. Ink is dragged along but is never a target. Only a
+pointer drag snaps: keyboard nudges, scaling and rotation land exactly where you put them. Hold
+**Alt** to move freely, or switch **Snap to other objects** off in Settings → Editing. With two or more objects selected, the **Align and distribute** button in the
+selection bar lines them up by their left, centre, right, top, middle or bottom edge, or spaces
+three or more evenly. Rotated objects line up by their visible outline, and each action is one Undo step.
+
 ## Typeset an equation
 
 Choose **New Typst block** to place an equation beside your sketch. Enter ordinary Typst source, such as `$ T = 2 pi sqrt(L / g) $`. Drag a corner to scale the result or a side to change the width and reflow the text. If a source edit fails to compile, the previous rendering stays on the page. Use **Page text** for longer passages that follow the paper ruling.
@@ -45,3 +60,7 @@ Arrange pages in the order you want to read them, then choose **Export PDF**. Ex
 *The pendulum demo uses the Windows desktop app with its embedded Typst compiler. The graph and paper picker use the frontend preview. Both use sample content and simulated pen input.*
 
 [Import and store notebooks](files.md)
+
+Shapes placed from the shape palette also snap to nearby edges, centres and connection ports.
+The placement preview and alignment guides show where the shape will land. Hold Alt to place
+freely, or disable object snapping in Settings. Touch stamps snap when placed.

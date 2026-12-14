@@ -3,11 +3,11 @@
   import { t, formatNumber } from "../i18n";
   import { attachmentRange } from "./selection";
   export type AttachmentPage = { id: string; number: number; title: string; calculation: boolean; snapshot?: import("../ipc/types").NotebookSnapshot; root?: string; loading?: boolean; unavailable?: boolean };
-  let { pages, selected, currentPageId, onToggle }: { pages: AttachmentPage[]; selected: string[]; currentPageId: string; onToggle: (id: string) => void } = $props();
+  let { pages, pageLimit, selected, currentPageId, onToggle }: { pages: AttachmentPage[]; pageLimit: number; selected: string[]; currentPageId: string; onToggle: (id: string) => void } = $props();
   let openState = $state(false);
   let trigger = $state<HTMLButtonElement>();
   let popover = $state<HTMLDivElement>();
-  let previewPage = $state<AttachmentPage>();
+  let previewPage = $state.raw<AttachmentPage>();
   let preview = $state<HTMLDivElement>();
   let previewTrigger: HTMLButtonElement | undefined;
   let query = $state("");
@@ -15,7 +15,7 @@
   let invalidRange = $state(false);
   const filtered = $derived(pages.filter(p => `${p.number} ${p.title}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())));
   function addRange() {
-    const next = attachmentRange(range, pages, selected);
+    const next = attachmentRange(range, pages, selected, pageLimit);
     invalidRange = !next;
     if (next) { for (const id of next) if (!selected.includes(id)) onToggle(id); range = ""; }
   }
@@ -65,8 +65,8 @@
   <p>{$t("codex.pagePicker")}</p>
   <input type="search" bind:value={query} aria-label={$t("codex.pageSearch")} placeholder={$t("codex.pageSearch")} onkeydown={event => { if (event.key === "Enter") event.preventDefault(); }} />
   <div class="range"><input bind:value={range} aria-label={$t("codex.pageRange")} placeholder={$t("codex.pageRange")} onkeydown={event => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); addRange(); } }} /><button type="button" onclick={addRange}>{$t("codex.addRange")}</button></div>
-  {#if invalidRange}<p role="alert">{$t("codex.invalidRange")}</p>{/if}
-  <p role="status">{$t("codex.selectedPages", { count: selected.length })}</p>
+  {#if invalidRange}<p role="alert">{$t("codex.invalidRange", { count: pageLimit })}</p>{/if}
+  <p role="status">{$t("codex.selectedPages", { selected: selected.length, count: pageLimit })}</p>
   {#if pages.some(page => page.loading)}<p role="status">{$t("codex.readingPages")}</p>{:else if !pages.some(page => !page.unavailable)}<p>{$t("codex.noEligiblePages")}</p>{/if}
   {#each filtered as page (page.id)}
     <button class="entry" type="button" role="checkbox" data-page={page.id} aria-checked={selected.includes(page.id)} aria-disabled={page.unavailable} onclick={() => { if (!page.unavailable) onToggle(page.id); }}>

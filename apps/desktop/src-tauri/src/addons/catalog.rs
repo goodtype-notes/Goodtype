@@ -21,6 +21,7 @@ pub static GOODNOTES: Addon = Addon {
         0x5b, 0x3c,
     ]),
     pinned: Some(PinnedRelease {
+        wasm: None,
         version: "0.1.1",
         url: "https://github.com/goodtype-notes/Goodtype-Goodnotes-Importer/releases/download/v0.1.1/goodtype-goodnotes-importer-0.1.1-windows-x64.zip",
         size: 14_881_982,
@@ -56,6 +57,7 @@ pub static ONENOTE: Addon = Addon {
         0x6c, 0x3b,
     ]),
     pinned: Some(PinnedRelease {
+        wasm: None,
         version: "0.1.0",
         url: "https://github.com/goodtype-notes/Goodtype-OneNote-Importer/releases/download/v0.1.0/goodtype-onenote-importer-0.1.0-windows-x64.zip",
         size: 1_927_930,
@@ -106,6 +108,7 @@ pub(super) static CATALOG: &[&Addon] = &[
     &ENGINEERING,
     &STUDY,
     &CONNECTORS,
+    &OPAL_HANDOFF,
 ];
 
 /// Connectors between parts (ADR 0046): one `connect` tool, re-routing as a reaction and
@@ -176,3 +179,38 @@ pub(super) static STUDY: Addon = Addon {
     contribution_surfaces: &[],
     kind: Kind::Content,
 };
+
+impl Addon {
+    pub(super) fn allows_path_edit(&self, command: &str) -> bool {
+        self.id == CONNECTORS.id && command == "change-routing"
+    }
+}
+
+pub(super) static OPAL_HANDOFF: Addon = Addon {
+    id: "opal-handoff",
+    legacy: None,
+    en: ("OPAL Redesign handoff", ""),
+    de: ("OPAL-Redesign-\u{dc}bergabe", ""),
+    i18n_prefix: "handoff",
+    name: "",
+    package: "goodtype-opal-handoff",
+    repository: "/goodtype-notes/Goodtype-OPAL-Handoff",
+    // Raw Ed25519 key from that repository's release-public-key.pem (v0.1.0, 2026-12-01).
+    public_key: Some([
+        0x7b, 0x63, 0x81, 0x55, 0xbd, 0xf0, 0x00, 0xac, 0xf3, 0xf3, 0x0c, 0x41, 0x2b, 0xab, 0x2a,
+        0x14, 0x79, 0x45, 0xe7, 0x27, 0x16, 0x81, 0x03, 0x3d, 0x13, 0xd2, 0x5b, 0xce, 0x90, 0xf4,
+        0xdd, 0x5b,
+    ]),
+    pinned: None,
+    contribution_surfaces: &[],
+    kind: Kind::Content,
+};
+impl Addon {
+    pub(super) fn approved_handoff_route(&self) -> Option<&'static str> {
+        if self.id == OPAL_HANDOFF.id {
+            Some("import")
+        } else {
+            None
+        }
+    }
+}

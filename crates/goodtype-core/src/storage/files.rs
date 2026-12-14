@@ -63,10 +63,14 @@ pub(crate) fn write_json<T: Serialize>(
 
 pub(crate) fn read_ink(root: &Path, relative: &str) -> Result<InkLayer, StorageError> {
     let bytes = read_limited(resolve_existing(root, relative)?, MAX_INK_BYTES)?;
+    decode_ink(relative, &bytes)
+}
+
+pub(crate) fn decode_ink(relative: &str, bytes: &[u8]) -> Result<InkLayer, StorageError> {
     if relative.ends_with(".ink") {
-        crate::ink_codec::decode(&bytes)
+        crate::ink_codec::decode(bytes)
     } else if relative.ends_with(".json") {
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(serde_json::from_slice(bytes)?)
     } else {
         Err(invalid_error("ink layer path must end in .ink or .json"))
     }

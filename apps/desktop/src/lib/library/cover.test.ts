@@ -4,7 +4,7 @@ import { notebookCover } from "./cover";
 const mocks = vi.hoisted(() => {
   const render = vi.fn(() => ({ promise: Promise.resolve() }));
   const page = { getViewport: ({ scale }: { scale: number }) => ({ width: 960 * scale, height: 540 * scale }), render };
-  const pdf = { getPage: vi.fn(async () => page), destroy: vi.fn(async () => {}) };
+  const pdf = { getPage: vi.fn(async () => page), loadingTask: { destroy: vi.fn(async () => {}) } };
   return { pdf, render, renderNotebookCover: vi.fn(async () => new ArrayBuffer(8)) };
 });
 vi.mock("../ipc/workspace", () => ({ renderNotebookCover: mocks.renderNotebookCover }));
@@ -19,12 +19,12 @@ it("renders Rust's complete page at thumbnail size and releases the PDF", async 
   expect(mocks.renderNotebookCover).toHaveBeenCalledExactlyOnceWith("notebook", false);
   expect(mocks.pdf.getPage).toHaveBeenCalledWith(1);
   expect([canvas.width, canvas.height]).toEqual([304, 171]);
-  expect(mocks.pdf.destroy).toHaveBeenCalledOnce();
+  expect(mocks.pdf.loadingTask.destroy).toHaveBeenCalledOnce();
 });
 
 it("releases failed renders so the caller can retain the previous cover", async () => {
   vi.stubGlobal("document", { createElement: () => ({ getContext: () => ({}) }) });
   mocks.render.mockReturnValueOnce({ promise: Promise.reject(new Error("render failed")) });
   await expect(notebookCover("notebook")).rejects.toThrow("render failed");
-  expect(mocks.pdf.destroy).toHaveBeenCalledOnce();
+  expect(mocks.pdf.loadingTask.destroy).toHaveBeenCalledOnce();
 });

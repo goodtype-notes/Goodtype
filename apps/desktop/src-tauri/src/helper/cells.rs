@@ -389,6 +389,7 @@ impl bridge::Bridge {
         };
         let id = random_hex(16)?;
         let p = proposals::Proposal {
+            batch: None,
             new_page: None,
             cell: Some(CellProposal {
                 calculation_id: c.calculation_id.clone(),
@@ -645,6 +646,7 @@ mod tests {
             crate::workspace::allow_root(&roots, &root).unwrap();
             let helper = Helper::default();
             let intent = RequestContextIntent {
+                mode: Default::default(),
                 share_page_names: false,
                 cells: Some(CellGrantIntent {
                     calculation_id: r.id.clone(),
@@ -774,6 +776,7 @@ mod tests {
             );
         }
         let intent = RequestContextIntent {
+            mode: Default::default(),
             share_page_names: false,
             cells: None,
             destination: RequestDestination {

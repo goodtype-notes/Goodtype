@@ -1,7 +1,7 @@
 import { createCalculationPage, importCalculationNotebook } from "../ipc/calculation";
 import { exportTarget, INCLUDE_EVERYTHING, parsePageList, type ExportChoice } from "../workspace/exportTarget";
 import { acceptProposal, validateProposalPlacement } from "../helper/proposal";
-import { helperInsertProposal, helperCreatePage } from "../ipc/helper";
+import { helperInsertProposal, helperCreatePage, helperApplyBatch } from "../ipc/helper";
 import type { Proposal } from "../ipc/helper";
 import { insertContentShape as saveContentShape, type ShapePlacement } from "../workspace/addons/content";
 import { ADDON_AVAILABILITY_CHANGED, addonObjectAction, applyAddonReaction, prepareAddonReactions, type AddonObjectAction, addGeneratedPages, exportWithAddon, insertAddonForm, type ContributionEntry, addonText, insertAddonProposal as addonInsertProposal, type AddonReview } from "../ipc/addons";
@@ -9,11 +9,11 @@ import type { createSelection } from "./selectionEditing.svelte";
 import type { createNavigation } from "./viewportNavigation.svelte";
 import { shapeMessage } from "../i18n/labels";
 import { translate, notice, locale, type UiText } from "../i18n";
-import { notebookFailureCode } from "../ipc/errors";
+import { errorReason, notebookFailureCode } from "../ipc/errors";
 import { tick } from "svelte";
 import { get } from "svelte/store";
 
-import { commitNotebook, createNotebook, createPage, deletePage, deletePages as deletePagesIpc, duplicatePage, focusPage, importPdfPages, openNotebook, openPage, pickPdfReference, reorderPages, runHistory, runStructureHistory } from "../ipc/notebook";
+import { commitGroupStretch, type StretchRequest, commitNotebook, createNotebook, createPage, deletePage, deletePages as deletePagesIpc, duplicatePage, focusPage, importPdfPages, openNotebook, openPage, pickPdfReference, reorderPages, runHistory, runStructureHistory } from "../ipc/notebook";
 import { discardRecoveryCandidate, listRecoveryCandidates, restoreRecoveryCandidate } from "../ipc/recovery";
 import { moveLibraryEntries } from "../ipc/library";
 import { type TypstCompileRequest } from "../ipc/typst";
@@ -84,8 +84,7 @@ export type SessionEnvironment = {
   readonly forgetCalculations?: (root: string) => void;
   readonly calculationHistory?: (undo: boolean, pageScope: boolean) => Promise<boolean>;
   readonly calculationHistoryFlags?: () => { canUndo: boolean; canRedo: boolean };
-  searchOpen: boolean;
-  readonly selection: Pick<ReturnType<typeof createSelection>, "editingShapeId" | "groupedStrokeIds" | "lassoObjectIds" | "mixedGroup" | "selectedImageId" | "selectedShapeId" | "selectedStrokeIds" | "selectedTypstId" | "updateInkSelection">;
+  readonly selection: Pick<ReturnType<typeof createSelection>, "editingShapeId" | "endMixedTransform" | "enteredGroup" | "exitGroup" | "groupEdits" | "groupedStrokeIds" | "lassoObjectIds" | "mixedGroup" | "selectedImageId" | "selectedShapeId" | "selectedStrokeIds" | "selectedTypstId" | "updateInkSelection">;
   readonly settings: AppSettings;
   readonly shapeView: (draft: ShapeDraft, overrides?: Partial<ShapeView>) => ShapeView;
   readonly sideEditor: { focus: () => void } | undefined;
@@ -169,7 +168,11 @@ export function createSession(env: SessionEnvironment) {
   /** Operations in flight whose reply replaces the active page; see `replacingPage`. */
   let replacingPageCount = $state(0);
 
-  const pageInputLocked = $derived(replacingPageCount > 0);
+  let transactionFailed = $state(false);
+
+  // A failed save is resolved only by Reopen, which replaces the page, so no new input may
+  // land in a state that will be thrown away. The save warning stays visible meanwhile.
+  const pageInputLocked = $derived(replacingPageCount > 0 || transactionFailed);
 
   /**
    * Bumped by every local edit, so an operation that awaited Rust can tell whether the writer
@@ -219,7 +222,13 @@ export function createSession(env: SessionEnvironment) {
 
   let pendingTransactions = $state(0);
 
-  let transactionFailed = $state(false);
+  /// Set while saving is blocked only by unresolved recovered work. Resolving it resumes saving
+  /// and retries the refused local edit, if there was one.
+  let recoveryBlock: { retry?: () => void } | null = null;
+
+  /// Set while saving is blocked by an ordinary failure (`operation_failed`, which includes IO
+  /// errors) that Retry save can resolve, holding how to resend the refused edit if it is known.
+  let retryableFailure = $state<{ retry?: () => void } | null>(null);
 
   let transactionQueue: Promise<void> = Promise.resolve();
 
@@ -268,6 +277,13 @@ export function createSession(env: SessionEnvironment) {
 
   const nearPageIds = new Set<string>();
 
+  /**
+   * Calculation pages are stored with a placeholder height; the real one is measured after an
+   * async layout. Every fresh snapshot of such a page carries the placeholder again, so the last
+   * measured height is kept here and put back, or the page collapses and the view jumps.
+   */
+  const measuredCalculationHeights = new Map<string, number>();
+
   const pageNodes = new Map<string, HTMLElement>();
 
   let residencyFrame = 0;
@@ -297,6 +313,7 @@ export function createSession(env: SessionEnvironment) {
   }
 
   function clearNotebookCaches() {
+    measuredCalculationHeights.clear();
     env.resetWorkspaceEditors();
     env.navigation.stopTouchInertia();
     clearTypstCache();
@@ -387,6 +404,8 @@ export function createSession(env: SessionEnvironment) {
       clearNotebookCaches();
       root = nextRoot;
       transactionFailed = false;
+      recoveryBlock = null;
+      retryableFailure = null;
       conflictDetail = null;
       notebookUndoOrder = [];
       notebookRedoOrder = [];
@@ -529,6 +548,7 @@ export function createSession(env: SessionEnvironment) {
       images,
       shapes,
       copiedGroups,
+      groupEdits: env.selection.groupEdits,
       sharedStyle: manifest.sharedStylePath
         ? { path: manifest.sharedStylePath, source: sharedStyleSource }
         : null,
@@ -538,12 +558,30 @@ export function createSession(env: SessionEnvironment) {
     });
   }
 
-  function applySnapshot(snapshot: NotebookSnapshot) {
+  function snapshotWithReusedStrokes(snapshot: NotebookSnapshot, previous: Stroke[]): NotebookSnapshot {
+    if (!previous.length) return snapshot;
+    const reused = reuseStrokeObjects(strokesFromSnapshot(snapshot), previous);
+    let offset = 0;
+    const inkLayers = snapshot.inkLayers.map(layer => {
+      const end = offset + layer.strokes.length;
+      const strokes = reused.slice(offset, end);
+      offset = end;
+      return { ...layer, strokes };
+    });
+    return { ...snapshot, inkLayers };
+  }
+
+  function applySnapshot(incoming: NotebookSnapshot) {
     copiedGroups = [];
+    env.selection.endMixedTransform(true);
+    env.selection.exitGroup();
+    env.selection.groupEdits = new Map();
     pageSession += 1;
-    if (activeSnapshot) notePageSaved(activeSnapshot, snapshot);
-    const previousEntry = pageEntries.find(entry => entry.id === snapshot.page.id);
-    const previousStrokes = snapshot.page.id === activePageId ? strokes : previousEntry ? neighborStrokesFor(previousEntry) : [];
+    if (activeSnapshot) notePageSaved(activeSnapshot, incoming);
+    const previousEntry = pageEntries.find(entry => entry.id === incoming.page.id);
+    const previousStrokes = incoming.page.id === activePageId ? strokes : previousEntry ? neighborStrokesFor(previousEntry) : [];
+    // The save baseline and the renderer must share the same stroke objects.
+    const snapshot = snapshotWithReusedStrokes(incoming, previousStrokes);
     env.selection.lassoObjectIds = [];
     // Whatever was scheduled describes the page being replaced, so it must not fire against the
     // one arriving.
@@ -573,10 +611,15 @@ export function createSession(env: SessionEnvironment) {
     // A4 page, which meant the first stroke on a template erased the paper it was drawn on and
     // flattened any page that was not A4.
     activeBackground = snapshot.page.background;
-    activeGeometry = snapshot.page.geometry;
+    // Only the frame takes the measured height; the active snapshot stays as stored, because a
+    // calculation page commits it unchanged.
+    activeGeometry = withMeasuredHeight(snapshot).page.geometry;
     const previousPages = new Map(pageEntries.map((entry) => [entry.id, entry]));
     pageEntries = snapshot.manifest.pages.map((page) => ({
       ...page,
+      geometry: measuredCalculationHeights.has(page.id)
+        ? { ...page.geometry, heightPt: measuredCalculationHeights.get(page.id)! }
+        : page.geometry,
       snapshot:
         page.id === snapshot.page.id
           ? snapshot
@@ -592,7 +635,7 @@ export function createSession(env: SessionEnvironment) {
     }
     revision = snapshot.page.revision;
     createdAt = snapshot.manifest.createdAt;
-    strokes = reuseStrokeObjects(strokesFromSnapshot(snapshot), previousStrokes);
+    strokes = strokesFromSnapshot(snapshot);
     env.selection.lassoObjectIds = [];
     env.selection.selectedStrokeIds = [];
     shapes = shapeViewsFromSnapshot(snapshot);
@@ -682,7 +725,14 @@ export function createSession(env: SessionEnvironment) {
   function replacePageSnapshot(pageId: string, snapshot: NotebookSnapshot | null) {
     const previous = pageEntries.find((entry) => entry.id === pageId)?.snapshot;
     if (previous && snapshot) notePageSaved(previous, snapshot);
-    pageEntries = pageEntries.map((entry) => entry.id === pageId ? { ...entry, snapshot } : entry);
+    const next = snapshot && withMeasuredHeight(snapshot);
+    pageEntries = pageEntries.map((entry) => entry.id === pageId ? { ...entry, snapshot: next } : entry);
+  }
+
+  function withMeasuredHeight(snapshot: NotebookSnapshot): NotebookSnapshot {
+    const heightPt = snapshot.page.calculation ? measuredCalculationHeights.get(snapshot.page.id) : undefined;
+    if (heightPt === undefined || snapshot.page.geometry.heightPt === heightPt) return snapshot;
+    return { ...snapshot, page: { ...snapshot.page, geometry: { ...snapshot.page.geometry, heightPt } } };
   }
 
   /** A new revision of a loaded page means it saved; loading or evicting it is not a change. */
@@ -822,7 +872,7 @@ export function createSession(env: SessionEnvironment) {
         try {
           const snapshot = await openPage(requestRoot, outgoing);
           if (!current()) return;
-          replacePageSnapshot(outgoing, snapshot);
+          replacePageSnapshot(outgoing, snapshotWithReusedStrokes(snapshot, strokes));
           // It renders as a neighbour from here on, so let it derive from the fresh bundle.
           dropNeighborStrokes(outgoing);
         } catch {
@@ -930,6 +980,7 @@ export function createSession(env: SessionEnvironment) {
           status = notice("workspace.onPage", { "label": label, "number": number });
         } catch (error) {
           reportCommitFailure(notice("workspace.onPage", { "label": label, "number": number }), error);
+          rememberRetry(() => commitNeighborInk(pageId, neighborStrokes[pageId] ?? strokes, label));
         } finally {
           if (!transactionFailed && !committer?.pending()) {
             pendingNeighborPages = new Set(
@@ -1118,6 +1169,7 @@ export function createSession(env: SessionEnvironment) {
     pageTypst = null;
     strokes = [];
     shapes = [];
+    env.selection.exitGroup();
     env.selection.lassoObjectIds = [];
     env.selection.selectedStrokeIds = [];
     env.selection.groupedStrokeIds = [];
@@ -1232,8 +1284,26 @@ export function createSession(env: SessionEnvironment) {
     });
   }
 
+  async function navigateToHelperSource(pageId: string, objectId?: string) {
+    if (!pageEntries.some(page => page.id === pageId)) return;
+    const sourceRoot = root;
+    await ensurePageLoaded(pageId);
+    if (sourceRoot !== root) return;
+    await activatePage(pageId);
+    if (sourceRoot !== root || activePageId !== pageId) return;
+    scrollToPage(pageId);
+    if (!objectId) return;
+    await tick();
+    const element = document.querySelector(
+      `[data-page-id="${CSS.escape(pageId)}"] [data-object-id="${CSS.escape(objectId)}"]`,
+    );
+    if (!element) return;
+    env.navigation.lockPageFocus();
+    element.scrollIntoView({ block: "center", inline: "center", behavior: env.settings.reducedMotion ? "auto" : "smooth" });
+    element.animate([{ outline: "3px solid Highlight" }, { outline: "3px solid Highlight" }], 1600);
+  }
+
   async function navigateToSearchHit(hit: SearchHit) {
-    env.searchOpen = false;
     const entry = pageEntries.find((page) => page.id === hit.pageId);
     if (!entry) return;
     await ensurePageLoaded(hit.pageId);
@@ -1248,6 +1318,17 @@ export function createSession(env: SessionEnvironment) {
       env.selection.editingShapeId = null;
       status = notice("workspace.foundOnPage", { "pageNumber": hit.pageNumber });
     }
+    if (!hit.pdf) return;
+    // The match itself, which on a zoomed-in page can be far from the page's centre.
+    await tick();
+    const mark = document.querySelector(`[data-page-id="${hit.pageId}"] [data-search-active]`);
+    if (!mark) return;
+    env.navigation.lockPageFocus();
+    mark.scrollIntoView({
+      behavior: env.settings.reducedMotion ? "auto" : "smooth",
+      block: "center",
+      inline: "center",
+    });
   }
 
   async function restoreRecovery(fileName: string) {
@@ -1263,6 +1344,11 @@ export function createSession(env: SessionEnvironment) {
         applySnapshot(result.snapshot);
         canUndo = result.canUndo;
         canRedo = result.canRedo;
+        // The restored state replaces the refused edit, so saving resumes without a retry.
+        if (recoveryBlock) {
+          recoveryBlock = null;
+          transactionFailed = false;
+        }
         const reference = result.snapshot.page.calculation;
         if (reference) {
           notebookUndoOrder = notebookUndoOrder.filter(action => action.kind !== "calculation" || action.calculationId !== reference.id);
@@ -1291,11 +1377,40 @@ export function createSession(env: SessionEnvironment) {
       );
       recoveryOpen = recoveryCandidates.length > 0;
       status = notice("workspace.discardedTheRecoveredCopy");
+      const block = recoveryBlock;
+      if (block) {
+        recoveryBlock = null;
+        transactionFailed = false;
+        block.retry?.();
+      }
     } catch (error) {
       status = notice("workspace.couldNotDiscardTheRecoveredCopy", { "value1": env.message(error) });
     } finally {
       recoveryBusy = false;
     }
+  }
+
+  async function paperBefore(position: PagePosition) {
+    const manifest = notebookManifest;
+    if (!manifest) return null;
+    const index = position.kind === "last" ? manifest.pages.length :
+      manifest.pages.findIndex(page => page.id === position.pageId) + (position.kind === "after" ? 1 : 0);
+    for (const page of manifest.pages.slice(0, index).reverse()) {
+      const snapshot = page.id === activePageId ? buildSnapshot() : await openPage(root, page.id);
+      if (snapshot.page.background.kind !== "pdf") return { background: snapshot.page.background, geometry: snapshot.page.geometry };
+    }
+    return manifest.defaultPage;
+  }
+
+  async function changeBackground(background: PageBackground) {
+    if (busy || transactionFailed || !pageOpen || activeSnapshot?.page.calculation ||
+        activeBackground.kind === "pdf" || background.kind === "pdf") return;
+    await replacingPage(async () => {
+      if (!(await persist())) return;
+      activeBackground = background;
+      queueCommit(notice("workspace.changedBackground"));
+      await transactionQueue;
+    });
   }
 
   /**
@@ -1355,8 +1470,11 @@ export function createSession(env: SessionEnvironment) {
   function calculationHeight(pageId: string, heightPt: number, originRoot = root) {
     if (originRoot !== root) return;
     const entry = pageEntries.find(entry => entry.id === pageId);
-    const current = pageId === activePageId ? activeGeometry.heightPt : entry?.snapshot?.page.geometry.heightPt ?? entry?.geometry.heightPt;
-    if (current !== undefined && Math.abs(current - heightPt) < 0.01) return;
+    measuredCalculationHeights.set(pageId, heightPt);
+    // The active page and its entry can disagree while a fresh snapshot is being installed, so
+    // both must already hold this height before there is nothing to do.
+    const same = (value: number | undefined) => value !== undefined && Math.abs(value - heightPt) < 0.01;
+    if ((pageId !== activePageId || same(activeGeometry.heightPt)) && (!entry || same(entry.snapshot?.page.geometry.heightPt ?? entry.geometry.heightPt))) return;
     const anchor = env.pageViewport?.querySelector<HTMLElement>("[data-calculation-cell].selected");
     const top = anchor?.getBoundingClientRect().top;
     if (pageId === activePageId) activeGeometry = { ...activeGeometry, heightPt };
@@ -1436,20 +1554,23 @@ export function createSession(env: SessionEnvironment) {
 
   /** `replacing` names a page the PDF takes the place of: a new notebook's blank first page. */
   /** `pageList` picks PDF pages in print-dialog form ("1-3, 7"); empty or absent takes them all. */
-  async function importPdf(position: PagePosition, replacing?: string, pageList?: string) {
+  async function importPdf(position: PagePosition, replacing?: string, pageList?: string, referencePath?: string, handoffProposalId?: string) {
     env.moreOpen = false;
     if (!env.tauriAvailable) return;
-    await replacingPage(async () => {
+    return await replacingPage(async () => {
       if (!(await persist())) return;
       busy = true;
       try {
-        const sourcePath = await pickPdfReference(root);
+        const sourcePath = referencePath ?? await pickPdfReference(root);
         if (!sourcePath) {
           if (replacing) status = notice("workspace.noPdfChosen");
           return;
         }
         status = notice("workspace.readingPDFPages");
-        const every = await pdfPageGeometries(root, sourcePath);
+        const every = await pdfPageGeometries(root, sourcePath).catch(error => {
+          if (referencePath) throw new Error("handoff.pdfUnreadable");
+          throw error;
+        });
         const chosen = pageList?.trim() ? parsePageList(pageList, every.length) : undefined;
         if (chosen === null) {
           status = notice("counts.pdfHasPagesChangeList", { count: every.length });
@@ -1465,6 +1586,7 @@ export function createSession(env: SessionEnvironment) {
           activePageId,
           replacing,
           chosen,
+          handoffProposalId,
         );
         resetPageEntries();
         applySnapshot(result.snapshot);
@@ -1478,8 +1600,10 @@ export function createSession(env: SessionEnvironment) {
         scrollToPage(result.snapshot.page.id);
         status = notice("counts.importedPdf", { count: geometries.length });
         if (replacing) void writeCover();
+        return true;
       } catch (error) {
         status = notice("workspace.couldNotImportPDF", { "value1": env.message(error) });
+        if (referencePath) throw error;
       } finally {
         busy = false;
       }
@@ -1562,13 +1686,19 @@ export function createSession(env: SessionEnvironment) {
     await acceptProposal(proposal, {
       current: () => ({root: root ?? "", pageId: activePageId}), persist,
       submit: async (captured) => {
-        const requestRoot = root, pageId = activePageId, generation = notebookGeneration;
+        const requestRoot = root, pageId = captured.pageId, generation = notebookGeneration;
         if (!requestRoot) throw new Error("no_notebook");
         replacingPageCount += 1; pendingTransactions += 1;
         let failure: unknown;
         transactionQueue = transactionQueue.then(async () => {
-          if (!requestRoot || root !== requestRoot || activePageId !== pageId || notebookGeneration !== generation || transactionFailed) { failure = new Error("wrong_page"); return; }
+          if (!requestRoot || root !== requestRoot || notebookGeneration !== generation || transactionFailed) { failure = new Error("wrong_page"); return; }
           try {
+            if (captured.batch) {
+              const result = await helperApplyBatch(requestRoot, activePageId, captured.id, captured.version, captured.batch.items.map(item => item.id));
+              if (root !== requestRoot || notebookGeneration !== generation) return;
+              resetPageEntries(); applySnapshot(result.snapshot); recordStructureAction();
+              return;
+            }
             if (captured.newPage) {
               const result = await helperCreatePage(requestRoot, captured.id, captured.version, captured.newPage.position);
               if (root !== requestRoot || notebookGeneration !== generation) return;
@@ -1576,13 +1706,18 @@ export function createSession(env: SessionEnvironment) {
               resetPageEntries(); applySnapshot(result.snapshot); if (!result.calculation) recordStructureAction();
               await tick(); scrollToPage(result.snapshot.page.id); return;
             }
-            validateProposalPlacement(captured, activeGeometry);
+            const target = await ensurePageLoaded(pageId);
+            if (!target) throw new Error("wrong_page");
+            validateProposalPlacement(captured, target.page.geometry);
             // Rust builds and checks the candidate from the committed page (ADR 0041).
             const result = await helperInsertProposal(requestRoot, pageId, captured.id, captured.version);
-            if (root !== requestRoot || activePageId !== pageId || notebookGeneration !== generation) return;
-            applySnapshot(result.snapshot);
-            revision = result.snapshot.page.revision;
-            canUndo = result.canUndo; canRedo = result.canRedo;
+            if (root !== requestRoot || notebookGeneration !== generation) return;
+            if (activePageId === pageId) applySnapshot(result.snapshot);
+            else replacePageSnapshot(pageId, result.snapshot);
+            if (activePageId === pageId) revision = result.snapshot.page.revision;
+            if (pageId === activePageId || env.settings.undoScope === "notebook") {
+              canUndo = result.canUndo; canRedo = result.canRedo;
+            }
             recordNotebookAction(pageId); editGeneration += 1;
           } catch(error) { failure = error; }
         }).finally(() => { pendingTransactions -= 1; replacingPageCount -= 1; });
@@ -1639,7 +1774,7 @@ export function createSession(env: SessionEnvironment) {
       if (root !== requestRoot || pageId !== activePageId || generation !== notebookGeneration || transactionFailed) return;
       try {
         const result = await addonObjectAction(requestRoot, pageId, revision, addonId, action);
-        if (!result || root !== requestRoot || generation !== notebookGeneration) return;
+        if (!result || "review" in result || root !== requestRoot || generation !== notebookGeneration) return;
         recordNotebookAction(pageId);
         editGeneration += 1;
         if (activePageId !== pageId) return;
@@ -1663,11 +1798,81 @@ export function createSession(env: SessionEnvironment) {
     await transactionQueue;
   }
 
-  async function detachAddon(addon: string, ids: string[]) {
+  async function stretchGroup(request: StretchRequest) {
+    const requestRoot = root, generation = notebookGeneration;
+    const current = () => root === requestRoot && notebookGeneration === generation && activePageId === request.pageId;
+    if (!requestRoot || !current() || !await persist() || !current() || transactionFailed) return;
+    replacingPageCount += 1;
+    pendingTransactions += 1;
+    transactionQueue = transactionQueue.then(async () => {
+      if (!current() || transactionFailed) return;
+      try {
+        const result = await commitGroupStretch(requestRoot, request);
+        if (!current() || result.snapshot.page.revision === request.revision) return;
+        applySnapshot(result.snapshot);
+        revision = result.snapshot.page.revision;
+        canUndo = result.canUndo;
+        canRedo = result.canRedo;
+        const group = result.snapshot.page.objects.find(object => object.id === request.groupId);
+        if (group?.type === "group") env.selection.lassoObjectIds = [...group.childIds];
+        status = notice("workspace.savedRevision", { label: notice("workspace.stretchedShapeGroup"), revision });
+        editGeneration += 1;
+        recordNotebookAction(request.pageId);
+      } catch (error) {
+        if (current()) reportCommitFailure(notice("workspace.stretchedShapeGroup"), error);
+      }
+    }).finally(() => {
+      replacingPageCount -= 1;
+      pendingTransactions -= 1;
+    });
+    await transactionQueue;
+  }
+
+  /** One path-edit request. Page input waits for the reply, as for own-object commands, so no
+   *  local snapshot built before it can overwrite the addon's committed path. */
+  async function runAddonPathEdit(addonId: string, action: AddonObjectAction, requestId: string,
+    current: () => boolean): Promise<Awaited<ReturnType<typeof addonObjectAction>>> {
+    const requestRoot = root, pageId = activePageId, generation = notebookGeneration;
+    if (!requestRoot || !await persist() || !current()) return null;
+    // Assigned inside the queued callback, so it must not narrow to its initial null.
+    let outcome = null as Awaited<ReturnType<typeof addonObjectAction>>;
+    let failure: unknown;
+    replacingPageCount += 1;
+    pendingTransactions += 1;
+    transactionQueue = transactionQueue.then(async () => {
+      if (root !== requestRoot || activePageId !== pageId || generation !== notebookGeneration || transactionFailed
+        || !current()) return;
+      try {
+        const result = await addonObjectAction(requestRoot, pageId, revision, addonId, action, requestId);
+        outcome = result;
+        if (!result || "review" in result || root !== requestRoot || generation !== notebookGeneration) return;
+        recordNotebookAction(pageId);
+        editGeneration += 1;
+        if (activePageId !== pageId) return;
+        applySnapshot(result.snapshot);
+        // The edited path stays selected so its routing and Detach controls remain at hand.
+        if (action.kind === "pathEdit" && shapes.some((shape) => shape.id === action.objectId)) {
+          env.selection.selectedShapeId = action.objectId;
+        }
+        revision = result.snapshot.page.revision;
+        canUndo = result.canUndo;
+        canRedo = result.canRedo;
+        scheduleAddonReactions(pageId);
+      } catch (error) { failure = error; }
+    }).finally(() => {
+      pendingTransactions -= 1;
+      replacingPageCount -= 1;
+    });
+    await transactionQueue;
+    if (failure) throw failure;
+    return outcome;
+  }
+
+  async function detachAddon(addon: string, ids: string[], name = addon) {
     const requestRoot = root, pageId = activePageId, generation = notebookGeneration;
     if (!requestRoot || !await persist()) return;
     const selected = new Set(ids);
-    const label = notice("addons.detached", { addon });
+    const label = notice("addons.detached", { addon: name });
     replacingPageCount += 1;
     pendingTransactions += 1;
     transactionQueue = transactionQueue.then(async () => {
@@ -1785,8 +1990,13 @@ export function createSession(env: SessionEnvironment) {
     }
   }
 
-  function addTranscribedBlock(source: string, placement: { x: number; y: number; layoutWidthPt: number }, label: UiText) {
-    if (activeSnapshot?.page.calculation) return;
+  function isReviewOnActivePage(review: { root: string; pageId: string }): boolean {
+    return review.root === root && review.pageId === activePageId;
+  }
+
+  function addTranscribedBlock(source: string, placement: { x: number; y: number; layoutWidthPt: number }, label: UiText, review: { root: string; pageId: string }) {
+    // The block belongs next to its ink. If the writer has moved to another page or notebook, nothing lands.
+    if (!isReviewOnActivePage(review) || activeSnapshot?.page.calculation) return;
     insertTypstBlock(source, placement);
     env.selection.updateInkSelection([]);
     status = label;
@@ -1870,6 +2080,7 @@ export function createSession(env: SessionEnvironment) {
   function enqueueSnapshot(label: UiText, snapshot: NotebookSnapshot) {
     const requestRoot = root;
     const generation = notebookGeneration;
+    const groupEdits = env.selection.groupEdits;
     pendingTransactions += 1;
     transactionQueue = transactionQueue
       .then(async () => {
@@ -1879,6 +2090,13 @@ export function createSession(env: SessionEnvironment) {
           const result = await commitNotebook(requestRoot, snapshot, activeSnapshot);
           if (root !== requestRoot || notebookGeneration !== generation) return;
           activeSnapshot = result.snapshot;
+          if (groupEdits?.size) {
+            const pending = new Map(env.selection.groupEdits);
+            for (const [id, edit] of groupEdits) {
+              if (pending.get(id) === edit) pending.delete(id);
+            }
+            env.selection.groupEdits = pending;
+          }
           if (copiedGroups.length) {
             const savedIds = new Set(result.snapshot.page.objects.map(({ id }) => id));
             copiedGroups = copiedGroups.filter(({ id }) => !savedIds.has(id));
@@ -1892,6 +2110,7 @@ export function createSession(env: SessionEnvironment) {
           status = notice("workspace.savedRevision", { "label": label, "revision": revision });
         } catch (error) {
           reportCommitFailure(label, error);
+          rememberRetry(() => queueCommit(label));
         }
       })
       .finally(() => {
@@ -1905,6 +2124,8 @@ export function createSession(env: SessionEnvironment) {
     transactionFailed = true;
     const detail = env.message(error);
     const code = notebookFailureCode(error);
+    recoveryBlock = code === "recovery_limit" ? {} : null;
+    retryableFailure = code === "operation_failed" ? {} : null;
     if (code === "external_change" || code === "revision_conflict") {
       conflictDetail = detail;
       status = notice("workspace.wasNotSavedTheNotebookChangedOutside", { "label": label });
@@ -1914,6 +2135,25 @@ export function createSession(env: SessionEnvironment) {
     } else {
       status = notice("workspace.couldNotBeSavedReopenToRestore", { "label": label, "detail": detail });
     }
+  }
+
+  /** How the failure just reported resends its refused edit, for Retry save or a resolved recovery. */
+  function rememberRetry(retry: () => void) {
+    if (recoveryBlock) recoveryBlock.retry = retry;
+    if (retryableFailure) retryableFailure.retry = retry;
+  }
+
+  /// Retry after an ordinary save failure: resend the refused edit, or the current page when the
+  /// failure did not say which, against the last confirmed revision. A new failure latches again
+  /// with the same notice; conflicts and the recovery limit keep their own paths.
+  async function retrySave(): Promise<boolean> {
+    const failure = retryableFailure;
+    if (!failure || !transactionFailed || busy || replacingPageCount > 0) return false;
+    retryableFailure = null;
+    transactionFailed = false;
+    if (failure.retry) failure.retry();
+    else queueCommit(notice("workspace.retrySave"), false);
+    return persist();
   }
 
   let reactionTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1943,13 +2183,16 @@ export function createSession(env: SessionEnvironment) {
         const prepared = await prepareAddonReactions(context.root, pageId, committedRevision, baseRevision, retry);
         if (!isCurrent() || pendingTransactions > 0) return;
         let retryNeeded = prepared.retry;
+        if (prepared.failed) status = notice("addons.reactionFailed", { addon: addonText(prepared.failed, get(locale)), count: prepared.count });
         if (prepared.token) {
           const token = prepared.token;
           replacingPageCount += 1;
           pendingTransactions += 1;
           transactionQueue = transactionQueue.then(async () => {
             if (!isCurrent()) return;
-            const [result, late] = await applyAddonReaction(token);
+            const [result, late, failed, count] = await applyAddonReaction(token);
+            if (failed) status = notice("addons.reactionFailed", { addon: addonText(failed, get(locale)), count });
+            else if (!result && !late && prepared.owner) status = notice("addons.reactionFailed", { addon: addonText(prepared.owner, get(locale)), count: prepared.count });
             retryNeeded ||= late;
             if (!result || !context.current()) return;
             applySnapshot(result.snapshot);
@@ -1957,7 +2200,9 @@ export function createSession(env: SessionEnvironment) {
             canUndo = result.canUndo;
             canRedo = result.canRedo;
             editGeneration += 1;
-          }).catch(() => {}).finally(() => {
+          }).catch(() => {
+            if (prepared.owner) status = notice("addons.reactionFailed", { addon: addonText(prepared.owner, get(locale)), count: prepared.count });
+          }).finally(() => {
             pendingTransactions -= 1;
             replacingPageCount -= 1;
           });
@@ -1978,8 +2223,10 @@ export function createSession(env: SessionEnvironment) {
     notebookUndoOrder.push({ kind: "page", pageId });
     if (notebookUndoOrder.length > 200) notebookUndoOrder.shift();
     notebookRedoOrder = [];
-    canUndo = true;
-    canRedo = false;
+    if (pageId === activePageId || env.settings.undoScope === "notebook") {
+      canUndo = true;
+      canRedo = false;
+    }
     queueMicrotask(() => scheduleAddonReactions(pageId));
   }
 
@@ -2107,6 +2354,8 @@ export function createSession(env: SessionEnvironment) {
       env.selection.selectedShapeId = null;
       env.selection.editingShapeId = null;
     }
+    env.selection.lassoObjectIds = env.selection.lassoObjectIds.filter(id => !replaced.has(id));
+    if (!env.selection.enteredGroup) env.selection.exitGroup();
     const taken = [...replaced.values()].every((pieces) => pieces.length === 0);
     scheduleInkCommit(notice(taken ? "workspace.erasedShape" : "workspace.erasedInk"));
     if (taken) status = notice("workspace.erasedTheShape");
@@ -2141,6 +2390,8 @@ export function createSession(env: SessionEnvironment) {
     announce = false,
   ) {
     if (!(await persist())) return;
+    // Saving the pending edit can clear Redo, so availability is decided after it, not before.
+    if (!(command === "undo_notebook" ? undoAvailable() : redoAvailable())) return;
     const order = command === "undo_notebook" ? notebookUndoOrder : notebookRedoOrder;
     const target = order.at(-1);
     if (target?.kind === "structure") {
@@ -2189,6 +2440,19 @@ export function createSession(env: SessionEnvironment) {
     return -1;
   }
 
+  /// Rust's refusal when the requested history stack is empty. It changes nothing on disk.
+  function nothingToReplay(error: unknown): boolean {
+    return /^nothing to undo or redo( in page structure)?$/.test(errorReason(error));
+  }
+
+  function undoAvailable() {
+    return (env.settings.undoScope === "notebook" && notebookUndoOrder.length > 0) || (activeSnapshot?.page.calculation ? Boolean(env.calculationHistoryFlags?.().canUndo) : canUndo);
+  }
+
+  function redoAvailable() {
+    return (env.settings.undoScope === "notebook" && notebookRedoOrder.length > 0) || (activeSnapshot?.page.calculation ? Boolean(env.calculationHistoryFlags?.().canRedo) : canRedo);
+  }
+
   function queueHistory(command: "undo_notebook" | "redo_notebook", label: UiText, announce = false) {
     if (!env.tauriAvailable || transactionFailed) return;
     flushInkCommit();
@@ -2212,12 +2476,22 @@ export function createSession(env: SessionEnvironment) {
           }
           editGeneration += 1;
           applySnapshot(result.snapshot);
-          canUndo = result.canUndo || notebookUndoOrder.length > 0;
-          canRedo = result.canRedo || notebookRedoOrder.length > 0;
+          // Page-local flags; the notebook-scope getters add the notebook order themselves.
+          canUndo = result.canUndo;
+          canRedo = result.canRedo;
           status = notice("workspace.savedRevision", { "label": label, "revision": revision });
           if (announce) env.navigation.announceTouchHistory(command === "undo_notebook" ? notice("workspace.undo") : notice("workspace.redo"));
         } catch (error) {
-          reportCommitFailure(label, error);
+          if (!nothingToReplay(error)) {
+            reportCommitFailure(label, error);
+            return;
+          }
+          // Rust has no step left for this page: nothing changed, so refresh the flags instead.
+          const order = command === "undo_notebook" ? notebookUndoOrder : notebookRedoOrder;
+          const index = lastPageActionIndex(order, activePageId);
+          if (index >= 0) order.splice(index, 1);
+          if (command === "undo_notebook") canUndo = false;
+          else canRedo = false;
         }
       })
       .finally(() => {
@@ -2257,6 +2531,9 @@ export function createSession(env: SessionEnvironment) {
             if (index >= 0) notebookRedoOrder.splice(index, 1);
             notebookUndoOrder.push({ kind: "structure" });
           }
+          // Rust drops every page history on each page-list change, as it did when it was made.
+          notebookUndoOrder = notebookUndoOrder.filter((action) => action.kind !== "page");
+          notebookRedoOrder = notebookRedoOrder.filter((action) => action.kind !== "page");
           resetPageEntries();
           editGeneration += 1;
           applySnapshot(result.snapshot);
@@ -2268,7 +2545,15 @@ export function createSession(env: SessionEnvironment) {
           status = notice("workspace.pageListChange", { "label": label });
           if (announce) env.navigation.announceTouchHistory(command === "undo_page_structure" ? notice("workspace.undo") : notice("workspace.redo"));
         } catch (error) {
-          reportCommitFailure(label, error);
+          if (!nothingToReplay(error)) {
+            reportCommitFailure(label, error);
+            return;
+          }
+          const order = command === "undo_page_structure" ? notebookUndoOrder : notebookRedoOrder;
+          const index = lastStructureActionIndex(order);
+          if (index >= 0) order.splice(index, 1);
+          canUndo = notebookUndoOrder.length > 0;
+          canRedo = notebookRedoOrder.length > 0;
         }
       })
       .finally(() => {
@@ -2304,6 +2589,32 @@ export function createSession(env: SessionEnvironment) {
     if (transactionFailed) return false;
     status = notice("workspace.allChangesSavedAtRevision", { "revision": revision });
     return true;
+  }
+
+  /** True when an edit finished after the last flush is not yet confirmed by Rust. */
+  function unsavedEdits() {
+    // A calculation page never commits through queueCommit, so its ink flag cannot clear.
+    return (inkPending && !activeSnapshot?.page.calculation) || typstDirty || pendingTransactions > 0 ||
+      [...neighborCommitters.values()].some((committer) => committer.pending());
+  }
+
+  /** Close's final save: repeat while an edit that finished during the save is still unsaved. */
+  async function persistForClose(): Promise<boolean> {
+    do {
+      if (!(await persist())) return false;
+    } while (unsavedEdits());
+    return true;
+  }
+
+  /** Lock page input until the returned release runs; a close holds it through teardown. */
+  function holdPageInput() {
+    replacingPageCount += 1;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      replacingPageCount -= 1;
+    };
   }
 
   async function exportPdf(choice: ExportChoice = { scope: "notebook", pages: "", include: INCLUDE_EVERYTHING, splitCalculationsA4: false }) {
@@ -2427,9 +2738,17 @@ export function createSession(env: SessionEnvironment) {
         : notice("workspace.closedNotebookTabButTheRestoredTab");
       return;
     }
-    if (env.tauriAvailable && !(await persist())) return;
+    // The close owns the page from here: input stays locked through the final save, the cover
+    // and the switch, so no stroke can finish into a state that is about to be torn down.
+    const release = holdPageInput();
+    try { await closeActiveNotebookTab(tabRoot, closed); } finally { release(); }
+  }
+
+  async function closeActiveNotebookTab(tabRoot: string, closed: ReturnType<typeof closedTab>) {
+    if (env.tauriAvailable && !(await persistForClose())) return;
     if (env.tauriAvailable) await recordNotebookPage(root, activePageId).catch(() => {});
     await writeCover();
+    if (env.tauriAvailable && unsavedEdits() && !(await persistForClose())) return;
 
     const previousTabs = openTabs;
     openTabs = closed.tabs;
@@ -2488,6 +2807,8 @@ export function createSession(env: SessionEnvironment) {
         canRedo = false;
       }
       transactionFailed = false;
+      recoveryBlock = null;
+      retryableFailure = null;
       if (env.collectMetrics) reopenMs = performance.now() - startedAt;
       pageOpen = true;
       status = notice("workspace.reopenedSavedRevision", { "revision": revision });
@@ -2546,6 +2867,7 @@ export function createSession(env: SessionEnvironment) {
     confirmDeleteActivePage,
     clearActivePage,
     goToPageNumber,
+    navigateToHelperSource,
     moveActivePage,
     navigateToSearchHit,
     restoreRecovery,
@@ -2563,6 +2885,7 @@ export function createSession(env: SessionEnvironment) {
     updateTypstSource,
     updateSharedStyle,
     addTypstBlock,
+    isReviewOnActivePage,
     addTranscribedBlock,
     insertHelperProposal,
     insertAddonProposal,
@@ -2576,6 +2899,8 @@ export function createSession(env: SessionEnvironment) {
     addCopiedGroups: (groups: typeof copiedGroups) => { copiedGroups = [...copiedGroups, ...groups]; },
     detachAddon,
     applyAddonObjectAction,
+    stretchGroup,
+    runAddonPathEdit,
     changeStrokes,
     addStroke,
     addShape,
@@ -2589,6 +2914,10 @@ export function createSession(env: SessionEnvironment) {
     routeHistory,
     scrollToPage,
     persist,
+    persistForClose,
+    holdPageInput,
+    changeBackground,
+    paperBefore,
     exportPdf,
     closePage,
     showLibrary,
@@ -2596,6 +2925,7 @@ export function createSession(env: SessionEnvironment) {
     returnToNotebook,
     closeNotebookTab,
     reopen,
+    retrySave,
     markCanonicalEdit() { editGeneration += 1; },
     get editGeneration() { return editGeneration; },
     get revision() { return revision; },
@@ -2629,6 +2959,8 @@ export function createSession(env: SessionEnvironment) {
     get busy() { return busy; },
     set busy(value: typeof busy) { busy = value; },
     get pageInputLocked() { return pageInputLocked; },
+    /** Only a page replacement or a close; a failed save alone leaves the page readable. */
+    get pageReplacing() { return replacingPageCount > 0; },
     get status() { return status; },
     set status(value: typeof status) { status = value; },
     get strokes() { return strokes; },
@@ -2641,10 +2973,12 @@ export function createSession(env: SessionEnvironment) {
     set images(value: typeof images) { images = value; },
     get shapes() { return shapes; },
     set shapes(value: typeof shapes) { shapes = value; },
-    get canUndo() { return (env.settings.undoScope === "notebook" && notebookUndoOrder.length > 0) || (activeSnapshot?.page.calculation ? Boolean(env.calculationHistoryFlags?.().canUndo) : canUndo); },
-    get canRedo() { return (env.settings.undoScope === "notebook" && notebookRedoOrder.length > 0) || (activeSnapshot?.page.calculation ? Boolean(env.calculationHistoryFlags?.().canRedo) : canRedo); },
+    get canUndo() { return undoAvailable(); },
+    get canRedo() { return redoAvailable(); },
     get pendingTransactions() { return pendingTransactions; },
+    get unsavedEdits() { return unsavedEdits(); },
     get transactionFailed() { return transactionFailed; },
+    get canRetrySave() { return transactionFailed && retryableFailure !== null; },
     get inkPending() { return inkPending; },
     get typstDirty() { return typstDirty; },
     get pendingNeighborPages() { return pendingNeighborPages; },

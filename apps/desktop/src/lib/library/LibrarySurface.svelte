@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { handoffOpenEntries, handoffOpenSource, sourceText, type HandoffSource } from "../ipc/handoff";
+  import { locale } from "../i18n";
+  import { ADDON_AVAILABILITY_CHANGED } from "../ipc/addons";
   import { errorDetails } from "../ipc/errors";
   import { t, notice, type UiText, displayLocale, formatDate } from "../i18n";
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import BrandMark from "../brand/BrandMark.svelte";
   import NamePrompt from "./NamePrompt.svelte";
   import NotebookSetup from "./NotebookSetup.svelte";
@@ -130,6 +133,7 @@
   let importing = $state(false);
   /// The source the panel opens on: the one with a job, else the one used last this session.
   let importTool = $state<ImporterId>("");
+  let handoffEntries = $state.raw<HandoffSource[]>([]);
   let importSources = $state.raw<ImportAddon[]>([]);
   /// While the panel is closed: a job still running, or a finished one with a result to read.
   let importJob = $state<"running" | "done" | null>(null);
@@ -232,6 +236,19 @@
     stopImportPoll();
   });
 
+  onMount(() => {
+    if (!tauriAvailable) return;
+    const refresh=()=>handoffOpenEntries().then(entries=>{handoffEntries=entries;}).catch(()=>{handoffEntries=[];});
+    void refresh();
+    window.addEventListener(ADDON_AVAILABILITY_CHANGED,refresh);
+    return ()=>window.removeEventListener(ADDON_AVAILABILITY_CHANGED,refresh);
+  });
+  async function openHandoff(source:HandoffSource) {
+    busy=true;
+    try { await handoffOpenSource(source.addonId,view === "library" ? path : ""); }
+    catch { onStatus(notice("handoff.openSourceFailed")); }
+    finally {busy=false;}
+  }
   async function start() {
     if (!tauriAvailable) return;
     try {
@@ -373,10 +390,15 @@
         $t("library.createdFolder", { "name": name }),
       );
     } else if (pending.kind === "rename") {
-      await mutate(
-        () => renameLibraryEntry(pending.path, name),
-        $t("library.renamedTo", { "name": name }),
-      );
+      let warning: string | null = null;
+      const renamed = await mutate(async () => {
+        warning = (await renameLibraryEntry(pending.path, name)).warning;
+      });
+      if (renamed) {
+        onStatus(warning
+          ? $t("library.favouritesNotUpdated", { "details": warning })
+          : $t("library.renamedTo", { "name": name }));
+      }
     }
   }
 
@@ -399,9 +421,15 @@
   }
 
   async function remove(paths: string[]) {
-    await mutate(async () => {
-      for (const each of paths) await deleteLibraryEntry(each);
-    }, paths.length === 1 ? $t("library.movedToTheTrash") : $t("library.movedItemsToTheTrash", { "length": paths.length }));
+    let warning: string | null = null;
+    const removed = await mutate(async () => {
+      for (const each of paths) warning = (await deleteLibraryEntry(each)) ?? warning;
+    });
+    if (removed) {
+      onStatus(warning
+        ? $t("library.favouritesNotUpdated", { "details": warning })
+        : paths.length === 1 ? $t("library.movedToTheTrash") : $t("library.movedItemsToTheTrash", { "length": paths.length }));
+    }
     picked = null;
   }
 
@@ -669,6 +697,7 @@
   ]);
 
   const newItems: ShelfMenuItem[] = $derived([
+    ...handoffEntries.map(source=>({id:`handoff-${source.addonId}`,label:sourceText(source,source.declaration.open!.label,$locale),onSelect:()=>void openHandoff(source)})),
     { id: "notebook", label: $t("library.newNotebook"), onSelect: () => (prompt = { kind: "notebook" }) },
     { id: "folder", label: $t("library.newFolder"), onSelect: () => (prompt = { kind: "folder" }) },
     { id: "import", label: $t("library.importNotebooks2"), onSelect: () => void openImport() },

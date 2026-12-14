@@ -2,7 +2,7 @@ use super::manifest::API;
 use serde::{Deserialize, de};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     sync::{
@@ -17,11 +17,19 @@ const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// Room for the JSON-RPC envelope around a captured scope.
 pub(super) const MAX_SCOPE: usize = MAX_FRAME - 1024;
 const STDERR_LIMIT: usize = 16 * 1024;
-const OFFER: [&str; 3] = ["progress", "cancel", "page-batch-v0"];
+const PATH_EDIT: &str = "path-edit-v0";
+const OFFER: [&str; 5] = [
+    "progress",
+    "cancel",
+    "page-batch-v0",
+    PATH_EDIT,
+    super::objects::scoped_reads::FEATURE,
+];
 const POLL: Duration = Duration::from_millis(20);
 /// Per-session scratch cap, checked while the process runs.
 const SCRATCH_LIMIT: u64 = 256 * 1024 * 1024;
 const SCRATCH_CHECK: Duration = Duration::from_millis(250);
+const SCRATCH_RETRY: Duration = Duration::from_millis(50);
 /// The math worker accepts 65,536 request IDs per process; retire it before the last one.
 const MAX_REQUESTS: u64 = 65_536;
 
@@ -311,7 +319,7 @@ fn launch(
             if !watched.upgrade().is_some_and(|child| child.running()) {
                 break;
             }
-            if crate::computation::directory_bytes(&dir, SCRATCH_LIMIT).is_err() {
+            if scratch_overrun(|| crate::computation::directory_bytes(&dir, SCRATCH_LIMIT)) {
                 flag.store(true, Ordering::SeqCst);
                 if let Some(child) = watched.upgrade() {
                     let _ = child.kill();
@@ -328,6 +336,18 @@ fn launch(
         },
         pipes,
     ))
+}
+
+/// A walk error counts as an overrun only when it persists. The size, entry and depth limits,
+/// links and unreadable folders stay; a folder removed mid-walk or a delete-pending file (an
+/// access error on Windows) clears once the addon finishes deleting it.
+fn scratch_overrun(mut measure: impl FnMut() -> Result<u64, String>) -> bool {
+    (0..3).all(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(SCRATCH_RETRY);
+        }
+        measure().is_err()
+    })
 }
 
 static GRANTS: Mutex<()> = Mutex::new(());
@@ -576,7 +596,18 @@ impl Session {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> Result<Result<Value, CommandError>, Failure> {
-        let result = self.exchange(method, params, timeout, cancelled);
+        self.call_scoped(method, params, timeout, cancelled, None)
+    }
+
+    fn call_scoped(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+        reads: Option<super::objects::scoped_reads::Reads>,
+    ) -> Result<Result<Value, CommandError>, Failure> {
+        let result = self.exchange(method, params, timeout, cancelled, reads);
         self.failed |= result.is_err();
         if result.is_err() && self.exceeded() {
             return Err(Failure::StorageExceeded);
@@ -590,6 +621,7 @@ impl Session {
         params: Value,
         timeout: Duration,
         cancelled: impl Fn() -> bool,
+        mut reads: Option<super::objects::scoped_reads::Reads>,
     ) -> Result<Result<Value, CommandError>, Failure> {
         let deadline = Instant::now() + timeout;
         self.next_id = self.next_id.checked_add(1).ok_or(Failure::Protocol)?;
@@ -612,14 +644,33 @@ impl Session {
         loop {
             let wait = self.remaining(deadline, &id, &cancelled)?;
             match self.output.recv_timeout(wait) {
-                Ok(frame) => match message(frame?, &id, self.capabilities.contains("progress"))? {
-                    Message::Reply(reply) => {
-                        self.remaining(deadline, &id, &cancelled)?;
-                        self.used = Instant::now();
-                        return Ok(reply);
+                Ok(frame) => {
+                    let frame = frame?;
+                    if frame.get("method").is_some() && frame.get("id").is_some() {
+                        let reads = reads.as_mut().ok_or(Failure::Protocol)?;
+                        let response = reads.reply(frame).ok_or(Failure::Protocol)?;
+                        let (ack, written) = mpsc::sync_channel(1);
+                        self.input
+                            .try_send((encode(&response)?, ack))
+                            .map_err(|_| Failure::Protocol)?;
+                        loop {
+                            match written.recv_timeout(self.remaining(deadline, &id, &cancelled)?) {
+                                Ok(true) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                _ => return Err(Failure::Protocol),
+                            }
+                        }
+                        continue;
                     }
-                    Message::Progress => {}
-                },
+                    match message(frame, &id, self.capabilities.contains("progress"))? {
+                        Message::Reply(reply) => {
+                            self.remaining(deadline, &id, &cancelled)?;
+                            self.used = Instant::now();
+                            return Ok(reply);
+                        }
+                        Message::Progress => {}
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Failure::Protocol),
             }
@@ -654,33 +705,46 @@ impl Session {
 }
 
 type Warm = (String, String, Session);
+type Slot = Arc<Mutex<Option<Warm>>>;
 
-pub(crate) struct Runtime(Arc<Mutex<Option<Warm>>>);
+/// One warm session slot per addon, so a long call of one addon (math recognition) does not
+/// make another addon's reaction fail. Each slot keeps its own process and limits.
+pub(crate) struct Runtime(Arc<Mutex<HashMap<&'static str, Slot>>>);
 
 impl Default for Runtime {
     fn default() -> Self {
-        let slot: Arc<Mutex<Option<Warm>>> = Arc::new(Mutex::new(None));
-        let weak = Arc::downgrade(&slot);
+        let slots: Arc<Mutex<HashMap<&'static str, Slot>>> = Arc::default();
+        let weak = Arc::downgrade(&slots);
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                let Some(slot) = weak.upgrade() else { break };
-                if let Ok(mut slot) = slot.try_lock()
-                    && slot
-                        .as_mut()
-                        .is_some_and(|(_, _, worker)| !worker.healthy())
-                {
-                    slot.take();
+                let Some(slots) = weak.upgrade() else { break };
+                let slots: Vec<Slot> = slots.lock().unwrap().values().cloned().collect();
+                for slot in slots {
+                    if let Ok(mut slot) = slot.try_lock()
+                        && slot
+                            .as_mut()
+                            .is_some_and(|(_, _, worker)| !worker.healthy())
+                    {
+                        slot.take();
+                    }
                 }
             }
         });
-        Self(slot)
+        Self(slots)
     }
 }
 
 impl Runtime {
-    pub(super) fn shutdown(&self) {
-        self.0.lock().unwrap().take();
+    fn slot(&self, addon: &'static str) -> Slot {
+        self.0.lock().unwrap().entry(addon).or_default().clone()
+    }
+
+    pub(super) fn shutdown(&self, addon: &'static str) {
+        let slot = self.0.lock().unwrap().get(addon).cloned();
+        if let Some(slot) = slot {
+            slot.lock().unwrap().take();
+        }
     }
 
     pub(super) fn run(
@@ -692,11 +756,38 @@ impl Runtime {
         context: Option<&str>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Result<Value, CommandError>, Failure> {
+        self.run_scoped(
+            app,
+            addon,
+            command,
+            (invocation, None),
+            context,
+            None,
+            cancelled,
+        )
+    }
+
+    /// `revision` binds a Wasm entry's input; scoped reads are answered only for native sessions.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_scoped(
+        &self,
+        app: &tauri::AppHandle,
+        addon: &'static super::Addon,
+        command: &str,
+        (invocation, mut reads): (
+            super::contributions::Invocation,
+            Option<super::objects::scoped_reads::Reads>,
+        ),
+        context: Option<&str>,
+        revision: Option<u64>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Result<Value, CommandError>, Failure> {
         use tauri::Manager;
 
         let state = app.state::<super::Importers>();
         let (job, _) = state.get(addon.id).map_err(|_| Failure::Unavailable)?;
-        let mut slot = self.0.try_lock().map_err(|_| Failure::Unavailable)?;
+        let held = self.slot(addon.id);
+        let mut slot = held.try_lock().map_err(|_| Failure::Unavailable)?;
         // Polled every 20 ms, so in memory only: lifecycle commands reserve the job before
         // changing the active release or policy. Disk is checked here, once, and at commit.
         let cancelled = || cancelled() || job.busy();
@@ -715,7 +806,8 @@ impl Runtime {
         }
         let manifest = super::manager::installed(addon, &path, &version, true).map_err(
             |problem| match problem {
-                super::manifest::Error::Incompatible(_) => Failure::NeedsUpdate,
+                super::manifest::Error::Incompatible(_)
+                | super::manifest::Error::MissingFeatures(_) => Failure::NeedsUpdate,
                 _ => Failure::Unavailable,
             },
         )?;
@@ -728,6 +820,34 @@ impl Runtime {
             > MAX_SCOPE
         {
             return Err(Failure::Protocol);
+        }
+        if manifest.wasm_entry(method, command) {
+            if cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            let revision = revision.ok_or(Failure::Unavailable)?;
+            let payload = if method == "page/changed" {
+                json!({"revision":revision,"changed":params["changed"],"owned":params["own"],
+                    "refs":params["deleted"],"page":params["page"]})
+            } else {
+                json!({"revision":revision,"gesture":if method == "tool/apply" { "tool" } else { "command" },
+                    "settings":params["settings"],"scope":params})
+            };
+            let result = super::wasm::invoke(
+                &path,
+                &manifest,
+                if method == "page/changed" {
+                    "react"
+                } else {
+                    "commit"
+                },
+                &payload,
+            )
+            .map_err(|_| Failure::Protocol)?;
+            if cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            return Ok(Ok(result));
         }
         let fingerprint = format!(
             "{}:{}:{}",
@@ -776,7 +896,32 @@ impl Runtime {
                 }
             }
         };
-        let reply = worker.call(method, params, Duration::from_secs(30), cancelled)?;
+        if (manifest.path_edit() || addon.id == super::catalog::CONNECTORS.id)
+            && !worker.capabilities.contains(PATH_EDIT)
+        {
+            job.state.lock().unwrap().incompatible_session = Some(version);
+            return Err(Failure::NeedsUpdate);
+        }
+        let mut params = params;
+        if manifest
+            .requires
+            .iter()
+            .any(|feature| feature == super::objects::scoped_reads::FEATURE)
+        {
+            if !worker
+                .capabilities
+                .contains(super::objects::scoped_reads::FEATURE)
+            {
+                return Err(Failure::NeedsUpdate);
+            }
+            if let Some(reads) = &reads {
+                params["reads"] = reads.offer();
+            }
+        } else {
+            reads = None;
+        }
+        let reply =
+            worker.call_scoped(method, params, Duration::from_secs(30), cancelled, reads)?;
         if let Some(context) = context {
             *slot = Some((fingerprint, context.into(), worker));
         }
@@ -828,6 +973,26 @@ fn request_params(
                 .iter()
                 .find(|entry| entry.id == command && entry.surface == other.surface())
                 .ok_or(Failure::Unavailable)?;
+            match &other {
+                Invocation::PathEdit(params) => {
+                    let edit = command.path_edit.as_ref().ok_or(Failure::Unavailable)?;
+                    if !manifest.has(Permission::OwnObjects) {
+                        return Err(Failure::Unavailable);
+                    }
+                    if let Some(value) = params["edit"].get("value")
+                        && !manifest
+                            .settings
+                            .iter()
+                            .any(|field| field.id() == edit.choice && field.accepts(value))
+                    {
+                        return Err(Failure::InvalidForm);
+                    }
+                }
+                Invocation::OwnObjects(_) if command.path_edit.is_some() => {
+                    return Err(Failure::Unavailable);
+                }
+                _ => {}
+            }
             ("command/invoke", other.params(command, settings)?)
         }
     })

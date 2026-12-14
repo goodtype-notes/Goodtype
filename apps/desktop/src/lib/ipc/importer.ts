@@ -1,7 +1,7 @@
-import type { RegistryProblem } from "./addons";
+import type { InstallProblem, RegistryProblem } from "./addons";
 import { get } from "svelte/store";
 import { locale } from "../i18n";
-import { translate, formatNumber } from "../i18n";
+import { translate, formatNumber, type Translator } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { importAddons, type AddonApproval, type AddonPermission } from "./addons";
 
@@ -36,7 +36,7 @@ export type ImporterActivity =
   | { kind: "downloading"; received: number; total: number }
   | { kind: "installing" }
   | { kind: "awaitingApproval"; approval: AddonApproval }
-  | { kind: "installFailed"; message: string }
+  | { kind: "installFailed"; message: string; problem: InstallProblem }
   | { kind: "importing"; done: number; total: number; cancelling: boolean }
   | { kind: "publishing" }
   | { kind: "finished"; result: ImportResult }
@@ -96,6 +96,15 @@ export async function allImporterStatus(): Promise<Record<ImporterId, ImporterSt
 /** True while a download, install or import is running. */
 export function importerBusy(activity: ImporterActivity): boolean {
   return ["checking", "downloading", "installing", "awaitingApproval", "importing", "publishing"].includes(activity.kind);
+}
+
+export function artworkDetail(message: string, t: Translator): string {
+  const match = /page (\d+) needs vector artwork \(([^)]+)\)/.exec(message);
+  return match ? t("library.page2", { value1: match[1], value2: match[2] }) : message;
+}
+
+export function importerInstallReason(problem: InstallProblem, t: Translator): string {
+  return t(`addons.store.installProblem.${problem}`);
 }
 
 export function megabytes(bytes: number): string {

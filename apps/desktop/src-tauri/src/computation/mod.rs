@@ -589,6 +589,22 @@ mod tests {
 
     #[test]
     #[ignore = "requires an explicitly prepared portable runtime in GOODTYPE_PYTHON_TEST_RUNTIME"]
+    fn restricted_python_numbers_blank_cells_like_any_other() {
+        let runtime = std::env::var_os("GOODTYPE_PYTHON_TEST_RUNTIME")
+            .expect("set GOODTYPE_PYTHON_TEST_RUNTIME");
+        let session = Session::new(Path::new(&runtime)).unwrap();
+        let (_, blank, _) = session.execute("blank", "  \n", false).unwrap();
+        let (_, code, _) = session.execute("code", "x = 1", false).unwrap();
+        let (_, again, _) = session.execute("again", "", false).unwrap();
+        assert!(
+            0 < blank && blank < code && code < again,
+            "{blank} {code} {again}"
+        );
+        session.stop();
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly prepared portable runtime in GOODTYPE_PYTHON_TEST_RUNTIME"]
     fn restricted_python_protocol_preserves_state_isolates_sessions_and_bounds_output() {
         let runtime = std::env::var_os("GOODTYPE_PYTHON_TEST_RUNTIME")
             .expect("set GOODTYPE_PYTHON_TEST_RUNTIME");

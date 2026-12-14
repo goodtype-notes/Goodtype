@@ -189,20 +189,6 @@ impl Tinymist {
         })
     }
 
-    pub fn format(&self, root: &Path, source: &str) -> Result<String, String> {
-        self.run(root, source, |client| {
-            client.sync(source)?;
-            let response = client.request(
-                "textDocument/formatting",
-                json!({
-                    "textDocument": { "uri": client.document_uri },
-                    "options": { "tabSize": 2, "insertSpaces": true },
-                }),
-            )?;
-            apply_text_edits(source, response)
-        })
-    }
-
     pub fn analyze(&self, root: &Path, source: &str) -> Result<Analysis, String> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let generation = self.1.fetch_add(1, Ordering::Relaxed) + 1;
@@ -381,6 +367,8 @@ struct Client {
     semantic_modifiers: Vec<String>,
     diagnostics: PublishedDiagnostics,
     watchdog: Watchdog,
+    #[cfg(windows)]
+    job: Option<crate::addons::job::Job>,
     deadline: Instant,
     input: Arc<Mutex<ChildStdin>>,
     pending: Pending,
@@ -406,6 +394,9 @@ impl Client {
             .map_err(|_| "Typst editor path cannot be represented as a file URL")?
             .to_string();
         let settings = settings(&root);
+        #[cfg(windows)]
+        let job = crate::addons::job::Job::new(2 * 1024 * 1024 * 1024)
+            .map_err(|error| format!("Could not create Tinymist Job Object: {error}"))?;
         let (proxy_url, proxy_alive, proxy_thread) = local_proxy_sink()?;
 
         let mut command = Command::new(binary);
@@ -434,7 +425,19 @@ impl Client {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         )
-        .map_err(|error| format!("Could not start Tinymist {TINYMIST_VERSION}: {error}"))?;
+        .map_err(|error| {
+            proxy_alive.store(false, Ordering::Relaxed);
+            format!("Could not start Tinymist {TINYMIST_VERSION}: {error}")
+        })?;
+        #[cfg(windows)]
+        if let Err(error) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            proxy_alive.store(false, Ordering::Relaxed);
+            return Err(format!(
+                "Could not assign Tinymist to its Job Object: {error}"
+            ));
+        }
 
         let input = Arc::new(Mutex::new(
             child.stdin.take().ok_or("Tinymist stdin is unavailable")?,
@@ -475,6 +478,8 @@ impl Client {
             semantic_modifiers: Vec::new(),
             diagnostics,
             watchdog: Watchdog::new(child, deadline),
+            #[cfg(windows)]
+            job: Some(job),
             deadline,
             input,
             pending,
@@ -647,6 +652,9 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.proxy_alive.store(false, Ordering::Relaxed);
+        // Close the job before joining readers because descendants can inherit their pipes.
+        #[cfg(windows)]
+        drop(self.job.take());
         // Never write during teardown: even shutdown can fill an unread pipe.
         let _ = self.watchdog.child.lock().unwrap().kill();
         let _ = self.watchdog.child.lock().unwrap().wait();
@@ -978,49 +986,6 @@ fn json_usize(value: &Value) -> Result<usize, String> {
         .ok_or_else(|| "Tinymist semantic token is not a valid integer".into())
 }
 
-fn apply_text_edits(source: &str, response: Value) -> Result<String, String> {
-    if response.is_null() {
-        return Ok(source.to_owned());
-    }
-    let edits = response
-        .as_array()
-        .ok_or("Tinymist returned invalid formatting edits")?;
-    let mut parsed = edits
-        .iter()
-        .map(|edit| {
-            let start = position_to_byte_offset(
-                source,
-                edit.pointer("/range/start").ok_or("Missing edit start")?,
-            )
-            .ok_or("Invalid edit start")?;
-            let end = position_to_byte_offset(
-                source,
-                edit.pointer("/range/end").ok_or("Missing edit end")?,
-            )
-            .ok_or("Invalid edit end")?;
-            let text = edit
-                .get("newText")
-                .and_then(Value::as_str)
-                .ok_or("Missing edit text")?;
-            if start > end {
-                return Err("Tinymist returned a reversed text edit".to_owned());
-            }
-            Ok((start, end, text))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    parsed.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-    let mut formatted = source.to_owned();
-    let mut previous_start = source.len();
-    for (start, end, text) in parsed {
-        if end > previous_start {
-            return Err("Tinymist returned overlapping text edits".into());
-        }
-        formatted.replace_range(start..end, text);
-        previous_start = start;
-    }
-    Ok(formatted)
-}
-
 fn byte_offset_to_position(source: &str, byte_offset: usize) -> Value {
     let mut offset = byte_offset.min(source.len());
     while !source.is_char_boundary(offset) {
@@ -1199,6 +1164,8 @@ mod tests {
             semantic_modifiers: vec![],
             diagnostics,
             watchdog,
+            #[cfg(windows)]
+            job: None,
             deadline: Instant::now() + REQUEST_TIMEOUT,
             input,
             pending,
@@ -1329,16 +1296,14 @@ mod tests {
         );
         assert!(
             tinymist
-                .format(root, &source)
-                .unwrap_err()
-                .contains("source exceeds")
-        );
-        assert!(
-            tinymist
                 .analyze(root, &source)
                 .unwrap_err()
                 .contains("source exceeds")
         );
+        assert!(matches!(
+            goodtype_typst::format_source(source),
+            Err(goodtype_typst::CompileError::SourceTooLarge(_))
+        ));
         assert!(tinymist.0.lock().unwrap().is_none());
     }
 
@@ -1370,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn utf16_positions_and_edits_preserve_unicode() {
+    fn utf16_positions_preserve_unicode() {
         let source = "a\u{1d55c}\n\u{2211} x";
         let prefix = "a\u{1d55c}\n\u{2211}";
         let position = byte_offset_to_position(source, prefix.len());
@@ -1378,18 +1343,6 @@ mod tests {
         assert_eq!(
             position_to_byte_offset(source, &position),
             Some(prefix.len())
-        );
-
-        let edits = json!([{
-            "range": {
-                "start": { "line": 1, "character": 0 },
-                "end": { "line": 1, "character": 1 }
-            },
-            "newText": "\u{03a3}"
-        }]);
-        assert_eq!(
-            apply_text_edits(source, edits).unwrap(),
-            "a\u{1d55c}\n\u{03a3} x"
         );
 
         let highlights = parse_semantic_tokens(
@@ -1457,6 +1410,28 @@ mod tests {
         assert!(!root.join(EDITOR_FILE).exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn closing_job_kills_tinymist() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/typst")
+            .canonicalize()
+            .unwrap();
+        let mut client = Client::start(root, Instant::now() + REQUEST_TIMEOUT).unwrap();
+        client.watchdog.arm(None);
+        let mut child = client.watchdog.child.lock().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(client.job.take().expect("Tinymist should own a Job Object"));
+        // SAFETY: the locked Child owns a valid process handle.
+        let result = unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) };
+        assert_eq!(result, WAIT_OBJECT_0);
+    }
+
     #[test]
     fn successive_edits_reuse_one_tinymist_process() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1496,7 +1471,6 @@ $ x^2 $",
             for cursor in [0, 1, source.len() / 2, source.len()] {
                 tinymist.hover(&root, source, cursor).unwrap();
             }
-            tinymist.format(&root, source).unwrap();
         }
         assert_eq!(process(&tinymist), Some(first));
     }

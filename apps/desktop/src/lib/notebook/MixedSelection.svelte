@@ -3,41 +3,49 @@
   import type { Bounds } from "../ink/selection";
   import type { Point } from "../geometry/coordinates";
   import { viewportToPage } from "../geometry/coordinates";
+  import { selectionDragTransform, selectionHandles } from "./lasso";
   import { onDestroy } from "svelte";
-  let { bounds, zoom, onStart, onPreview, onEnd }: {
+  let { bounds, zoom, onStart, onPreview, onEnd, onEnter }: {
     bounds: Bounds; zoom: number; onStart: () => void;
-    onPreview: (delta: Point, scale: number, anchor: Point) => void;
+    onPreview: (delta: Point, scale: number, anchor: Point, rotation?: number, pointer?: { altKey: boolean }) => void;
+    onEnter?: (event?: PointerEvent) => void;
     onEnd: (cancelled: boolean) => void;
   } = $props();
-  let drag: { id: number; x: number; y: number; bounds: Bounds; scale: boolean } | null = null;
+  const handles = $derived(selectionHandles(bounds, zoom));
+  let drag: { id: number; x: number; y: number; bounds: Bounds; kind: "move" | "scale" | "rotate"; moved: boolean } | null = null;
   let previewFrame = 0;
-  let pending: { delta: Point; scale: number; anchor: Point } | null = null;
+  let pending: { delta: Point; scale: number; anchor: Point; rotation: number; pointer?: { altKey: boolean } } | null = null;
   function flushPreview() {
     if (previewFrame) cancelAnimationFrame(previewFrame);
     previewFrame = 0;
     const preview = pending;
     pending = null;
-    if (preview) onPreview(preview.delta, preview.scale, preview.anchor);
+    if (preview) onPreview(preview.delta, preview.scale, preview.anchor, preview.rotation, preview.pointer);
   }
-  onDestroy(() => { if (previewFrame) cancelAnimationFrame(previewFrame); });
-  function begin(event: PointerEvent, scale = false) {
+  onDestroy(() => {
+    if (previewFrame) cancelAnimationFrame(previewFrame);
+    if (drag) onEnd(true);
+  });
+  function begin(event: PointerEvent, kind: "move" | "scale" | "rotate" = "move") {
     if (event.button !== 0 || event.buttons !== 1) return;
     event.preventDefault(); event.stopPropagation();
     const target = event.currentTarget as SVGElement;
     target.focus({ preventScroll: true });
     target.setPointerCapture(event.pointerId);
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, bounds: { ...bounds }, scale };
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, bounds: { ...bounds }, kind, moved: false };
     onStart();
   }
   function move(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.id) return;
     event.preventDefault(); event.stopPropagation();
+    if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) >= 4) drag.moved = true;
+    if (onEnter && !drag.moved) return;
     const { x: dx, y: dy } = viewportToPage({ x: event.clientX - drag.x, y: event.clientY - drag.y },
       { pageOriginX: 0, pageOriginY: 0, zoom });
-    const b = drag.bounds;
-    const scale = drag.scale ? Math.max(0.05, Math.hypot(b.right - b.left + dx, b.bottom - b.top + dy) /
-      Math.max(1, Math.hypot(b.right - b.left, b.bottom - b.top))) : 1;
-    pending = { delta: drag.scale ? { x: 0, y: 0 } : { x: dx, y: dy }, scale, anchor: { x: b.left, y: b.top } };
+    // Only a plain move snaps to other objects; Alt held at this sample turns it off.
+    pending = { ...selectionDragTransform(drag.kind, drag.bounds, { x: dx, y: dy }, zoom),
+      ...(drag.kind === "move" ? { pointer: { altKey: event.altKey } } : {}) };
+
     if (!previewFrame) previewFrame = requestAnimationFrame(flushPreview);
   }
   function end(event: PointerEvent) {
@@ -46,10 +54,17 @@
     const cancelled = event.type !== "pointerup";
     if (!cancelled) { move(event); flushPreview(); }
     else { pending = null; flushPreview(); }
+    const enter = !cancelled && drag.kind === "move" && !drag.moved;
     drag = null;
     onEnd(cancelled);
+    if (enter) onEnter?.(event);
   }
   function keydown(event: KeyboardEvent) {
+    if (event.key === "Enter" && onEnter) {
+      event.preventDefault(); event.stopPropagation();
+      onEnter();
+      return;
+    }
     if (event.key !== "+" && event.key !== "=" && event.key !== "-") return;
     event.preventDefault(); event.stopPropagation();
     onStart();
@@ -58,13 +73,20 @@
   }
 </script>
 
-<svg class="mixed-selection" role="group" aria-label={$t("workspace.mixedCanvasSelection")} style:--zoom={zoom}>
-  <rect role="button" tabindex="0" aria-label={$t("workspace.moveSelectedItems")} use:focusOnMount
+<svg class="mixed-selection" role="group" aria-label={$t(onEnter ? "workspace.shapeGroupSelected" : "workspace.mixedCanvasSelection")} style:--selection-scale={1 / zoom}>
+  <rect class="selection-box" role="button" tabindex="0" aria-label={$t(onEnter ? "workspace.shapeGroupSelected" : "workspace.moveSelectedItems")} use:focusOnMount
     x={bounds.left} y={bounds.top} width={Math.max(1, bounds.right - bounds.left)} height={Math.max(1, bounds.bottom - bounds.top)}
     onkeydown={keydown} onpointerdown={event => begin(event)} onpointermove={move} onpointerup={end} onpointercancel={end} onlostpointercapture={end} />
-  <circle role="button" tabindex="0" aria-label={$t("workspace.scaleSelectedItems")} cx={bounds.right} cy={bounds.bottom} r={22 / zoom}
-    onkeydown={keydown} onpointerdown={event => begin(event, true)} onpointermove={move} onpointerup={end} onpointercancel={end} onlostpointercapture={end} />
-  <circle class="visible-handle" cx={bounds.right} cy={bounds.bottom} r={6 / zoom} />
+  <circle class="selection-hit" role="button" tabindex="0" aria-label={$t("workspace.scaleSelectedItems")} cx={handles.scale.x} cy={handles.scale.y}
+    onkeydown={keydown} onpointerdown={event => begin(event, "scale")} onpointermove={move} onpointerup={end} onpointercancel={end} onlostpointercapture={end} />
+  <circle class="selection-dot" cx={handles.scale.x} cy={handles.scale.y} />
+  {#if onEnter}
+    <line class="selection-stem" x1={handles.rotate.x} y1={bounds.top} x2={handles.rotate.x} y2={handles.rotate.y} />
+    <circle class="selection-hit rotate" role="button" tabindex="0" aria-label={$t("workspace.rotateShapeGroup")}
+      cx={handles.rotate.x} cy={handles.rotate.y}
+      onpointerdown={event => begin(event, "rotate")} onpointermove={move} onpointerup={end} onpointercancel={end} onlostpointercapture={end} />
+    <circle class="selection-dot rotate-dot" cx={handles.rotate.x} cy={handles.rotate.y} />
+  {/if}
 </svg>
 
 <script lang="ts" module>
@@ -73,8 +95,9 @@
 
 <style>
   .mixed-selection { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; z-index: 2147483647; pointer-events: none; }
-  rect { fill: transparent; stroke: var(--paper-select); stroke-width: calc(1.5px / var(--zoom)); stroke-dasharray: calc(4px / var(--zoom)) calc(3px / var(--zoom)); pointer-events: all; cursor: move; touch-action: none; }
-  circle { fill: transparent; pointer-events: all; cursor: nwse-resize; touch-action: none; }
-  .visible-handle { fill: var(--paper); stroke: var(--paper-select); stroke-width: calc(1.5px / var(--zoom)); pointer-events: none; }
-  [role=button]:focus-visible { outline: 2px solid var(--paper-select); outline-offset: 2px; }
+  /* The page is zoomed with a CSS scale, so a CSS outline here would grow with the zoom. Focus is
+     shown with strokes divided by the zoom instead, which keep their screen size. */
+  rect { fill: transparent; pointer-events: all; cursor: move; touch-action: none; outline: none; }
+  .selection-hit { fill: transparent; pointer-events: all; cursor: nwse-resize; touch-action: none; outline: none; }
+  .rotate { cursor: grab; }
 </style>

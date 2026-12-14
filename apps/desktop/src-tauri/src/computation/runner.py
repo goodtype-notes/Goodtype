@@ -204,8 +204,13 @@ while True:
         with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
             if shell is not None:
                 shown_traceback[0] = None
-                result = shell.run_cell(source, store_history=True)
-                error = result.error_before_exec or result.error_in_exec
+                if source.strip():
+                    result = shell.run_cell(source, store_history=True)
+                    error = result.error_before_exec or result.error_in_exec
+                else:
+                    # IPython returns early for blank input without counting it; count it here, as
+                    # the plain branch does, so it neither reports 0 nor repeats the last number.
+                    shell.execution_count += 1
                 execution_count = shell.execution_count - 1
             else:
                 execution_count += 1

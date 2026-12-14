@@ -1,5 +1,5 @@
 use super::{selection, *};
-use crate::helper::proposals::ProposalItem;
+use crate::helper::proposals::{ProposalItem, append_page_object, page_max_z};
 use goodtype_core::addon_data::{AddonData, AddonEntry};
 use goodtype_core::{
     ObjectFields, PageBackground, PageGeometry, PageObject, ShapeGeometry, ShapePoint, ShapeStyle,
@@ -155,6 +155,244 @@ fn legacy_items(items: Vec<ProposalItem>) -> Result<Vec<ProposalItem>, String> {
 
 pub(super) const FORBIDDEN: &str = "addon-object-permission";
 
+/// The two ends of a line or open spline, in its local coordinates.
+pub(super) fn path_ends(geometry: &ShapeGeometry) -> Option<[ShapePoint; 2]> {
+    match geometry {
+        ShapeGeometry::Line { start, end } => Some([*start, *end]),
+        ShapeGeometry::Spline {
+            nodes,
+            closed: false,
+        } => Some([nodes.first()?.point, nodes.last()?.point]),
+        _ => None,
+    }
+}
+
+/// The one-shot path-edit scope captured before the invocation: the source ID, the refs the
+/// reply may name, and the dropped end's index and page point when a port was snapped.
+pub(super) struct PathGrant {
+    pub id: String,
+    pub refs: HashSet<String>,
+    pub attached: Option<(String, usize, ShapePoint)>,
+}
+
+/// Admit exactly one `updateObject` on the captured source that writes its path geometry and
+/// the caller's entry. Transform, style (except a recognized legacy cap fill), order and group
+/// membership stay as captured.
+pub(super) fn apply_path_edit(
+    mut snapshot: storage::NotebookSnapshot,
+    addon: &str,
+    grant: &PathGrant,
+    reply: Value,
+) -> Result<storage::NotebookSnapshot, String> {
+    let raw = reply
+        .pointer("/batch/operations/0")
+        .and_then(Value::as_object)
+        .ok_or(INVALID)?;
+    if raw.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "op" | "id" | "geometry" | "addonData" | "style"
+        )
+    }) || raw.get("style").is_some_and(Value::is_null)
+        || raw
+            .get("style")
+            .and_then(Value::as_object)
+            .is_some_and(|style| {
+                style.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "startCap"
+                            | "endCap"
+                            | "strokeColor"
+                            | "strokeWidthPt"
+                            | "fillColor"
+                            | "opacity"
+                            | "pattern"
+                            | "patternSpacing"
+                            | "patternOffsetPt"
+                    )
+                })
+            })
+    {
+        return Err(FORBIDDEN.into());
+    }
+    let Response {
+        batch: Batch { mut operations },
+    } = serde_json::from_value(reply).map_err(|_| INVALID)?;
+    if operations.len() != 1 {
+        return Err(FORBIDDEN.into());
+    }
+    let Some(Operation::UpdateObject {
+        id,
+        geometry: Some(next),
+        style: replacement,
+        addon_data: Some(Some(entry)),
+        ..
+    }) = operations.pop()
+    else {
+        return Err(FORBIDDEN.into());
+    };
+    if id != grant.id
+        || path_ends(&next).is_none()
+        || grant
+            .attached
+            .as_ref()
+            .is_some_and(|(id, _, _)| !entry.refs.contains(id))
+        || entry.refs.iter().any(|id| !grant.refs.contains(id))
+    {
+        return Err(FORBIDDEN.into());
+    }
+    let refs = grant.refs.iter().map(String::as_str).collect();
+    goodtype_core::addon_data::validate_entry(&id, &entry, &refs).map_err(|_| INVALID)?;
+    let Some(PageObject::Shape {
+        fields,
+        geometry,
+        style,
+    }) = snapshot
+        .page
+        .objects
+        .iter_mut()
+        .find(|object| object.fields().id == id)
+    else {
+        return Err(FORBIDDEN.into());
+    };
+    if let Some(replacement) = replacement {
+        let legacy = fields
+            .addon_data
+            .as_ref()
+            .is_some_and(|entries| entries.contains_key(addon))
+            && legacy_cap_conversion(geometry, style, &replacement);
+        if !legacy {
+            return Err(FORBIDDEN.into());
+        }
+        *style = replacement;
+    }
+    validate_shape(&next, style).map_err(|_| INVALID)?;
+    if let Some((_, end, expected)) = &grant.attached {
+        let local = path_ends(&next).ok_or(INVALID)?[*end];
+        let actual = goodtype_core::addon_data::to_page_point(fields, local);
+        if (actual.x - expected.x).hypot(actual.y - expected.y) > 1e-6 {
+            return Err(FORBIDDEN.into());
+        }
+    }
+    if !path_marks_fit(fields, &next, style, &snapshot.page.geometry) {
+        return Err("addon-does-not-fit".into());
+    }
+    *geometry = next;
+    fields
+        .addon_data
+        .get_or_insert_with(AddonData::new)
+        .insert(addon.into(), entry);
+    fields.modified_at = crate::helper::now().to_string();
+    storage::raise_schema_version(&mut snapshot);
+    Ok(snapshot)
+}
+
+fn path_marks_fit(
+    fields: &ObjectFields,
+    path: &ShapeGeometry,
+    style: &ShapeStyle,
+    page: &PageGeometry,
+) -> bool {
+    let to_page = |p| goodtype_core::addon_data::to_page_point(fields, p);
+    let world = match path {
+        ShapeGeometry::Line { start, end } => ShapeGeometry::Line {
+            start: to_page(*start),
+            end: to_page(*end),
+        },
+        ShapeGeometry::Spline { nodes, .. } => ShapeGeometry::Spline {
+            nodes: nodes
+                .iter()
+                .map(|node| {
+                    let point = to_page(node.point);
+                    let vector = |handle: ShapePoint| {
+                        let transformed = to_page(ShapePoint {
+                            x: node.point.x + handle.x,
+                            y: node.point.y + handle.y,
+                        });
+                        ShapePoint {
+                            x: transformed.x - point.x,
+                            y: transformed.y - point.y,
+                        }
+                    };
+                    goodtype_core::BezierNode {
+                        point,
+                        handle_in: node.handle_in.map(vector),
+                        handle_out: node.handle_out.map(vector),
+                    }
+                })
+                .collect(),
+            closed: false,
+        },
+        _ => return false,
+    };
+    shape_within(
+        0.0,
+        0.0,
+        &world,
+        (
+            page.width_pt,
+            page.height_pt,
+            style.stroke_width_pt * fields.scale / 2.0,
+        ),
+    ) && goodtype_typst::export::shape_cap_marks(path, style).all(|(points, radius)| {
+        let radius = radius * fields.scale;
+        points.into_iter().map(to_page).all(|point| {
+            (radius - 1e-9..=page.width_pt - radius + 1e-9).contains(&point.x)
+                && (radius - 1e-9..=page.height_pt - radius + 1e-9).contains(&point.y)
+        })
+    })
+}
+
+pub(super) fn check_path_reaction(
+    snapshot: &storage::NotebookSnapshot,
+    addon: &str,
+    reply: &Value,
+) -> Result<(), String> {
+    let ops = reply
+        .pointer("/batch/operations")
+        .and_then(Value::as_array)
+        .ok_or(INVALID)?;
+    for op in ops {
+        if let Some(replacement) = op.get("style") {
+            let style = serde_json::from_value(replacement.clone()).map_err(|_| INVALID)?;
+            let id = op["id"].as_str().ok_or(INVALID)?;
+            let Some(PageObject::Shape {
+                fields,
+                geometry,
+                style: old,
+            }) = snapshot
+                .page
+                .objects
+                .iter()
+                .find(|object| object.fields().id == id)
+            else {
+                return Err(FORBIDDEN.into());
+            };
+            if !fields
+                .addon_data
+                .as_ref()
+                .is_some_and(|entries| entries.contains_key(addon))
+                || !legacy_cap_conversion(geometry, old, &style)
+            {
+                return Err(FORBIDDEN.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The addon recognizes its historical wing signature. The host only permits filling absent caps.
+fn legacy_cap_conversion(geometry: &ShapeGeometry, old: &ShapeStyle, new: &ShapeStyle) -> bool {
+    let mut caps_only = old.clone();
+    caps_only.start_cap = new.start_cap;
+    caps_only.end_cap = new.end_cap;
+    matches!(geometry, ShapeGeometry::Spline { closed: false, .. })
+        && (old.start_cap.is_none() || old.start_cap == new.start_cap)
+        && (old.end_cap.is_none() || old.end_cap == new.end_cap)
+        && caps_only == *new
+}
+
 /// Build a complete candidate before publishing any changes. Scope is derived from
 /// the pre-invocation page, so a reply cannot grant itself access to another object.
 pub(super) fn apply_owned(
@@ -191,6 +429,31 @@ pub(super) fn apply_owned(
             .then(|| fields.id.clone())
         })
         .collect();
+    // As in `apply_path_edit`, refs stay within the grant: the scope's own objects and the
+    // objects they already reference, which are what the invocation handed the addon.
+    let granted: HashSet<String> = snapshot
+        .page
+        .objects
+        .iter()
+        .filter(|object| own.contains(&object.fields().id))
+        .flat_map(|object| {
+            let fields = object.fields();
+            let refs = fields
+                .addon_data
+                .as_ref()
+                .and_then(|entries| entries.get(addon))
+                .map(|entry| entry.refs.clone())
+                .unwrap_or_default();
+            refs.into_iter().chain([fields.id.clone()])
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let check = || {
+        if Instant::now() >= deadline {
+            return Err("addon-timeout");
+        }
+        Ok(())
+    };
     let mut budget = 32usize;
     let mut deleted = HashSet::new();
     let mut touched = HashSet::new();
@@ -215,6 +478,18 @@ pub(super) fn apply_owned(
                 if !touched.insert(id.clone()) {
                     return Err(INVALID.into());
                 }
+                if let Some(Some(entry)) = &addon_data
+                    && entry.refs.iter().any(|id| !granted.contains(id))
+                {
+                    return Err(FORBIDDEN.into());
+                }
+                let placed = x.is_some()
+                    || y.is_some()
+                    || rotation.is_some()
+                    || scale.is_some()
+                    || geometry.is_some()
+                    || style.is_some()
+                    || source.is_some();
                 let object = snapshot
                     .page
                     .objects
@@ -277,6 +552,7 @@ pub(super) fn apply_owned(
                     else {
                         return Err(INVALID.into());
                     };
+                    check()?;
                     let item = selection::compile(
                         root,
                         &snapshot.page.geometry,
@@ -297,6 +573,9 @@ pub(super) fn apply_owned(
                         .ok_or(INVALID)?;
                     file.bytes = item.source.into_bytes();
                 }
+                if placed && !fits_page(object, &snapshot.page.geometry) {
+                    return Err("addon-does-not-fit".into());
+                }
             }
             Operation::DeleteObject { id } => {
                 budget = budget.checked_sub(1).ok_or(INVALID)?;
@@ -312,13 +591,7 @@ pub(super) fn apply_owned(
                 if allowed.is_some() {
                     return Err(FORBIDDEN.into());
                 }
-                let items = objects(
-                    root,
-                    &snapshot.page.geometry,
-                    vec![op],
-                    &mut budget,
-                    &|| Ok(()),
-                )?;
+                let items = objects(root, &snapshot.page.geometry, vec![op], &mut budget, &check)?;
                 if items.iter().any(|item| {
                     item.object
                         .fields()
@@ -343,7 +616,10 @@ pub(super) fn apply_owned(
             .objects
             .iter()
             .filter_map(|object| {
-                let PageObject::Group { fields, child_ids } = object else {
+                let PageObject::Group {
+                    fields, child_ids, ..
+                } = object
+                else {
                     return None;
                 };
                 (!deleted.contains(&fields.id) && child_ids.iter().all(|id| deleted.contains(id)))
@@ -424,6 +700,54 @@ pub(super) fn apply_owned(
     Ok(Some(snapshot))
 }
 
+/// The page-fit rules of adds and path edits for an updated object: paths keep their marks on
+/// the page, other shapes their transformed outline, Typst blocks the add rule.
+fn fits_page(object: &PageObject, page: &PageGeometry) -> bool {
+    const EPSILON: f64 = 1e-9;
+    let corners = |fields: &ObjectFields, [left, top, right, bottom]: [f64; 4]| {
+        [(left, top), (right, top), (left, bottom), (right, bottom)]
+            .map(|(x, y)| goodtype_core::addon_data::to_page_point(fields, ShapePoint { x, y }))
+    };
+    match object {
+        PageObject::Shape {
+            fields,
+            geometry:
+                path @ (ShapeGeometry::Line { .. } | ShapeGeometry::Spline { closed: false, .. }),
+            style,
+        } => path_marks_fit(fields, path, style, page),
+        PageObject::Shape {
+            fields,
+            geometry,
+            style,
+        } => {
+            let pad = style.stroke_width_pt * fields.scale / 2.0;
+            shape_extent(geometry).is_some_and(|extent| {
+                corners(fields, extent).iter().all(|point| {
+                    (pad - EPSILON..=page.width_pt - pad + EPSILON).contains(&point.x)
+                        && (pad - EPSILON..=page.height_pt - pad + EPSILON).contains(&point.y)
+                })
+            })
+        }
+        PageObject::Typst {
+            fields,
+            layout_width_pt,
+            measured_height_pt,
+            ..
+        } => {
+            let points = corners(fields, [0.0, 0.0, *layout_width_pt, *measured_height_pt]);
+            let top = points
+                .iter()
+                .map(|point| point.y)
+                .fold(f64::INFINITY, f64::min);
+            points
+                .iter()
+                .all(|point| (-EPSILON..=page.width_pt + EPSILON).contains(&point.x))
+                && (-EPSILON..page.height_pt).contains(&top)
+        }
+        _ => true,
+    }
+}
+
 fn white() -> PageBackground {
     PageBackground::Plain {
         color: "#ffffff".into(),
@@ -463,7 +787,11 @@ fn objects(
                 child_ids.push(child.id.clone());
                 items.push(item);
             }
-            items.push(preview_item(PageObject::Group { fields, child_ids }));
+            items.push(preview_item(PageObject::Group {
+                fields,
+                child_ids,
+                stretch: None,
+            }));
         } else {
             items.push(leaf(root, geometry, op)?);
         }
@@ -534,7 +862,7 @@ pub(super) fn validate_shape(
     style: &ShapeStyle,
 ) -> Result<(), &'static str> {
     geometry.validate()?;
-    style.validate()
+    style.validate_for(geometry)
 }
 
 /// The one construction path for addon shapes: an ordinary shape object after validation.
@@ -671,7 +999,7 @@ fn fresh_fields(x: f64, y: f64) -> Result<ObjectFields, String> {
     })
 }
 
-fn preview_item(object: PageObject) -> ProposalItem {
+pub(super) fn preview_item(object: PageObject) -> ProposalItem {
     ProposalItem {
         placement: json!({"x": object.fields().x, "y": object.fields().y}),
         object,
@@ -698,19 +1026,7 @@ impl PreviewPage {
     }
 
     pub fn insert(self, snapshot: &mut storage::NotebookSnapshot) -> Result<(), String> {
-        let last = snapshot
-            .page
-            .objects
-            .iter()
-            .map(|obj| obj.fields().z_index)
-            .chain(
-                snapshot
-                    .ink_layers
-                    .iter()
-                    .flat_map(|layer| layer.strokes.iter().map(|stroke| stroke.z_index)),
-            )
-            .max()
-            .unwrap_or(0);
+        let last = page_max_z(snapshot);
         append(
             self.items,
             &mut snapshot.page.objects,
@@ -731,21 +1047,138 @@ fn append(
     mut z: i32,
 ) -> Result<(), String> {
     for item in items {
-        let mut object = item.object;
+        let object = item.object;
         if let Some(path) = object.searchable_source() {
             blocks.push(storage::StoredFile {
                 path: path.into(),
                 bytes: item.source.into_bytes(),
             });
         }
-        let fields = object.fields_mut();
-        z = z.checked_add(1).ok_or(INVALID)?;
-        fields.z_index = z;
-        if fields.group_id.is_none() {
-            fields.reading_order = order.len().try_into().map_err(|_| INVALID)?;
-            order.push(fields.id.clone());
-        }
-        objects.push(object);
+        append_page_object(objects, order, object, &mut z).map_err(|_| INVALID)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    /// An owned line and a plain, never-granted rectangle on the minimal fixture page.
+    fn owned_and_foreign() -> (
+        std::path::PathBuf,
+        storage::NotebookSnapshot,
+        String,
+        String,
+    ) {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/notebooks/minimal");
+        let style = json!({"strokeColor":"#182c39","strokeWidthPt":2,"fillColor":null,"opacity":1});
+        let reply = json!({"ops":[
+            {"op":"addShape","x":30,"y":30,
+             "geometry":{"kind":"line","start":{"x":0,"y":0},"end":{"x":30,"y":30}},
+             "style":style,"addonData":{"connectors":{"refs":[],"data":{}}}},
+            {"op":"addShape","x":100,"y":100,
+             "geometry":{"kind":"rectangle","widthPt":20,"heightPt":20,"cornerRadiusPt":0},
+             "style":style}
+        ]});
+        let before = storage::open_notebook(&root).unwrap();
+        let existing: HashSet<_> = before
+            .page
+            .objects
+            .iter()
+            .map(|object| object.fields().id.clone())
+            .collect();
+        let snapshot = apply_owned(&root, before, "connectors", None, reply)
+            .unwrap()
+            .unwrap();
+        let added = |owned: bool| {
+            snapshot
+                .page
+                .objects
+                .iter()
+                .map(PageObject::fields)
+                .find(|fields| {
+                    !existing.contains(&fields.id) && fields.addon_data.is_some() == owned
+                })
+                .unwrap()
+                .id
+                .clone()
+        };
+        let (own, foreign) = (added(true), added(false));
+        (root, snapshot, own, foreign)
+    }
+
+    #[test]
+    fn owned_updates_must_fit_the_page() {
+        let (root, snapshot, own, _) = owned_and_foreign();
+        let update = |fields: Value| {
+            let mut op = json!({"op":"updateObject","id":own});
+            op.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            apply_owned(
+                &root,
+                snapshot.clone(),
+                "connectors",
+                None,
+                json!({"ops":[op]}),
+            )
+        };
+        assert!(update(json!({"x":60})).is_ok());
+        assert_eq!(update(json!({"x":1e9})).unwrap_err(), "addon-does-not-fit");
+        assert_eq!(
+            update(json!({"scale":100})).unwrap_err(),
+            "addon-does-not-fit"
+        );
+    }
+
+    #[test]
+    fn owned_updates_cannot_reference_objects_outside_the_grant() {
+        let (root, snapshot, own, foreign) = owned_and_foreign();
+        let refs = |refs: Vec<&str>| {
+            apply_owned(
+                &root,
+                snapshot.clone(),
+                "connectors",
+                None,
+                json!({"ops":[{"op":"updateObject","id":own,
+                    "addonData":{"refs":refs,"data":{}}}]}),
+            )
+        };
+        assert!(refs(vec![]).is_ok());
+        assert_eq!(refs(vec![&foreign]).unwrap_err(), FORBIDDEN);
+    }
+
+    #[test]
+    fn addon_add_shape_preserves_caps_and_rejects_invalid_values_and_geometry() {
+        let root = tempfile::tempdir().unwrap();
+        let geometry: PageGeometry = serde_json::from_value(json!({
+            "widthPt": 595, "heightPt": 842
+        }))
+        .unwrap();
+        let mut reply = json!({ "batch": { "operations": [{
+            "op": "addShape", "x": 20, "y": 20,
+            "geometry": {"kind": "line", "start": {"x": 0, "y": 0}, "end": {"x": 30, "y": 0}},
+            "style": {"strokeColor": "#123456", "strokeWidthPt": 2, "fillColor": null,
+                "opacity": 1, "startCap": "bar", "endCap": "arrow"}
+        }] } });
+        let [preview] = prepare(root.path(), &geometry, reply.clone(), false, || false)
+            .unwrap()
+            .try_into()
+            .ok()
+            .unwrap();
+        let PageObject::Shape { style, .. } = &preview.items[0].object else {
+            panic!("expected a shape");
+        };
+        assert_eq!(
+            (style.start_cap, style.end_cap),
+            (goodtype_core::ShapeCap::Bar, goodtype_core::ShapeCap::Arrow)
+        );
+        let mut invalid = reply.clone();
+        invalid["batch"]["operations"][0]["style"]["endCap"] = "custom".into();
+        assert!(prepare(root.path(), &geometry, invalid, false, || false).is_err());
+        reply["batch"]["operations"][0]["geometry"] =
+            json!({"kind": "ellipse", "widthPt": 30, "heightPt": 20});
+        assert!(prepare(root.path(), &geometry, reply, false, || false).is_err());
+    }
 }

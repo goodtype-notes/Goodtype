@@ -12,6 +12,7 @@ const MAX_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum Permission {
+    HandoffFolder,
     PickedImportFile,
     DerivedImportArtwork,
     PublishImportBatch,
@@ -59,6 +60,25 @@ pub(super) enum Snap {
     None,
 }
 
+/// Execution selection is explicit; omitted entries preserve the native protocol.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Entry {
+    #[default]
+    Native,
+    Wasm,
+}
+fn native(entry: &Entry) -> bool {
+    *entry == Entry::Native
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Wasm {
+    pub module: String,
+    pub sha256: String,
+    pub abi: String,
+}
+
 /// Stroke-only path data on the host's 24-unit icon grid.
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +105,8 @@ impl Icon {
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Tool {
+    #[serde(default, skip_serializing_if = "native")]
+    pub entry: Entry,
     pub id: String,
     pub label: String,
     pub icon: Icon,
@@ -99,10 +121,26 @@ pub(super) struct Tool {
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub(super) struct PathEdit {
+    pub choice: String,
+    pub snap: Snap,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Command {
+    #[serde(default, skip_serializing_if = "native")]
+    pub entry: Entry,
     pub id: String,
     pub label: String,
     pub surface: Surface,
+    #[serde(
+        default,
+        rename = "pathEdit",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub path_edit: Option<PathEdit>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -161,11 +199,29 @@ pub(super) struct Strings {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Manifest {
+    #[serde(skip)]
+    pub handoff_folder: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub wasm: Option<Wasm>,
+    #[serde(default, skip_serializing_if = "native")]
+    pub reaction: Entry,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub preview: Option<Entry>,
     manifest_version: u32,
     id: String,
     version: String,
     api_version: String,
     target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     entrypoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +240,20 @@ pub(super) enum Error {
     Invalid,
     NeedsReinstall,
     Incompatible(String),
+    MissingFeatures(Vec<String>),
+}
+
+pub(super) fn supported_feature(feature: &str) -> bool {
+    [
+        "link-handoff-v0",
+        "handoff-followers-v0",
+        "end-caps",
+        "group-stretch",
+        "path-edit-v0",
+        "scoped-reads-v0",
+    ]
+    .contains(&feature)
+        || (feature == "wasm-v0" && cfg!(feature = "wasm-tier"))
 }
 
 pub(super) fn release_version(version: &str) -> bool {
@@ -194,6 +264,13 @@ pub(super) fn release_version(version: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// String table keys also accept camelCase (for example `openSource`).
+pub(crate) fn string_key(value: &str) -> bool {
+    value.len() <= 48
+        && value
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
 pub(crate) fn identifier(value: &str) -> bool {
     value.len() <= 48
         && value.split('-').all(|part| {
@@ -235,6 +312,7 @@ impl Addon {
             }
             Kind::Recognize { .. } => &[SelectedInk, AddPageObjects],
             Kind::Objects { permissions, .. } => permissions,
+            Kind::Content if self.approved_handoff_route().is_some() => &[HandoffFolder],
             Kind::Content => &[],
         }
     }
@@ -275,12 +353,21 @@ impl Addon {
             table
         };
         Manifest {
+            wasm: None,
+            reaction: Entry::Native,
+            preview: None,
             manifest_version: 1,
             id: self.id.into(),
             version: version.into(),
             api_version: API.into(),
             target: TARGET.into(),
+            requires: if self.id == catalog::CONNECTORS.id {
+                vec!["path-edit-v0".into()]
+            } else {
+                vec![]
+            },
             entrypoint: (!self.is_content()).then(|| self.executable()),
+            handoff_folder: None,
             contents: None,
             transport: if self.is_content() {
                 Transport::Content
@@ -292,6 +379,8 @@ impl Addon {
                 vec![]
             } else {
                 vec![Command {
+                    entry: Entry::Native,
+                    path_edit: None,
                     id: id.into(),
                     label: "run".into(),
                     surface,
@@ -302,6 +391,7 @@ impl Addon {
             tools: objects
                 .iter()
                 .map(|(id, kind)| Tool {
+                    entry: Entry::Native,
                     id: (*id).into(),
                     label: "run".into(),
                     stroke: false,
@@ -322,7 +412,62 @@ impl Addon {
     }
 }
 
+impl Wasm {
+    pub(super) fn valid(&self) -> bool {
+        self.abi == "goodtype-wasm-v0"
+            && self.module == "module.wasm"
+            && update::is_hash(&self.sha256, 64)
+            && !self.sha256.bytes().any(|b| b.is_ascii_uppercase())
+    }
+}
 impl Manifest {
+    fn valid_wasm(&self) -> bool {
+        let used = self.reaction == Entry::Wasm
+            || self.preview == Some(Entry::Wasm)
+            || self.commands.iter().any(|c| c.entry == Entry::Wasm)
+            || self.tools.iter().any(|t| t.entry == Entry::Wasm);
+        if let Some(wasm) = &self.wasm {
+            if !used
+                || !self.requires.iter().any(|f| f == "wasm-v0")
+                || !wasm.valid()
+                || !matches!(self.transport, Transport::StdioJsonrpc)
+                || self.permissions.iter().any(|p| {
+                    !matches!(
+                        p,
+                        Permission::OwnObjects
+                            | Permission::ReactToChanges
+                            | Permission::AddPageObjects
+                    )
+                })
+            {
+                return false;
+            }
+        } else if used {
+            return false;
+        }
+        self.target != WASM_TARGET
+            || (self.entrypoint.is_none()
+                && self.commands.iter().all(|c| c.entry == Entry::Wasm)
+                && self.tools.iter().all(|t| t.entry == Entry::Wasm)
+                && (!self.has(Permission::ReactToChanges) || self.reaction == Entry::Wasm))
+    }
+    pub(super) fn target_is_wasm(&self) -> bool {
+        self.target == WASM_TARGET
+    }
+    pub(super) fn wasm_entry(&self, method: &str, command: &str) -> bool {
+        match method {
+            "page/changed" => self.reaction == Entry::Wasm,
+            "tool/apply" => self
+                .tools
+                .iter()
+                .any(|t| t.id == command && t.entry == Entry::Wasm),
+            _ => self
+                .commands
+                .iter()
+                .any(|c| c.id == command && c.entry == Entry::Wasm),
+        }
+    }
+
     pub(super) fn selection_labels(&self) -> impl Iterator<Item = (&str, &str, &str)> {
         self.commands
             .iter()
@@ -345,6 +490,12 @@ impl Manifest {
                 .any(|command| command.id == id && command.surface == Surface::InkSelection)
     }
 
+    pub(super) fn path_edit(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|command| command.path_edit.is_some())
+    }
+
     pub(super) fn uses_session(&self) -> bool {
         self.transport == Transport::StdioJsonrpc
     }
@@ -354,7 +505,10 @@ impl Manifest {
     }
 
     pub(super) fn same_scope(&self, other: &Self) -> bool {
-        self.transport == other.transport
+        self.wasm == other.wasm
+            && self.reaction == other.reaction
+            && self.preview == other.preview
+            && self.transport == other.transport
             && self.permissions.len() == other.permissions.len()
             && self
                 .permissions
@@ -363,8 +517,11 @@ impl Manifest {
             && self
                 .tools
                 .iter()
-                .map(|tool| (&tool.id, tool.kind))
-                .eq(other.tools.iter().map(|tool| (&tool.id, tool.kind)))
+                .map(|tool| (&tool.id, tool.kind, tool.entry))
+                .eq(other
+                    .tools
+                    .iter()
+                    .map(|tool| (&tool.id, tool.kind, tool.entry)))
             && self
                 .commands
                 .iter()
@@ -373,6 +530,8 @@ impl Manifest {
                         &command.id,
                         command.surface,
                         command.format.as_ref().is_some_and(|f| f.assets),
+                        &command.path_edit,
+                        command.entry,
                     )
                 })
                 .eq(other.commands.iter().map(|command| {
@@ -380,6 +539,8 @@ impl Manifest {
                         &command.id,
                         command.surface,
                         command.format.as_ref().is_some_and(|f| f.assets),
+                        &command.path_edit,
+                        command.entry,
                     )
                 }))
     }
@@ -414,14 +575,21 @@ pub(super) fn parse(bytes: &[u8], addon: &Addon, version: &str) -> Result<Manife
         || !release_version(version)
         || (!manifest.uses_session() && !manifest.settings.is_empty())
         || !valid_fields(&manifest.settings, &manifest.strings.en, true)
-        || manifest.target != TARGET
-        || manifest.entrypoint != ceiling.entrypoint
+        || !(manifest.target == TARGET
+            || (manifest.target == WASM_TARGET && manifest.wasm.is_some()))
+        || (manifest.entrypoint != ceiling.entrypoint
+            && !(manifest.target == WASM_TARGET && manifest.entrypoint.is_none()))
+        || !manifest.valid_wasm()
         || manifest.transport != ceiling.transport
         || manifest.permissions.iter().any(|permission| {
             !ceiling.permissions.contains(permission) || !permissions.insert(permission)
         })
         || if addon.is_content() {
-            shape.get("entrypoint").is_some()
+            shape
+                .get("contents")
+                .and_then(|c| c.get("handoffs"))
+                .is_some_and(|v| v.as_array().is_none_or(|a| a.len() != 1))
+                || shape.get("entrypoint").is_some()
                 || !manifest.commands.is_empty()
                 || !manifest
                     .contents
@@ -432,6 +600,16 @@ pub(super) fn parse(bytes: &[u8], addon: &Addon, version: &str) -> Result<Manife
                 || manifest.commands.len() > 16
                 || (manifest.commands.is_empty() && manifest.tools.is_empty())
         }
+        || (addon.is_content()
+            && manifest.contents.as_ref().is_some_and(|c| {
+                let handoff = !c.handoffs.is_empty();
+                handoff != manifest.permissions.contains(&Permission::HandoffFolder)
+                    || (handoff && !manifest.requires.iter().any(|f| f == "link-handoff-v0"))
+                    || manifest
+                        .permissions
+                        .iter()
+                        .any(|p| *p != Permission::HandoffFolder)
+            }))
         || manifest.tools.len() > 8
         || (!manifest.tools.is_empty() && !permissions.contains(&Permission::OwnObjects))
         || manifest.tools.iter().any(|tool| {
@@ -453,6 +631,14 @@ pub(super) fn parse(bytes: &[u8], addon: &Addon, version: &str) -> Result<Manife
                 || !manifest.strings.en.contains_key(&command.label)
                 || !identifier(&command.id)
                 || !addon.allows_command(command)
+                || command.path_edit.as_ref().is_some_and(|edit| {
+                    !addon.allows_path_edit(&command.id)
+                        || command.surface != Surface::OwnObject
+                        || edit.snap != Snap::Ports
+                        || !manifest.settings.iter().any(
+                            |field| matches!(field, Field::Choice { id, .. } if id == &edit.choice),
+                        )
+                })
                 || match command.surface {
                     Surface::LibraryImport => command.form.is_some() || command.format.is_some(),
                     Surface::InkSelection => {
@@ -490,13 +676,24 @@ pub(super) fn parse(bytes: &[u8], addon: &Addon, version: &str) -> Result<Manife
             .into_iter()
             .flatten()
             .any(|(key, text)| {
-                !identifier(key)
+                !string_key(key)
                     || !(1..=256).contains(&text.chars().count())
                     || text.contains(['<', '>'])
                     || text.contains("{{")
                     || text.contains("}}")
                     || text.chars().any(char::is_control)
             })
+    {
+        return Err(Error::Invalid);
+    }
+    if manifest.requires.len() > 16
+        || manifest.requires.iter().any(|feature| !identifier(feature))
+        || manifest
+            .requires
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != manifest.requires.len()
     {
         return Err(Error::Invalid);
     }
@@ -514,6 +711,23 @@ pub(super) fn parse(bytes: &[u8], addon: &Addon, version: &str) -> Result<Manife
                 .map_or_else(String::new, |_| manifest.api_version.clone()),
         ));
     }
+    let mut missing: Vec<String> = manifest
+        .requires
+        .iter()
+        .filter(|feature| !supported_feature(feature))
+        .cloned()
+        .collect();
+    if addon.id == catalog::CONNECTORS.id
+        && !manifest
+            .requires
+            .iter()
+            .any(|feature| feature == "path-edit-v0")
+    {
+        missing.push("path-edit-v0".into());
+    }
+    if !missing.is_empty() {
+        return Err(Error::MissingFeatures(missing));
+    }
     Ok(manifest)
 }
 
@@ -528,7 +742,17 @@ pub(super) fn load(
     match fs::symlink_metadata(&file) {
         Ok(_) => {
             let bytes = read_bounded(&file, MAX_BYTES).map_err(|_| Error::Invalid)?;
-            parse(&bytes, addon, version)
+            let mut declaration = parse(&bytes, addon, version)?;
+            if let Some(contents) = &declaration.contents {
+                declaration.handoff_folder =
+                    super::handoffs::load(addon, path, &declaration.strings, &contents.handoffs)
+                        .map_err(|_| Error::Invalid)?
+                        .map(|s| s.declaration.folder);
+            }
+            if declaration.target != inventory.target {
+                return Err(Error::Invalid);
+            }
+            Ok(declaration)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if !addon.is_legacy_release(version, inventory, release)
@@ -546,6 +770,116 @@ pub(super) fn load(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn handoff_pack_manifest_fixture_roundtrip_and_permission_contract() {
+        let bytes = include_bytes!(
+            "../../../../../fixtures/addon-handoff/opal-handoff/goodtype-addon.json"
+        );
+        let value: Value = serde_json::from_slice(bytes).unwrap();
+        let addon = CATALOG
+            .iter()
+            .find(|a| a.id == value["id"].as_str().unwrap())
+            .unwrap();
+        let parsed = parse(bytes, addon, "0.1.0").unwrap();
+        let round = serde_json::to_vec(&parsed).unwrap();
+        assert!(parse(&round, addon, "0.1.0").is_ok());
+        for key in ["permissions", "requires"] {
+            let mut invalid = value.clone();
+            invalid[key] = json!([]);
+            assert!(parse(&serde_json::to_vec(&invalid).unwrap(), addon, "0.1.0").is_err());
+        }
+        let mut invalid = value.clone();
+        invalid["contents"]["handoffs"] = json!(["../escape.json"]);
+        assert!(parse(&serde_json::to_vec(&invalid).unwrap(), addon, "0.1.0").is_err());
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../../../formats/addon-manifest-v1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["properties"]["contents"]["properties"]["handoffs"]["maxItems"],
+            1
+        );
+        assert!(
+            schema["properties"]["permissions"]["items"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("handoff-folder"))
+        );
+    }
+    #[test]
+    fn wasm_manifest_requires_a_valid_profile_and_explicit_gate() {
+        let addon = &catalog::CONNECTORS;
+        let mut value = serde_json::to_value(addon.declaration("1.2.3")).unwrap();
+        value["requires"] = json!(["wasm-v0", "path-edit-v0"]);
+        value["target"] = json!(WASM_TARGET);
+        value.as_object_mut().unwrap().remove("entrypoint");
+        value["wasm"] =
+            json!({"module":"module.wasm","sha256":"a".repeat(64),"abi":"goodtype-wasm-v0"});
+        value["reaction"] = json!("wasm");
+        value["preview"] = json!("wasm");
+        for tool in value["tools"].as_array_mut().unwrap() {
+            tool["entry"] = json!("wasm");
+        }
+        let parse_value = |v: &Value| parse(&serde_json::to_vec(v).unwrap(), addon, "1.2.3");
+        assert_eq!(parse_value(&value).is_ok(), cfg!(feature = "wasm-tier"));
+        if !cfg!(feature = "wasm-tier") {
+            assert!(
+                matches!(parse_value(&value), Err(Error::MissingFeatures(features)) if features == ["wasm-v0"])
+            );
+        }
+        for (key, bad) in [
+            ("module", json!("../module.wasm")),
+            ("sha256", json!("bad")),
+            ("abi", json!("other")),
+        ] {
+            let mut broken = value.clone();
+            broken["wasm"][key] = bad;
+            assert!(matches!(parse_value(&broken), Err(Error::Invalid)));
+        }
+        let mut missing = value.clone();
+        missing["requires"] = json!([]);
+        assert!(matches!(parse_value(&missing), Err(Error::Invalid)));
+        value["tools"][0]["entry"] = json!("native");
+        assert!(matches!(parse_value(&value), Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn shared_requirement_fixtures_use_real_loader() {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../../fixtures/addon-requires/manifests.json"
+        ))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let inventory = PackageManifest {
+            version: "1.2.3".into(),
+            target: TARGET.into(),
+            decoder_commit: String::new(),
+            protocol_version: 1,
+            notebook_schema_version: 0,
+            files: vec![],
+        };
+        for fixture in fixtures.as_array().unwrap() {
+            let value = &fixture["manifest"];
+            let addon = CATALOG
+                .iter()
+                .find(|addon| addon.id == value["id"].as_str().unwrap())
+                .unwrap();
+            fs::write(home.path().join(FILE), serde_json::to_vec(value).unwrap()).unwrap();
+            let outcome = match load(addon, home.path(), "1.2.3", &inventory, None) {
+                Ok(_) => "accepted".into(),
+                Err(Error::Invalid) => "invalid".into(),
+                Err(Error::MissingFeatures(features)) => format!("missing:{}", features.join(",")),
+                Err(other) => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(
+                outcome,
+                fixture["expected"].as_str().unwrap(),
+                "{}",
+                fixture["name"]
+            );
+        }
+    }
 
     #[test]
     fn documented_example_and_catalog_fixtures_round_trip() {
@@ -668,6 +1002,7 @@ mod tests {
             assert!(load(addon, home.path(), pin.version, &inventory, Some(&pin)).is_ok());
             assert!(load(addon, home.path(), pin.version, &inventory, None).is_err());
             let wrong_archive = PinnedRelease {
+                wasm: None,
                 sha256: "different",
                 ..pin
             };

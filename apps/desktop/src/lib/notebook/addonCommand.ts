@@ -1,3 +1,4 @@
+import { errorReason } from "../ipc/errors";
 import type { MessageKey } from "../i18n";
 
 const PROBLEMS = {
@@ -19,7 +20,8 @@ const PROBLEMS = {
 } as const satisfies Record<string, MessageKey>;
 
 /** Map a closed Rust code inside an error's details to a localized status; never show raw text. */
-export function addonProblem(details: string): MessageKey {
+export function addonProblem(error: unknown): MessageKey {
+  const details = errorReason(error);
   if (/stale|revision_conflict|changed since/i.test(details)) return "addonCommand.problem.stale";
   const code = Object.keys(PROBLEMS).find((key) => details.includes(key)) as keyof typeof PROBLEMS | undefined;
   return code ? PROBLEMS[code] : "addonCommand.problem.failed";

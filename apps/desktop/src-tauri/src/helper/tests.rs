@@ -46,6 +46,30 @@ async fn rmcp_client_enforces_approval_grants_context_diagnostics_limits_and_dis
             .unwrap();
         serde_json::to_value(result).unwrap()
     }
+    // Before sharing any notebook content, a client can discover every tool and inspect just one schema.
+    let index = call(&client, "get_tools", json!({})).await;
+    let index: Value = serde_json::from_str(index["content"][0]["text"].as_str().unwrap()).unwrap();
+    let entries = index["tools"].as_array().unwrap();
+    let advertised = client.list_all_tools().await.unwrap();
+    assert_eq!(entries.len(), advertised.len());
+    for tool in &advertised {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["name"] == tool.name.as_ref())
+            .unwrap();
+        assert_eq!(entry.as_object().unwrap().len(), 2);
+        assert_eq!(
+            entry["hint"].as_str().unwrap().split_whitespace().count(),
+            1
+        );
+        let info = call(&client, "get_tool_info", json!({"name":tool.name})).await;
+        let info: Value =
+            serde_json::from_str(info["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info, json!(tool));
+    }
+    for args in [json!({}), json!({"name":"missing_tool"})] {
+        assert_eq!(call(&client, "get_tool_info", args).await["isError"], true);
+    }
     assert_ne!(call(&client, "status", json!({})).await["isError"], true);
     let waiting = call(&client, "get_context", json!({})).await;
     assert_eq!(waiting["isError"], true);
@@ -544,6 +568,7 @@ mod request_grants {
         }
         fn intent(&self, pages: &[usize]) -> RequestContextIntent {
             RequestContextIntent {
+                mode: Default::default(),
                 share_page_names: false,
                 cells: None,
                 destination: RequestDestination {
@@ -1204,6 +1229,76 @@ mod request_grants {
         }
 
         #[tokio::test]
+        async fn review_keeps_active_page_and_applies_only_selected_targets() {
+            let f = Fixture::new(3);
+            f.install(&[1, 2]);
+            let mut items = Vec::new();
+            for i in [1, 2] {
+                let read = f
+                    .call("read_page", json!({"page":f.pages[i]}))
+                    .await
+                    .unwrap();
+                let content: Value =
+                    serde_json::from_str(read[0]["text"].as_str().unwrap()).unwrap();
+                items.push(json!({"tool":"propose_page_text_edit","arguments":
+                    f.page_text_args(i, &content["sourceBase"], "Selected review")}));
+            }
+            let before = f.page_text_bytes(1);
+            let result = f
+                .call(
+                    "propose_batch",
+                    json!({"summary":"Selected edits","items":items}),
+                )
+                .await
+                .unwrap();
+            let review: Value = serde_json::from_str(result[0]["text"].as_str().unwrap()).unwrap();
+            let id = review["id"].as_str().unwrap();
+            let parent = f.stored(id);
+            let batch = parent.batch.as_ref().unwrap();
+            let mut store = crate::notebook::HistoryStore::default();
+            let receipt = proposals::apply_batch(
+                &f.bridge.helper,
+                None,
+                &f.root,
+                &mut store,
+                &f.pages[0],
+                proposals::ProposalInsert {
+                    proposal_id: id.into(),
+                    proposal_version: parent.version,
+                },
+                vec![batch.items[1].id.clone()],
+            )
+            .unwrap();
+            assert_eq!(receipt.snapshot.page.id, f.pages[0]);
+            let current_text = |i: usize| {
+                let snapshot = storage::open_page(&f.root, &f.pages[i]).unwrap();
+                let path = snapshot
+                    .page
+                    .objects
+                    .iter()
+                    .find(|o| o.fields().id == format!("page-text-{i}"))
+                    .unwrap()
+                    .searchable_source()
+                    .unwrap();
+                snapshot
+                    .blocks
+                    .iter()
+                    .find(|b| b.path == path)
+                    .unwrap()
+                    .bytes
+                    .clone()
+            };
+            assert_eq!(current_text(1), before);
+            assert!(
+                String::from_utf8(current_text(2))
+                    .unwrap()
+                    .contains("Selected review")
+            );
+            crate::notebook::restore_structure_result(&mut store, &f.root, TIME, true).unwrap();
+            assert_eq!(current_text(2), f.page_text_bytes(2));
+        }
+
+        #[tokio::test]
         async fn authority_is_explicit_destination_page_text_only() {
             let f = Fixture::new(3);
             // No request at all.
@@ -1215,17 +1310,41 @@ mod request_grants {
                 .await
                 .unwrap_err();
             assert!(error.contains("not shared"), "{error}");
-            // Attached as context, but the destination is another page.
-            let base = {
-                let id = f.install(&[1]);
-                let s = f.bridge.helper.inner.lock().unwrap();
-                proposals::base_to_wire(&s.requests[&id].pages[&f.pages[1]].base)
-            };
-            let error = f
-                .call("propose_page_text_edit", f.page_text_args(1, &base, "B"))
+            // The chat starts on A. Read B, then review and apply an edit on C.
+            f.install(&[1, 2]);
+            f.call("read_page", json!({"page":f.pages[1]}))
                 .await
-                .unwrap_err();
-            assert!(error.contains("destination"), "{error}");
+                .unwrap();
+            let response = f
+                .call("read_page", json!({"page":f.pages[2]}))
+                .await
+                .unwrap();
+            let read: Value = serde_json::from_str(response[0]["text"].as_str().unwrap()).unwrap();
+            let original = f.page_text_bytes(2);
+            let origin = storage::open_page(&f.root, &f.pages[0]).unwrap().blocks;
+            let review = f
+                .call(
+                    "propose_page_text_edit",
+                    f.page_text_args(2, &read["sourceBase"], "Reviewed C"),
+                )
+                .await
+                .unwrap();
+            let review: Value = serde_json::from_str(review[0]["text"].as_str().unwrap()).unwrap();
+            let proposal = f.stored(review["id"].as_str().unwrap());
+            assert_eq!(proposal.page_id, f.pages[2]);
+            assert_eq!(f.page_text_bytes(2), original);
+            f.apply_page_text(2, &proposal, &mut history(&f, 2))
+                .unwrap();
+            assert!(
+                String::from_utf8(f.page_text_bytes(2))
+                    .unwrap()
+                    .contains("Reviewed C")
+            );
+            assert_eq!(
+                storage::open_page(&f.root, &f.pages[0]).unwrap().blocks[0].bytes,
+                origin[0].bytes
+            );
+            let f = Fixture::new(3);
             // Destination without being attached: a selection alone is not page authority.
             let mut intent = f.intent(&[2]);
             intent.destination.page_id = f.pages[1].clone();
@@ -1654,7 +1773,12 @@ mod request_grants {
                 .join("styles")
                 .join(&p.preset.as_ref().unwrap().filename);
             std::fs::write(&target, "ORIGINAL_COLLISION").unwrap();
-            assert!(f.preset_install(&p).is_err());
+            let installed = f.preset_install(&p).unwrap();
+            assert!(installed.wrote);
+            assert_ne!(
+                installed.path,
+                format!("styles/{}", p.preset.as_ref().unwrap().filename)
+            );
             assert_eq!(
                 std::fs::read_to_string(&target).unwrap(),
                 "ORIGINAL_COLLISION"
@@ -1790,6 +1914,57 @@ mod request_grants {
         );
     }
     #[tokio::test]
+    async fn ask_mode_refuses_propose_preset_after_a_preview() {
+        let f = Fixture::new(1);
+        f.install(&[0]);
+        let source = "#set text(size: 12pt)";
+        let preview = f
+            .call("preset_preview", json!({"source":source}))
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_str(preview[0]["text"].as_str().unwrap()).unwrap();
+        let ask = |f: &Fixture| {
+            let mut s = f.bridge.helper.inner.lock().unwrap();
+            let request = s.sessions.get_mut("app").unwrap().request.as_mut().unwrap();
+            Arc::make_mut(request).mode = types::RequestMode::Ask;
+        };
+        ask(&f);
+        let args = json!({"source":source,"name":"Notes","candidateHash":preview["candidateHash"]});
+        let refused = f.call("propose_preset", args).await.unwrap_err();
+        assert!(refused.contains("Ask mode"), "{refused}");
+        assert!(
+            f.bridge.helper.inner.lock().unwrap().sessions["app"]
+                .proposals
+                .is_empty()
+        );
+        // Previews only read, so Ask mode keeps them.
+        assert!(
+            f.call("preset_preview", json!({"source":source}))
+                .await
+                .is_ok()
+        );
+    }
+    #[tokio::test]
+    async fn second_preset_installs_under_a_free_name_without_a_presets_grant() {
+        let f = Fixture::new(1);
+        f.install(&[0]);
+        let first = f.preset_proposal("#set text(size: 12pt)").await;
+        let second = f.preset_proposal("#set text(size: 13pt)").await;
+        let a = f.preset_install(&first).unwrap();
+        let b = f.preset_install(&second).unwrap();
+        assert!(a.wrote && b.wrote);
+        assert_ne!(a.path, b.path);
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(&a.path)).unwrap(),
+            "#set text(size: 12pt)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(&b.path)).unwrap(),
+            "#set text(size: 13pt)"
+        );
+        assert_eq!(f.preset_install(&second).unwrap().path, b.path);
+    }
+    #[tokio::test]
     async fn preset_install_refuses_wrong_hash_version_owner_and_changed_dependencies() {
         let f = Fixture::new(1);
         f.install(&[0]);
@@ -1834,15 +2009,17 @@ mod request_grants {
             };
             std::fs::write(&target, bytes).unwrap();
             let result = f.preset_install(&p);
+            let result = result.unwrap();
             if exact {
-                let result = result.unwrap();
                 assert!(!result.wrote);
                 assert_eq!(result.status, "already_installed");
             } else {
-                assert!(result.is_err());
+                // The unrelated file is kept; the preset goes to the next free name.
+                assert!(result.wrote);
+                assert_ne!(result.path, format!("styles/{}", preset.filename));
                 assert_eq!(
-                    f.bridge.helper.inner.lock().unwrap().sessions["app"].proposals[&p.id].status,
-                    "pending"
+                    std::fs::read_to_string(f.root.join(&result.path)).unwrap(),
+                    preset.source
                 );
             }
             assert_eq!(std::fs::read_to_string(target).unwrap(), bytes);
@@ -2020,12 +2197,36 @@ mod request_grants {
     fn request_capture_deduplicates_caps_refuses_missing_and_foreign_and_shares_python_cells() {
         let f = Fixture::new(10);
         assert_eq!(f.capture(f.intent(&[1, 1, 1])).unwrap().pages.len(), 1);
+        // The user's limit (AI settings) is checked before capture; capture keeps the hard ceiling.
+        let ids = |n: usize| (0..n).map(|i| format!("p{i}")).collect::<Vec<_>>();
+        let refused = super::snapshot::check_page_limit(&ids(9), 8).unwrap_err();
         assert_eq!(
-            f.capture(f.intent(&(0..9).collect::<Vec<_>>()))
-                .err()
+            (refused.code.as_str(), refused.params["count"].as_str()),
+            ("attachment_limit", "8")
+        );
+        assert!(super::snapshot::check_page_limit(&[ids(8), ids(8)].concat(), 8).is_ok());
+        assert!(super::snapshot::check_page_limit(&ids(MAX_PAGE_LIMIT), MAX_PAGE_LIMIT).is_ok());
+        assert!(
+            super::snapshot::check_page_limit(&ids(MAX_PAGE_LIMIT + 1), MAX_PAGE_LIMIT).is_err()
+        );
+        let limit = |page_limit| {
+            HelperSettings {
+                page_limit,
+                ..Default::default()
+            }
+            .page_limit()
+        };
+        assert_eq!(
+            (limit(0), limit(8), limit(100), limit(255)),
+            (1, 8, 100, 100)
+        );
+        assert_eq!(HelperSettings::default().page_limit(), 8);
+        assert_eq!(
+            f.capture(f.intent(&(0..10).collect::<Vec<_>>()))
                 .unwrap()
-                .code,
-            "attachment_limit"
+                .pages
+                .len(),
+            10
         );
         assert_eq!(
             f.capture(f.intent(&(0..8).collect::<Vec<_>>()))
@@ -2149,6 +2350,21 @@ mod request_grants {
             .to_string();
         assert!(search.contains("SOURCE_2"));
         assert!(!search.contains("SOURCE_1"));
+        assert!(search.contains("elsewhere") && search.contains(&f.pages[1]));
+        f.bridge
+            .helper
+            .inner
+            .lock()
+            .unwrap()
+            .settings
+            .permissions
+            .search = crate::helper::types::Permission::Never;
+        let off = f
+            .call("search", json!({"query":"SOURCE"}))
+            .await
+            .unwrap()
+            .to_string();
+        assert!(off.contains("SOURCE_2") && !off.contains("elsewhere"));
         assert!(f.call("render", json!({"page":f.pages[1]})).await.is_err());
         assert!(
             f.call(
@@ -2998,6 +3214,45 @@ mod request_grants {
     }
 
     #[tokio::test]
+    async fn search_lists_selection_only_destination_page_elsewhere() {
+        let f = Fixture::new(1);
+        let mut intent = f.intent(&[]);
+        intent.selection = Some(SharePayload {
+            root: intent.destination.root.clone(),
+            page_id: f.pages[0].clone(),
+            object_ids: vec!["image-001".into()],
+            stroke_ids: vec![],
+            crop_pt: Rect {
+                x: 60.,
+                y: 170.,
+                width: 150.,
+                height: 100.,
+            },
+            session_ids: None,
+        });
+        let mut captured = f.capture(intent).unwrap();
+        captured.conversation_id = "conversation".into();
+        f.bridge
+            .helper
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut("app")
+            .unwrap()
+            .install_request(captured);
+        let search = f.call("search", json!({"query":"F = m a"})).await.unwrap();
+        let text: Value = serde_json::from_str(search[0]["text"].as_str().unwrap()).unwrap();
+        // The equation lies outside the selection: no text, but the page is reported by number.
+        assert_eq!(text["results"], json!([]), "{text}");
+        assert_eq!(
+            text["elsewhere"],
+            json!([{"page":1,"id":f.pages[0],"matches":1,"in":["block"]}]),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn untrusted_tools_cannot_write_or_supply_their_own_limits_or_inherit_once_scope() {
         let f = Fixture::new(3);
         f.install(&[2]);
@@ -3139,4 +3394,136 @@ mod request_grants {
                 .is_empty()
         );
     }
+}
+#[test]
+fn job_controls_remain_available_after_work_budget_is_exhausted() {
+    let mut session = bridge::new_session("job-test".into());
+    session.info.approved = true;
+    session.calls = usize::MAX;
+    session.compiles = usize::MAX;
+    for tool in ["job_status", "job_result", "job_cancel"] {
+        assert!(session.admit(Usage::Low, tool).is_ok());
+    }
+    assert!(session.admit(Usage::Low, "job_start").is_err());
+    session.info.approved = false;
+    assert!(session.admit(Usage::Low, "job_result").is_err());
+}
+
+#[tokio::test]
+async fn bounded_batch_rejects_bad_input_and_returns_individual_denials() {
+    let helper = Helper::default();
+    let mut session = bridge::new_session("batch-test".into());
+    session.info.approved = true;
+    helper.inner.lock().unwrap().settings.enabled = true;
+    helper
+        .inner
+        .lock()
+        .unwrap()
+        .sessions
+        .insert("batch-test".into(), session);
+    let bridge = bridge::Bridge {
+        helper,
+        app: None,
+        id: "batch-test".into(),
+        roots: Default::default(),
+        histories: Default::default(),
+    };
+    for pages in [
+        json!([]),
+        json!([0]),
+        json!([true]),
+        json!([1, 2, 3, 4, 5, 6, 7, 8, 9]),
+    ] {
+        assert!(
+            bridge
+                .run(
+                    "read_pages",
+                    json!({"pages":pages}),
+                    &mut HandedOver::default(),
+                    &mut String::new()
+                )
+                .await
+                .is_err()
+        );
+    }
+    let result = bridge
+        .run(
+            "read_pages",
+            json!({"pages":[1,2]}),
+            &mut HandedOver::default(),
+            &mut String::new(),
+        )
+        .await
+        .unwrap();
+    let wire = serde_json::to_value(result).unwrap();
+    let body: Value = serde_json::from_str(wire[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    assert!(body["items"][0]["error"].is_string());
+    assert!(body["items"][1]["error"].is_string());
+}
+#[tokio::test]
+async fn jobs_keep_finished_item_errors_and_reject_revoked_results() {
+    let helper = Helper::default();
+    let mut session = bridge::new_session("jobs-test".into());
+    session.info.approved = true;
+    {
+        let mut inner = helper.inner.lock().unwrap();
+        inner.settings.enabled = true;
+        inner.sessions.insert("jobs-test".into(), session);
+    }
+    let bridge = bridge::Bridge {
+        helper: helper.clone(),
+        app: None,
+        id: "jobs-test".into(),
+        roots: Default::default(),
+        histories: Default::default(),
+    };
+    async fn call(bridge: &bridge::Bridge, tool: &str, args: Value) -> Value {
+        let content = bridge
+            .run(tool, args, &mut HandedOver::default(), &mut String::new())
+            .await
+            .unwrap();
+        let wire = serde_json::to_value(content).unwrap();
+        serde_json::from_str(wire[0]["text"].as_str().unwrap()).unwrap()
+    }
+    let start = call(&bridge,"job_start",json!({"items":[{"tool":"render","arguments":{"page":1}},{"tool":"render","arguments":{"page":2}}]})).await;
+    let id = start["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = call(&bridge, "job_status", json!({"id":id})).await;
+            if status["completed"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&bridge, "job_cancel", json!({"id":id})).await["completed"],
+        2
+    );
+    let result = call(&bridge, "job_result", json!({"id":id})).await;
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    assert!(result["items"][0]["error"].is_string());
+    let start = call(
+        &bridge,
+        "job_start",
+        json!({"items":[{"tool":"render","arguments":{"page":1}}]}),
+    )
+    .await;
+    helper.inner.lock().unwrap().generation += 1;
+    assert!(
+        bridge
+            .run(
+                "job_result",
+                json!({"id":start["id"]}),
+                &mut HandedOver::default(),
+                &mut String::new()
+            )
+            .await
+            .unwrap_err()
+            .contains("revoked")
+    );
 }

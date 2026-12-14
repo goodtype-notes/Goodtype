@@ -13,6 +13,8 @@ pub(super) struct Policy {
     #[serde(default = "auto_check_default")]
     auto_check: bool,
     pub(super) addons: BTreeMap<String, Preference>,
+    #[serde(default)]
+    pub(super) handoffs: BTreeMap<String, crate::handoff::DeviceState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     fields: BTreeMap<String, super::contributions::Values>,
     // A persisted record of consent for the current attempt. Never reused on retry or restart.
@@ -30,6 +32,7 @@ impl Default for Policy {
             allow_direct_apply: false,
             auto_check: auto_check_default(),
             addons: BTreeMap::new(),
+            handoffs: BTreeMap::new(),
             fields: BTreeMap::new(),
             pending_install_approvals: BTreeMap::new(),
         }
@@ -99,8 +102,13 @@ fn patch_file(path: &Path, update: impl FnOnce(&mut Policy)) -> Result<(), Strin
     write_policy(path, &policy)
 }
 
-fn patch(app: &tauri::AppHandle, update: impl FnOnce(&mut Policy)) -> Result<(), String> {
-    patch_file(&crate::settings::config_file(app, CONFIG)?, update)
+pub(super) fn patch(
+    app: &tauri::AppHandle,
+    update: impl FnOnce(&mut Policy),
+) -> Result<(), String> {
+    patch_file(&crate::settings::config_file(app, CONFIG)?, update)?;
+    crate::handoff::refresh(app);
+    Ok(())
 }
 
 pub(super) fn policy(app: &tauri::AppHandle) -> Result<Policy, String> {
@@ -112,6 +120,9 @@ pub(super) fn manifest_problem(error: Error) -> String {
     match error {
         Error::NeedsReinstall => "addon needs reinstall".into(),
         Error::Invalid => "invalid addon manifest or package".into(),
+        Error::MissingFeatures(features) => {
+            format!("missing-addon-features:{}", features.join(", "))
+        }
         Error::Incompatible(_) => "incompatible addon API".into(),
     }
 }
@@ -130,7 +141,7 @@ pub(super) fn installed(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or(Error::NeedsReinstall)?;
-    if provenance.sideloaded && !cfg!(debug_assertions) {
+    if !local_allowed(provenance.sideloaded, crate::settings::developer_mode()) {
         return Err(Error::NeedsReinstall);
     }
     if !update::is_hash(&provenance.archive_sha256, 64)
@@ -165,6 +176,12 @@ pub(super) fn installed(
     }
     check_contract(addon, &inventory, None, legacy_pin.as_ref()).map_err(|_| Error::Invalid)?;
     let declaration = manifest::load(addon, path, version, &inventory, legacy_pin.as_ref())?;
+    if provenance.sideloaded && declaration.contents.is_none() && !declaration.uses_session() {
+        return Err(Error::Invalid);
+    }
+    if verify && declaration.wasm.is_some() {
+        super::wasm::module_bytes(path, &declaration).map_err(|_| Error::Invalid)?;
+    }
     if verify && let Some(contents) = &declaration.contents {
         content::load(addon, path, &declaration.strings, contents).map_err(|_| Error::Invalid)?;
     }
@@ -214,30 +231,61 @@ pub(crate) fn startup(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn discard_staging(dir: &InstallDir) -> Result<(), String> {
+/// Sweeps what an interrupted install or removal leaves: `staging-*`, `retired-*`,
+/// `download-*.part` and the sibling `<dir>.removed-*`. A same-version reinstall killed between
+/// its two renames leaves `active.json` naming a missing folder while the complete old copy sits
+/// in `retired-*`; the newest such copy is moved back. Startup verifies it like any install.
+pub(super) fn discard_staging(dir: &InstallDir) -> Result<(), String> {
+    fn leftover(name: &std::ffi::OsStr, prefix: &str, suffix: &str) -> Option<u128> {
+        let (pid, nonce) = name
+            .to_str()?
+            .strip_prefix(prefix)?
+            .strip_suffix(suffix)?
+            .split_once('-')?;
+        u32::from_str_radix(pid, 16).ok()?;
+        u128::from_str_radix(nonce, 16).ok()
+    }
+    let inside = |entry: &fs::DirEntry, parent: &Path, directory: bool| {
+        fs::symlink_metadata(entry.path())
+            .is_ok_and(|metadata| metadata.is_dir() == directory && !is_package_link(&metadata))
+            && fs::canonicalize(entry.path()).is_ok_and(|path| path.parent() == Some(parent))
+    };
     let root = fs::canonicalize(&dir.0).map_err(|error| error.to_string())?;
+    let mut retired = Vec::new();
     for entry in fs::read_dir(&root)
         .map_err(|error| error.to_string())?
         .flatten()
     {
         let name = entry.file_name();
-        let Some((pid, nonce)) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("staging-"))
-            .and_then(|suffix| suffix.split_once('-'))
-        else {
-            continue;
-        };
-        if u32::from_str_radix(pid, 16).is_err() || u128::from_str_radix(nonce, 16).is_err() {
-            continue;
-        }
-        if let Ok(metadata) = fs::symlink_metadata(entry.path())
-            && metadata.is_dir()
-            && !is_package_link(&metadata)
-            && let Ok(path) = fs::canonicalize(entry.path())
-            && path.parent() == Some(root.as_path())
+        if leftover(&name, "staging-", "").is_some() && inside(&entry, &root, true) {
+            fs::remove_dir_all(entry.path()).map_err(|error| error.to_string())?;
+        } else if let Some(nonce) = leftover(&name, "retired-", "")
+            && inside(&entry, &root, true)
         {
-            fs::remove_dir_all(path).map_err(|error| error.to_string())?;
+            retired.push((nonce, entry.path()));
+        } else if leftover(&name, "download-", ".part").is_some() && inside(&entry, &root, false) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    retired.sort();
+    if let Some(pointer) = dir.pointer()
+        && let Ok(target) = dir.version_dir(&pointer.version)
+        && fs::symlink_metadata(&target).is_err()
+        && let Some((_, newest)) = retired.last()
+        && fs::create_dir_all(dir.versions()).is_ok()
+        && fs::rename(newest, &target).is_ok()
+    {
+        retired.pop();
+    }
+    for (_, path) in retired {
+        let _ = fs::remove_dir_all(path);
+    }
+    if let (Some(parent), Some(own)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) {
+        let prefix = format!("{own}.removed-");
+        for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+            if leftover(&entry.file_name(), &prefix, "").is_some() && inside(&entry, parent, true) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
     Ok(())
@@ -349,10 +397,22 @@ pub(super) fn install(
         },
         |candidate| {
             phase.set(InstallProblem::Policy);
-            if requires_approval(approved, candidate, previous_declaration.as_ref(), recorded) {
+            if release.url.is_empty() && !crate::settings::developer_mode() {
+                return Err("developer-mode-required".into());
+            }
+            if release.url.is_empty()
+                || (candidate.handoff_folder.is_some()
+                    && candidate.handoff_folder.as_ref()
+                        != previous_declaration
+                            .as_ref()
+                            .and_then(|m| m.handoff_folder.as_ref()))
+                || requires_approval(approved, candidate, previous_declaration.as_ref(), recorded)
+            {
                 await_approval(
                     job,
                     Approval {
+                        unsigned: release.url.is_empty(),
+                        handoff_folder: candidate.handoff_folder.clone(),
                         token: unique_suffix(),
                         version: release.version.into(),
                         permissions: candidate.permissions.clone(),
@@ -360,6 +420,9 @@ pub(super) fn install(
                 )?;
             } else if job.cancel.load(Ordering::SeqCst) {
                 return Err(CANCELLED.into());
+            }
+            if release.url.is_empty() && !crate::settings::developer_mode() {
+                return Err("developer-mode-required".into());
             }
             shutdown(app, dir.1);
             Ok(())
@@ -375,11 +438,19 @@ pub(super) fn install(
                 (previous.is_some(), previous_declaration.as_ref()),
                 release.version,
                 candidate,
-                approved.is_some(),
+                approved.is_some() || release.url.is_empty(),
             )
         },
     );
-    *problem = phase.get();
+    *problem = if result
+        .as_ref()
+        .err()
+        .is_some_and(|message| message.starts_with("missing-addon-features:"))
+    {
+        InstallProblem::MissingFeatures
+    } else {
+        phase.get()
+    };
     result
 }
 
@@ -391,6 +462,7 @@ pub(super) fn activate(
     candidate: &Manifest,
     enable_after_install: bool,
 ) -> Result<(), String> {
+    let route_conflict = handoffs::conflicts(app, dir.1.id);
     let _lock = POLICY.lock().unwrap();
     let path = crate::settings::config_file(app, CONFIG)?;
     let mut policy = read_policy(&path)?;
@@ -398,13 +470,22 @@ pub(super) fn activate(
         content::retain_packages(app, &dir.version_dir(version)?, contents)?;
     }
     let prior = policy.addons.get(dir.1.id).copied();
-    let next = install_preference(
+    let mut next = install_preference(
         prior,
         previous.0,
         previous.1,
         candidate,
         enable_after_install,
     );
+    if candidate.handoff_folder.is_some()
+        && !enable_after_install
+        && candidate.handoff_folder.as_ref() != previous.1.and_then(|m| m.handoff_folder.as_ref())
+    {
+        next.enabled = false;
+    }
+    if route_conflict {
+        next.enabled = false;
+    }
     let pending = policy.pending_install_approvals.remove(dir.1.id);
     let prior_fields = policy.fields.get(dir.1.id).cloned();
     let reset_fields = prior_fields
@@ -414,7 +495,12 @@ pub(super) fn activate(
         policy.fields.remove(dir.1.id);
     }
     if Some(next) == prior && pending.is_none() && !reset_fields {
-        return dir.activate(version);
+        let result = dir.activate(version);
+        drop(_lock);
+        if result.is_ok() {
+            crate::handoff::refresh(app);
+        }
+        return result;
     }
     policy.addons.insert(dir.1.id.into(), next);
     write_policy(&path, &policy)?;
@@ -435,6 +521,8 @@ pub(super) fn activate(
         write_policy(&path, &policy)?;
         return Err(error);
     }
+    drop(_lock);
+    crate::handoff::refresh(app);
     Ok(())
 }
 
@@ -450,6 +538,16 @@ pub async fn addon_rollback(app: tauri::AppHandle, id: String) -> Result<(), Str
         let result = (|| {
             let dir = install_dir(&app, addon)?;
             let (version, path) = dir.previous().ok_or("no previous addon release")?;
+            // `minGoodtype` lives only in the registry, so the manifest check below cannot see it.
+            if let Some(minimum) = registry::current(&app)
+                .ok()
+                .and_then(|registry| registry.unrunnable(addon, &version))
+            {
+                return Err(format!(
+                    "needs-newer-goodtype:{}",
+                    minimum.unwrap_or_default()
+                ));
+            }
             let declaration = installed(addon, &path, &version, true).map_err(manifest_problem)?;
             shutdown(&app, addon);
             let active = dir.active();
@@ -502,7 +600,53 @@ pub(super) fn direct_apply(app: &tauri::AppHandle, id: &str) -> bool {
     })
 }
 
+fn local_allowed(unsigned: bool, developer_mode: bool) -> bool {
+    !unsigned || developer_mode
+}
+
+#[test]
+fn local_install_policy_disables_and_restores_without_changing_approval() {
+    assert!(!local_allowed(true, false));
+    assert!(local_allowed(true, true));
+    assert!(local_allowed(false, false));
+}
+
+pub(super) fn unsigned(path: &Path) -> bool {
+    read_bounded(&path.join(PROVENANCE), 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Provenance>(&bytes).ok())
+        .is_some_and(|p| p.sideloaded)
+}
+
+pub(crate) fn developer_mode_changed(app: &tauri::AppHandle) {
+    if !crate::settings::developer_mode() {
+        for addon in CATALOG {
+            if install_dir(app, addon)
+                .ok()
+                .and_then(|dir| dir.active())
+                .is_some_and(|(_, path)| unsigned(&path))
+            {
+                shutdown(app, addon);
+            }
+        }
+    }
+    crate::handoff::refresh(app);
+}
+
 pub(super) fn enabled(app: &tauri::AppHandle, addon: &Addon) -> Result<bool, String> {
+    let addon = CATALOG
+        .iter()
+        .copied()
+        .find(|entry| entry.id == addon.id)
+        .ok_or("unknown-addon")?;
+    if !local_allowed(
+        install_dir(app, addon)?
+            .active()
+            .is_some_and(|(_, path)| unsigned(&path)),
+        crate::settings::developer_mode(),
+    ) {
+        return Ok(false);
+    }
     Ok(policy(app)
         .unwrap_or_default()
         .addons
@@ -539,6 +683,7 @@ enum Status {
     Enabled,
     Disabled,
     IncompatibleApi,
+    MissingFeatures,
     VerificationFailed,
     NeedsReinstall,
 }
@@ -558,6 +703,7 @@ pub struct ManagerView {
 struct ManagedAddon {
     id: &'static str,
     name: LocalizedName,
+    unsigned: bool,
     installed: Option<String>,
     previous: Option<String>,
     status: Status,
@@ -578,8 +724,12 @@ struct ManagedAddon {
     progress: Option<(u64, u64)>,
     approval: Option<Approval>,
     problem: Option<InstallProblem>,
+    missing_features: Option<String>,
+    needs_newer_app: bool,
+    min_goodtype: Option<String>,
     summary: Option<registry::Summary>,
     repository: &'static str,
+    handoff_folder: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -605,10 +755,14 @@ pub async fn addon_list(
         let active = dir.active();
         let preference = policy.addons.get(addon.id).copied().unwrap_or_default();
         let active_version = active.as_ref().map(|(version, _)| version.as_str());
+        let blocked = registry
+            .as_ref()
+            .and_then(|registry| registry.blocked(addon, active_version));
         let update = active_version
             .and_then(|_| select_release(registry.as_ref(), addon, active_version, true))
             .map(SelectedRelease::view);
-        let release = select_release(registry.as_ref(), addon, active_version, false)
+        let baseline = selection_baseline(&dir, false);
+        let release = select_release(registry.as_ref(), addon, baseline.as_deref(), false)
             .map(SelectedRelease::view);
         let mut status = if !platform_supported() {
             Status::UnsupportedOs
@@ -631,6 +785,10 @@ pub async fn addon_list(
                         Status::Disabled
                     }
                 }
+                Err(Error::MissingFeatures(features)) => {
+                    found_api = Some(features.join(", "));
+                    Status::MissingFeatures
+                }
                 Err(Error::Incompatible(found)) => {
                     found_api = Some(found);
                     Status::IncompatibleApi
@@ -638,6 +796,11 @@ pub async fn addon_list(
                 Err(Error::Invalid) => Status::VerificationFailed,
                 Err(Error::NeedsReinstall) => Status::NeedsReinstall,
             };
+        }
+        if !crate::settings::developer_mode()
+            && active.as_ref().is_some_and(|(_, path)| unsigned(path))
+        {
+            status = Status::Disabled;
         }
         let state = job.state.lock().unwrap();
         if active
@@ -680,11 +843,16 @@ pub async fn addon_list(
         // this beta, sessions run in the AppContainer.
         let isolation = if addon.is_content() {
             "content"
+        } else if declaration.wasm.is_some() && declaration.target_is_wasm() {
+            "wasm"
         } else if declaration.uses_session() {
             "sandbox"
         } else {
             "job"
         };
+        if handoffs::conflicts(&app, addon.id) {
+            status = Status::MissingFeatures;
+        }
         addons.push(ManagedAddon {
             id: addon.id,
             name: LocalizedName {
@@ -692,10 +860,11 @@ pub async fn addon_list(
                 de: declaration.strings.de["name"].clone(),
             },
             previous: dir.previous().map(|(version, _)| version),
-            installed: active.map(|(version, _)| version),
+            installed: active.as_ref().map(|(version, _)| version.clone()),
             status,
             expected_api: API,
             found_api,
+            handoff_folder: declaration.handoff_folder.clone(),
             permissions: declaration.permissions,
             catalog_permissions: addon.permissions(),
             formats,
@@ -708,15 +877,28 @@ pub async fn addon_list(
             direct_apply: preference.direct_apply,
             activity,
             progress,
+            missing_features: if handoffs::conflicts(&app, addon.id) {
+                Some("handoff-route-conflict".into())
+            } else {
+                match &state.activity {
+                    Some(Activity::InstallFailed { message, .. }) => message
+                        .strip_prefix("missing-addon-features:")
+                        .map(str::to_owned),
+                    _ => None,
+                }
+            },
             problem: match &state.activity {
                 Some(Activity::InstallFailed { problem, .. }) => Some(*problem),
                 _ => None,
             },
+            needs_newer_app: blocked.is_some(),
+            min_goodtype: blocked.flatten(),
             summary: registry
                 .as_ref()
                 .and_then(|registry| registry.docs(addon))
                 .map(|docs| docs.summary.clone()),
             repository: addon.repository.trim_start_matches('/'),
+            unsigned: active.as_ref().is_some_and(|(_, path)| unsigned(path)),
             approval: match &state.activity {
                 Some(Activity::AwaitingApproval { approval }) => Some(approval.clone()),
                 _ => None,
@@ -758,10 +940,10 @@ fn shutdown(app: &tauri::AppHandle, addon: &Addon) {
     }
     super::session::revoke_grants(app, addon.id);
     if matches!(addon.kind, Kind::Objects { .. }) {
-        app.state::<super::session::Runtime>().shutdown();
+        app.state::<super::session::Runtime>().shutdown(addon.id);
     }
     if matches!(addon.kind, Kind::Recognize { .. }) {
-        app.state::<super::session::Runtime>().shutdown();
+        app.state::<super::session::Runtime>().shutdown(addon.id);
         app.state::<crate::recognition::math_process::MathProcess>()
             .shutdown();
     }
@@ -779,6 +961,9 @@ pub async fn addon_set_enabled(
 }
 
 fn set_enabled(app: &tauri::AppHandle, id: String, enabled: bool) -> Result<(), String> {
+    if enabled && handoffs::conflicts(app, &id) {
+        return Err("missing-addon-features:handoff-route-conflict".into());
+    }
     let importers = app.state::<Importers>();
     let (job, addon) = importers.get(&id)?;
     if enabled {
@@ -806,7 +991,13 @@ fn set_enabled(app: &tauri::AppHandle, id: String, enabled: bool) -> Result<(), 
         Ok(())
     })();
     job.set(Activity::Idle);
-    result.map_err(|_: String| "enable-write-failed".into())
+    result.map_err(|error: String| {
+        if error.starts_with("missing-addon-features:") {
+            error
+        } else {
+            "enable-write-failed".into()
+        }
+    })
 }
 
 #[tauri::command]
@@ -834,6 +1025,7 @@ fn remove(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
         if let Err(error) = patch(app, |policy| {
             policy.addons.remove(addon.id);
             policy.fields.remove(addon.id);
+            policy.handoffs.remove(addon.id);
         }) {
             fs::rename(&removed, &target).map_err(|e| e.to_string())?;
             return Err(error);

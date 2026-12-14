@@ -9,10 +9,12 @@
   import { errorDetails } from "../ipc/errors";
   import {
     allImporterStatus,
+    artworkDetail,
     cancelImporter,
     checkImporterUpdate,
     dismissImporter,
     importerBusy,
+    importerInstallReason,
     installImporter,
     megabytes,
     pickImportSource,
@@ -211,8 +213,7 @@
     }
     if (notebook.status === "needsArtwork" && notebook.error) {
       // The importer names the first page that needs it and why.
-      const match = /page (\d+) needs vector artwork \(([^)]+)\)/.exec(notebook.error);
-      if (match) parts.push($t("library.page2", { "value1": match[1], "value2": match[2] }));
+      parts.push(artworkDetail(notebook.error, $t));
     }
     return parts.join(" · ");
   }
@@ -392,13 +393,15 @@
         <p class="problem" role="alert">{$t("library.theInstalledImporterCannotBeUsed", { "installedProblem": status.installedProblem })}</p>
       {/if}
       {#if activity.kind === "installFailed"}
-        <p class="problem" role="alert">{$t("library.downloadFailedTheInstalledVersionHasBeen", { "message": activity.message })}</p>
+        <p class="problem" role="alert">
+          {$t("addons.manager.activity.installFailed")} {importerInstallReason(activity.problem, $t)} {activity.message}
+        </p>
       {/if}
       <div class="actions">
         <button type="button" class="control" onclick={close}>{$t("library.cancel")}</button>
         {#if downloadRelease}
           <button type="button" class="primary" disabled={checking} onclick={download}>
-            {activity.kind === "installFailed" ? $t("library.retryDownload") : $t("library.downloadImporter", { "value1": megabytes(downloadRelease.sizeBytes) })}
+            {activity.kind === "installFailed" ? $t("library.retryInstallation") : $t("library.downloadImporter", { "value1": megabytes(downloadRelease.sizeBytes) })}
           </button>
         {:else}
           <p class="hint">{$t(status.needsReinstall ? "addons.manager.noCompatibleRelease" : "library.noVerifiedImporterReleaseIsAvailableFor")}</p>
@@ -438,7 +441,9 @@
           <p class="problem" role="alert">{$t("library.updateCheckFailedYouCanKeepImporting", { "updateProblem": $t(`addons.manager.registryProblem.${status.updateProblem}`) })}</p>
         {/if}
         {#if activity.kind === "installFailed"}
-          <p class="problem" role="alert">{$t("library.updateFailedThePreviousVersionIsStill", { "message": activity.message })}</p>
+          <p class="problem" role="alert">
+            {$t("library.updateFailedThePreviousVersionIsStill", { "message": activity.message })} {importerInstallReason(activity.problem, $t)}
+          </p>
         {/if}
       </div>
       <div class="form">

@@ -1,7 +1,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 use std::io::{self, Read, Write};
 
-const NOT_RUNNING: &str = "Goodtype is not running or AI helpers are off. Open Goodtype, enable Settings â†’ AI helpers, then reconnect.";
+const NOT_RUNNING: &str = "Goodtype is not running or AI helpers are off. Open Goodtype, enable Settings → AI helpers, then reconnect.";
 const LINE_LIMIT: usize = 16 * 1024 * 1024;
 
 struct Record {
@@ -422,6 +422,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_error_shows_settings_path_with_arrow() {
+        let Err(message) = parse_record(b"invalid JSON") else {
+            panic!("invalid discovery record was accepted");
+        };
+        assert!(
+            message.contains("Settings \u{2192} AI helpers"),
+            "{message}"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn real_named_pipe_welcome_and_echo() {

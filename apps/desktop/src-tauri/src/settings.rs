@@ -11,8 +11,45 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-static SETTINGS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SETTINGS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) static PAGE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+static DEVELOPER_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Initialized before addon startup; subsequent publication follows successful settings writes.
+pub(crate) fn initialize_developer_mode(app: &tauri::AppHandle) -> Result<(), String> {
+    let settings = read_config::<AppSettings>(app, "settings.json")?;
+    DEVELOPER_MODE.store(settings.developer_mode, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+pub(crate) fn developer_mode() -> bool {
+    effective_developer_mode(
+        cfg!(debug_assertions),
+        DEVELOPER_MODE.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn settings_response(mut settings: AppSettings) -> AppSettings {
+    settings.developer_mode_forced = cfg!(debug_assertions);
+    settings
+}
+
+fn effective_developer_mode(debug: bool, enabled: bool) -> bool {
+    debug || enabled
+}
+
+#[test]
+fn developer_mode_requires_opt_in_in_release() {
+    assert!(!effective_developer_mode(false, false));
+    assert!(effective_developer_mode(false, true));
+    assert!(effective_developer_mode(true, false));
+    assert!(!AppSettings::default().developer_mode);
+}
 
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 // Page workers share this file with session/pin/move updates. Serialize the
@@ -59,6 +96,13 @@ impl Default for LassoTargets {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
+    pub developer_mode: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "is_false")]
+    pub developer_mode_forced: bool,
+    /// Response only: the settings file could not be read and was kept beside the original as
+    /// `settings.json.corrupt-<ms>`. Network preferences stay off until the user saves.
+    #[serde(skip_deserializing, skip_serializing_if = "is_false")]
+    pub settings_set_aside: bool,
     pub theme_id: String,
     pub ai_helper: crate::helper::HelperSettings,
     pub ui_language: String,
@@ -93,11 +137,14 @@ pub struct AppSettings {
     pub shape_fill: bool,
     /// Line pattern for the Shapes tool: "solid", "dashed" or "dotted".
     pub shape_pattern: String,
+    pub shape_end_cap: goodtype_core::ShapeCap,
     /// Gap factor for the Shapes tool's pattern.
     pub shape_pattern_spacing: f64,
     pub shape_constrain: bool,
     /// Line ends and rectangle corners drawn or dragged with the Shapes tool meet nearby ends.
     pub shape_end_snap: bool,
+    /// Moved objects meet the edges, centres and ports of other objects and show alignment guides.
+    pub snap_to_objects: bool,
     /// Pen shortcut: pause at the end of a deliberate mark to promote it into a shape.
     pub draw_and_hold_shapes: bool,
     pub held_line_minimum_pt: f64,
@@ -134,6 +181,9 @@ pub struct AppSettings {
     /// What the stylus barrel button does: "eraser", "lasso" or "none". The eraser end of the
     /// pen always erases.
     pub pen_side_button: String,
+    /// Background handwriting recognition for search (ADR 0056): "on", "plugged" (only on mains
+    /// power) or "off". It always pauses in battery or energy saver.
+    pub handwriting_index: String,
     /// After an erase picked from the bar, hand the page back to the tool used before it.
     pub eraser_returns: bool,
     /// What the eraser removes: "everything" or "highlighter" only.
@@ -291,9 +341,11 @@ impl Default for AppSettings {
             shape_kind: "line".into(),
             shape_fill: false,
             shape_pattern: default_pen_pattern(),
+            shape_end_cap: goodtype_core::ShapeCap::None,
             shape_pattern_spacing: 1.0,
             shape_constrain: false,
             shape_end_snap: true,
+            snap_to_objects: true,
             draw_and_hold_shapes: true,
             held_line_minimum_pt: 6.0,
             history_corner: "auto".into(),
@@ -313,6 +365,9 @@ impl Default for AppSettings {
             page_text_baseline_grid: true,
             page_text_line_wrap: true,
             ai_helper: Default::default(),
+            developer_mode: false,
+            developer_mode_forced: false,
+            settings_set_aside: false,
             theme_id: String::new(),
             remote_packages: true,
             include_beta_releases: false,
@@ -323,6 +378,7 @@ impl Default for AppSettings {
             touch_history: true,
             lasso_targets: LassoTargets::default(),
             pen_side_button: "eraser".into(),
+            handwriting_index: "on".into(),
             eraser_returns: true,
             eraser_reach: "everything".into(),
             eraser_mode: "stroke".into(),
@@ -539,6 +595,12 @@ fn sanitize(mut settings: AppSettings) -> AppSettings {
     ) {
         settings.pen_side_button = defaults.pen_side_button;
     }
+    if !matches!(
+        settings.handwriting_index.as_str(),
+        "on" | "plugged" | "off"
+    ) {
+        settings.handwriting_index = defaults.handwriting_index;
+    }
     if !matches!(settings.eraser_reach.as_str(), "everything" | "highlighter") {
         settings.eraser_reach = defaults.eraser_reach;
     }
@@ -597,14 +659,54 @@ fn read_config<T: Default + serde::de::DeserializeOwned>(
     app: &tauri::AppHandle,
     name: &str,
 ) -> Result<T, String> {
-    let path = config_file(app, name)?;
+    read_config_at(&config_file(app, name)?)
+}
+
+fn read_config_at<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     if !path.is_file() {
         return Ok(T::default());
     }
-    let bytes = crate::store::read_bounded(&path, MAX_SETTINGS_BYTES)
+    let bytes = crate::store::read_bounded(path, MAX_SETTINGS_BYTES)
         .map_err(|error| format!("{name}: {error}"))?;
-    // A corrupt preferences file must not block the application; fall back to defaults.
-    Ok(serde_json::from_slice(&bytes).unwrap_or_default())
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            // A corrupt preferences file must not block the application, and the next write must
+            // not replace it: keep it beside the original and fall back to defaults.
+            let kept = crate::store::set_aside(path).map_err(|aside| {
+                format!("{name} is damaged ({error}) and could not be kept: {aside}")
+            })?;
+            eprintln!("{name} is damaged ({error}); kept as {}", kept.display());
+            Ok(T::default())
+        }
+    }
+}
+
+/// Settings as stored, or defaults with every network preference off while a damaged settings
+/// file has been set aside and the user has not saved settings since. Defaults would otherwise
+/// quietly turn package downloads back on (Pillar 8: the network stays optional).
+fn load_settings_at(path: &Path) -> Result<AppSettings, String> {
+    let mut settings = read_config_at::<AppSettings>(path)?;
+    if !path.is_file() && has_set_aside_copy(path) {
+        settings.remote_packages = false;
+        settings.python_package_downloads = false;
+        settings.auto_check_app_releases = false;
+        settings.settings_set_aside = true;
+    }
+    Ok(settings)
+}
+
+fn has_set_aside_copy(path: &Path) -> bool {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let prefix = format!("{}.corrupt-", name.to_string_lossy());
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+    })
 }
 
 fn write_config<T: Serialize>(app: &tauri::AppHandle, name: &str, value: &T) -> Result<(), String> {
@@ -615,7 +717,9 @@ fn write_config<T: Serialize>(app: &tauri::AppHandle, name: &str, value: &T) -> 
 
 #[tauri::command]
 pub fn load_app_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
-    read_config::<AppSettings>(&app, "settings.json").map(sanitize)
+    Ok(settings_response(sanitize(load_settings_at(
+        &config_file(&app, "settings.json")?,
+    )?)))
 }
 
 #[tauri::command]
@@ -637,9 +741,14 @@ pub async fn save_app_settings(
             &python.downloads,
             settings,
         )?;
+        let previous =
+            DEVELOPER_MODE.swap(settings.developer_mode, std::sync::atomic::Ordering::SeqCst);
+        if previous != settings.developer_mode {
+            crate::addons::manager::developer_mode_changed(&app);
+        }
         app.state::<crate::helper::Helper>()
             .apply(&app, settings.ai_helper.clone())?;
-        Ok(settings)
+        Ok(settings_response(settings))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -653,7 +762,9 @@ fn persist_settings(
     downloads: &std::sync::atomic::AtomicBool,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let settings = sanitize(settings);
+    let mut settings = sanitize(settings);
+    settings.developer_mode_forced = false;
+    settings.settings_set_aside = false;
     crate::store::write_json(path, &settings, MAX_SETTINGS_BYTES)
         .map_err(|error| format!("settings.json: {error}"))?;
     packages.set(settings.remote_packages);
@@ -857,39 +968,6 @@ pub fn record_recent_page(app: &tauri::AppHandle, root: &str, page_id: &str) -> 
     write_config(app, "recents.json", &recents)
 }
 
-#[tauri::command]
-pub fn set_notebook_pinned(
-    app: tauri::AppHandle,
-    root: String,
-    pinned: bool,
-) -> Result<Vec<RecentNotebook>, String> {
-    let _recents_io = RECENTS_IO.lock().map_err(|error| error.to_string())?;
-    let mut recents = read_config::<RecentNotebooks>(&app, "recents.json")?;
-    for entry in &mut recents.entries {
-        if entry.root == root {
-            entry.pinned = pinned;
-        }
-    }
-    write_config(&app, "recents.json", &recents)?;
-    list_recent_notebooks(app)
-}
-
-#[tauri::command]
-pub fn remove_recent_notebook(
-    app: tauri::AppHandle,
-    root: String,
-) -> Result<Vec<RecentNotebook>, String> {
-    let _recents_io = RECENTS_IO.lock().map_err(|error| error.to_string())?;
-    let mut recents = read_config::<RecentNotebooks>(&app, "recents.json")?;
-    recents.entries.retain(|entry| entry.root != root);
-    recents.open_roots.retain(|known| known != &root);
-    if recents.active_root.as_deref() == Some(root.as_str()) {
-        recents.active_root = None;
-    }
-    write_config(&app, "recents.json", &recents)?;
-    list_recent_notebooks(app)
-}
-
 /// Whether an uncached Typst package may be downloaded, held in memory so the
 /// compile path never reads the settings file. Seeded at startup and updated whenever settings
 /// are saved.
@@ -916,6 +994,76 @@ impl RemotePackages {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_damaged_settings_file_is_kept_and_downloads_stay_off_until_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        std::fs::write(&path, br#"{"remotePackages": false, "#).unwrap();
+
+        let loaded = super::load_settings_at(&path).unwrap();
+        assert!(!loaded.remote_packages);
+        assert!(!loaded.python_package_downloads);
+        assert!(loaded.settings_set_aside);
+        assert!(
+            !path.exists(),
+            "the next save must not overwrite the damaged file"
+        );
+        let kept: Vec<_> = std::fs::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].starts_with("settings.json.corrupt-"));
+        assert_eq!(
+            std::fs::read(folder.path().join(&kept[0])).unwrap(),
+            br#"{"remotePackages": false, "#
+        );
+
+        // A restart before the user saves keeps the network preferences off.
+        let again = super::load_settings_at(&path).unwrap();
+        assert!(!again.remote_packages && again.settings_set_aside);
+
+        // A save is the user's confirmation; it never writes the notice flag itself.
+        let saved = super::persist_settings(
+            &path,
+            &super::RemotePackages::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            again,
+        )
+        .unwrap();
+        assert!(!saved.settings_set_aside);
+        let after = super::load_settings_at(&path).unwrap();
+        assert!(!after.settings_set_aside && !after.remote_packages);
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.get("settingsSetAside").is_none());
+    }
+
+    #[test]
+    fn debug_forced_response_never_persists_the_developer_opt_in() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let response = super::settings_response(super::AppSettings::default());
+        assert_eq!(response.developer_mode_forced, cfg!(debug_assertions));
+        assert!(!response.developer_mode);
+        let mut wire = serde_json::to_value(response).unwrap();
+        wire["developerModeForced"] = serde_json::json!(true);
+        let incoming: super::AppSettings = serde_json::from_value(wire).unwrap();
+        assert!(!incoming.developer_mode_forced);
+        let saved = super::persist_settings(
+            &path,
+            &super::RemotePackages::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            incoming,
+        )
+        .unwrap();
+        assert!(!super::settings_response(saved).developer_mode);
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk["developerMode"], false);
+        assert!(disk.get("developerModeForced").is_none());
+    }
+
     #[test]
     fn failed_settings_write_keeps_both_policies() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1013,6 +1161,15 @@ mod tests {
         assert!(legacy.shape_end_snap);
         let off: super::AppSettings = serde_json::from_str(r#"{"shapeEndSnap":false}"#).unwrap();
         assert!(!super::sanitize(off).shape_end_snap);
+    }
+
+    #[test]
+    fn legacy_settings_turn_object_snapping_on() {
+        let legacy: super::AppSettings =
+            serde_json::from_str(r#"{"shapeConstrain":true}"#).unwrap();
+        assert!(legacy.snap_to_objects);
+        let off: super::AppSettings = serde_json::from_str(r#"{"snapToObjects":false}"#).unwrap();
+        assert!(!super::sanitize(off).snap_to_objects);
     }
     #[test]
     fn native_labels_accept_only_supported_language_ids() {

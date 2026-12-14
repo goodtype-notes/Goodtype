@@ -14,9 +14,9 @@ import { locale } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { knownAssets, pageDelta } from "./pageDelta";
 
-import type { PageBackground, PageGeometry, PagePosition } from "../model";
+import type { PageBackground, PageGeometry, PagePosition, ShapePoint } from "../model";
 import type { PresetChoice } from "../page/presets";
-import type { SearchHit } from "../settings";
+import type { PdfBackgroundPage, SearchHit } from "../settings";
 import type {
   HistoryCommand,
   HistoryResult,
@@ -66,8 +66,32 @@ export async function commitNotebook(
   } };
 }
 
+export type StretchRequest = {
+  pageId: string;
+  revision: number;
+  groupId: string;
+  port: number;
+  endpoint: ShapePoint;
+  modifiedAt: string;
+};
+
+export function commitGroupStretch(root: string, stretch: StretchRequest): Promise<HistoryResult> {
+  return invoke("commit_notebook", { root, stretch });
+}
+
 export function searchNotebook(root: string, query: string): Promise<SearchHit[]> {
   return invoke<SearchHit[]>("search_notebook", { root, query });
+}
+
+/** One background recognition step (ADR 0056); see `index_handwriting`. */
+export type IndexStep = { indexed: string | null; remaining: number; paused: "saver" | "battery" | null };
+
+export function indexHandwriting(root: string, prefer: string | null, pluggedOnly: boolean): Promise<IndexStep> {
+  return invoke<IndexStep>("index_handwriting", { root, prefer, pluggedOnly });
+}
+
+export function listPdfBackgroundPages(root: string): Promise<PdfBackgroundPage[]> {
+  return invoke<PdfBackgroundPage[]>("list_pdf_background_pages", { root });
 }
 
 export function runHistory(
@@ -113,10 +137,11 @@ export function importPdfPages(
   replacing?: string,
   /** The one-based PDF page each geometry shows; absent imports the PDF's pages from the first. */
   pdfPages?: number[],
+  handoffProposalId?: string,
 ): Promise<StructureHistoryResult> {
   return invoke<StructureHistoryResult>("import_pdf_pages", {
     root,
-    request: { modifiedAt, position, sourcePath, geometries, activePageId, replacing, pdfPages },
+    request: { modifiedAt, position, sourcePath, geometries, activePageId, replacing, pdfPages, handoffProposalId },
   });
 }
 

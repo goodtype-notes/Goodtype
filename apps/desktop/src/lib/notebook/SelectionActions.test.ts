@@ -17,6 +17,26 @@ describe("SelectionActions", () => {
     expect(html).not.toContain("Send to back");
   });
 
+  it("offers both cap choices with accessible labels for eligible shapes", () => {
+    const html = render(SelectionActions, {
+      props: { ...base, subject: "shape", shapeCaps: { endCap: "arrow", onChange: noop } },
+    }).body;
+    expect(html).toContain('aria-label="Start cap"');
+    expect(html).toContain('aria-label="End cap"');
+    expect(html).toContain('value="arrow" selected');
+    expect(render(SelectionActions, { props: base }).body).not.toContain("Start cap");
+  });
+
+  it("offers Align and distribute only with two or more things selected", () => {
+    const items = { ...base, subject: "items" as const, onCopy: noop };
+    const align = (count: number) => ({ count, onAlign: noop, onDistribute: noop });
+    expect(render(SelectionActions, { props: { ...items, align: align(2) } }).body)
+      .toContain('aria-label="Align and distribute"');
+    expect(render(SelectionActions, { props: { ...items, align: align(1) } }).body)
+      .not.toContain("Align and distribute");
+    expect(render(SelectionActions, { props: items }).body).not.toContain("Align and distribute");
+  });
+
   it("shows Paste in the bar when a long press opened it", () => {
     const html = render(SelectionActions, { props: { ...base, onCopy: noop, onPaste: noop } }).body;
     expect(html).toContain('aria-label="Paste here"');

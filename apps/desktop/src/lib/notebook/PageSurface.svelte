@@ -57,6 +57,7 @@
     zooming = false,
     interactive = false,
     root = null,
+    pageId = null,
     inlineEditing = true,
     sharedStyle = "",
     pageTextBaselineGrid = true,
@@ -97,6 +98,8 @@
     selectedImageId = null,
     selectedShapeId = null,
     shapesGrabbable = true,
+    moveSnap,
+    dimmedGroupChildIds = [],
     editingShapeId = null,
     onCompile,
     onSourceChange,
@@ -108,6 +111,8 @@
     onScaleImage,
     onSelectShape,
     onChangeShape,
+    onShapeGhost,
+    shapeEndpointEdit,
     onEditShape,
     onShapesErased,
     onStrokeFinalized,
@@ -139,6 +144,8 @@
     interactive?: boolean;
     /** Notebook root, forwarded to the editor for completions. */
     root?: string | null;
+    /** Page id, for search highlights on recognized handwriting. */
+    pageId?: string | null;
     /** False while the side view is open: blocks route editing there instead. */
     inlineEditing?: boolean;
     sharedStyle?: string;
@@ -177,6 +184,9 @@
     selectedShapeId?: string | null;
     /// False while the eraser is out, so it reaches the ink surface under a shape.
     shapesGrabbable?: boolean;
+    /** Snaps a dragged object to the others on the page and reports the guides. */
+    moveSnap?: import("../geometry/alignSnap").ObjectMoveSnap;
+    dimmedGroupChildIds?: string[];
     editingShapeId?: string | null;
     onCompile: (
       id: string,
@@ -190,7 +200,9 @@
     onMoveImage?: (id: string, position: { x: number; y: number }) => void;
     onScaleImage?: (id: string, scale: number) => void;
     onSelectShape?: (id: string) => void;
+    shapeEndpointEdit?: import("svelte").ComponentProps<typeof ShapeObject>["endpointEdit"];
     onChangeShape?: (shape: ShapeView, commit?: ShapeEditCommit) => void;
+    onShapeGhost?: (phase: "start" | "move" | "end", shape: ShapeView) => void;
     onEditShape?: (id: string, editing: boolean) => void;
     onShapesErased?: (replaced: ReadonlyMap<string, ShapeView[]>) => void;
     onStrokeFinalized?: (stroke: Stroke) => void;
@@ -235,7 +247,7 @@
   />
 {/snippet}
 
-<PaperLayer {background} widthPt={pageWidthPt} heightPt={pageHeightPt} {root} {zoom} />
+<PaperLayer {background} widthPt={pageWidthPt} heightPt={pageHeightPt} {root} {pageId} {zoom} />
 <div class="page-text-layer">
   {#if pageTypst}
     {@render pageTextFor(pageTypst)}
@@ -244,41 +256,45 @@
 <div class:interactive class:editing={editingBlockId !== null} class="objects">
   {#if root}<PdfMaterials objects={materials} {root} {zoom}/>{/if}
   {#each blocks as block (block.id)}
-    <TypstBlock
-      id={block.id}
-      source={block.source}
-      initialX={block.x}
-      initialY={block.y}
-      initialLayoutWidthPt={block.layoutWidthPt}
-      initialScale={block.scale}
-      rotation={block.rotation ?? 0}
-      zIndex={block.zIndex}
-      readingOrder={block.readingOrder}
-      compileResult={results[block.id] ?? null}
-      cached={getCachedTypst(`${sharedStyle}\n${block.source}`, block.layoutWidthPt, root ?? "") ?? null}
-      compileContext={sharedStyle}
-      compileDependency={readsNotebookFiles(`${sharedStyle}\n${block.source}`) ? presetRevision : 0}
-      {root}
-      selected={interactive && selectedBlockId === block.id}
-      {toPageDelta}
-      {pageWidthPt}
-      {pageHeightPt}
-      {zoom}
-      onSelect={interactive ? () => onSelectBlock?.(block.id) : undefined}
-      onDeselect={interactive ? () => onDeselectBlock?.() : undefined}
-      onCompile={(request) => onCompile(block.id, { ...request, sharedStyle })}
-      onSourceChange={(source) => onSourceChange?.(block.id, source)}
-      onTransform={(transform) => onTransform?.(block.id, transform)}
-      onEditingChange={(editing) =>
-        (editingBlockId = editing ? block.id : editingBlockId === block.id ? null : editingBlockId)}
-      inlineEditing={interactive && inlineEditing}
-      onAskAI={onAskAI ? (focus, restore) => onAskAI?.(block.id, focus, restore) : undefined}
-      onRequestEdit={() => onRequestEdit?.(block.id)}
-    />
+    <div class="group-child" class:dimmed={dimmedGroupChildIds.includes(block.id)}>
+      <TypstBlock
+        id={block.id}
+        source={block.source}
+        initialX={block.x}
+        initialY={block.y}
+        initialLayoutWidthPt={block.layoutWidthPt}
+        initialScale={block.scale}
+        rotation={block.rotation ?? 0}
+        zIndex={block.zIndex}
+        readingOrder={block.readingOrder}
+        compileResult={results[block.id] ?? null}
+        cached={getCachedTypst(`${sharedStyle}\n${block.source}`, block.layoutWidthPt, root ?? "") ?? null}
+        compileContext={sharedStyle}
+        compileDependency={readsNotebookFiles(`${sharedStyle}\n${block.source}`) ? presetRevision : 0}
+        {root}
+        selected={interactive && selectedBlockId === block.id}
+        {toPageDelta}
+        {moveSnap}
+        {pageWidthPt}
+        {pageHeightPt}
+        {zoom}
+        onSelect={interactive ? () => onSelectBlock?.(block.id) : undefined}
+        onDeselect={interactive ? () => onDeselectBlock?.() : undefined}
+        onCompile={(request) => onCompile(block.id, { ...request, sharedStyle })}
+        onSourceChange={(source) => onSourceChange?.(block.id, source)}
+        onTransform={(transform) => onTransform?.(block.id, transform)}
+        onEditingChange={(editing) =>
+          (editingBlockId = editing ? block.id : editingBlockId === block.id ? null : editingBlockId)}
+        inlineEditing={interactive && inlineEditing}
+        onAskAI={onAskAI ? (focus, restore) => onAskAI?.(block.id, focus, restore) : undefined}
+        onRequestEdit={() => onRequestEdit?.(block.id)}
+      />
+    </div>
   {/each}
   {#each images as image (image.id)}
     <ImageObject
       id={image.id}
+      {zoom}
       src={image.url}
       alt={image.alt}
       x={image.x}
@@ -291,6 +307,7 @@
       readingOrder={image.readingOrder}
       selected={interactive && selectedImageId === image.id}
       {toPageDelta}
+      {moveSnap}
       {pageWidthPt}
       {pageHeightPt}
       onSelect={interactive ? () => onSelectImage?.(image.id) : undefined}
@@ -299,21 +316,26 @@
     />
   {/each}
   {#each displayedShapes as shape (shape.id)}
-    <ShapeObject
-      {shape}
-      grabbable={interactive && shapesGrabbable}
-      selected={interactive && selectedShapeId === shape.id}
-      editing={interactive && editingShapeId === shape.id}
-      {pageWidthPt}
-      {pageHeightPt}
-      {zoom}
-      endSnap={shapeEndSnap}
-      snapShapes={displayedShapes}
-      {toPageDelta}
-      onSelect={interactive ? () => onSelectShape?.(shape.id) : undefined}
-      onChange={interactive ? (next, commit) => onChangeShape?.(next, commit) : undefined}
-      onEditingChange={interactive ? (editing) => onEditShape?.(shape.id, editing) : undefined}
-    />
+    <div class="group-child" class:dimmed={dimmedGroupChildIds.includes(shape.id)}>
+      <ShapeObject
+        {shape}
+        grabbable={interactive && shapesGrabbable}
+        selected={interactive && selectedShapeId === shape.id}
+        editing={interactive && editingShapeId === shape.id}
+        {pageWidthPt}
+        {pageHeightPt}
+        {zoom}
+        endSnap={shapeEndSnap}
+        snapShapes={displayedShapes}
+        endpointEdit={interactive && selectedShapeId === shape.id ? shapeEndpointEdit : undefined}
+        {toPageDelta}
+        {moveSnap}
+        onSelect={interactive ? () => onSelectShape?.(shape.id) : undefined}
+        onChange={interactive ? (next, commit) => onChangeShape?.(next, commit) : undefined}
+        onGhost={interactive ? onShapeGhost : undefined}
+        onEditingChange={interactive ? (editing) => onEditShape?.(shape.id, editing) : undefined}
+      />
+    </div>
   {/each}
 </div>
 <div class:object-input={directObjectInput} class="ink-layer">
@@ -350,6 +372,7 @@
     {shapeStyle}
     {shapeConstrain}
     {shapeEndSnap}
+    {moveSnap}
     {drawAndHoldShapes}
     {heldLineMinimumPt}
     {eraseRadiusPt}
@@ -371,8 +394,8 @@
     onEraseEnd={interactive ? () => onEraseEnd?.() : undefined}
     onEraserEngaged={interactive ? () => onEraserEngaged?.() : undefined}
     onStrokeFinalized={(stroke) => onStrokeFinalized?.(stroke)}
-    onShapeFinalized={(shape) => onShapeFinalized?.(shape)}
-    onInkShapeRecognized={(stroke, shape) => onInkShapeRecognized?.(stroke, shape)}
+    {onShapeFinalized}
+    {onInkShapeRecognized}
     onStrokesChange={(next, replaced) => onStrokesChange?.(next, replaced)}
     onSelectionChange={(next) => onSelectionChange?.(next)}
     onStrokeMetrics={(metrics) => onStrokeMetrics?.(metrics)}
@@ -380,6 +403,8 @@
 </div>
 
 <style>
+  .group-child { display: contents; }
+  .dimmed :global(.shape-object), .dimmed :global(.typst-block) { opacity: 0.3; }
   .page-text-layer,
   .objects,
   .ink-layer {

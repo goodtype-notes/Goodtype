@@ -60,7 +60,7 @@ def main():
         runtime.rename(retained)
     report = base / "resolution.json"
     pins = []
-    for line in pathlib.Path("tools/computation-spike/requirements.txt").read_text().splitlines():
+    for line in pathlib.Path("tools/computation-runtime/requirements.txt").read_text().splitlines():
         if line and not line.startswith("#"):
             pins.append(line.split()[0])
     if not report.exists() or not args.resume:

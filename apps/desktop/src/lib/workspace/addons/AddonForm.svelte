@@ -4,12 +4,14 @@
   import { cancelAddonCommand, contributionText, dismissAddonForm, previewAddonForm, type AddonValues, type ContributionEntry, type FormPreview } from "../../ipc/addons";
   import type { PageGeometry } from "../../model";
   import { templatePreviewSvg } from "../../page/template";
-  import { shapePath, shapeDashArray } from "../../shape/geometry";
+  import { shapeCaps, supportsShapeCaps } from "../../shape/geometry";
+  import ShapeMarks from "../../notebook/ShapeMarks.svelte";
   import { dismissable } from "../dismiss";
+  import { focusTrap } from "../focus";
   import AddonField from "./AddonField.svelte";
   import { accepts, formDefaults } from "./formModel";
 
-  let { entries, root, pageId, geometry = null, flush, commit, onClose }: {
+  let { entries, root, pageId, geometry = null, flush, commit, onClose, trigger }: {
     entries: ContributionEntry[];
     root: string;
     pageId: string;
@@ -17,6 +19,7 @@
     flush: () => Promise<boolean>;
     commit: (preview: FormPreview, direct: boolean) => Promise<boolean>;
     onClose: () => void;
+    trigger?: HTMLElement;
   } = $props();
 
   const generator = $derived(geometry !== null);
@@ -32,11 +35,9 @@
   let panel: HTMLElement;
   let requestId: string | undefined;
   let alive = true;
-  let returnFocus: HTMLElement | null;
   const title = $derived(generator ? $t("workspace.addPage") : $t("addons.contributions.insertTitle"));
 
   onMount(() => {
-    returnFocus = document.activeElement as HTMLElement | null;
     select(0);
     panel.querySelector<HTMLElement>("select, .preview-button")?.focus();
   });
@@ -44,7 +45,6 @@
     alive = false;
     if (requestId) void cancelAddonCommand(requestId).catch(() => {});
     clearPreview();
-    returnFocus?.focus();
   });
 
   function clearPreview() {
@@ -107,22 +107,10 @@
     }
   }
 
-  function trap(event: KeyboardEvent) {
-    if (event.key !== "Tab") return;
-    const controls = [...panel.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled)")];
-    const first = controls[0], last = controls.at(-1);
-    if (event.shiftKey && document.activeElement === first && last) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last && first) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
 </script>
 
 <div role="dialog" aria-modal="true" aria-label={title} class="sheet" tabindex="-1"
-  bind:this={panel} use:dismissable={{ onClose, swallow: true }} onkeydown={trap}>
+  bind:this={panel} use:focusTrap={trigger} use:dismissable={{ onClose, swallow: true }}>
   <header>
     <h2>{title}</h2>
     <button type="button" class="close" aria-label={$t("library.close")} onclick={onClose}>
@@ -165,10 +153,10 @@
               {#each page.items as item (item.object.id)}
                 {#if item.object.type === "shape"}
                   {@const object = item.object}
-                  <path d={shapePath(object.geometry)} transform={`translate(${object.x} ${object.y})`}
-                    stroke={object.style.strokeColor} stroke-width={object.style.strokeWidthPt}
-                    stroke-dasharray={shapeDashArray(object.style)?.join(" ")} opacity={object.style.opacity}
-                    fill={object.style.fillColor ?? "none"} />
+                  <g transform={`translate(${object.x} ${object.y})`}>
+                    <ShapeMarks marks={shapeCaps(object.geometry, object.style)} style={object.style}
+                      closed={!supportsShapeCaps(object.geometry)} />
+                  </g>
                 {:else if item.svg}
                   <image href={`data:image/svg+xml,${encodeURIComponent(item.svg)}`} x={item.object.x} y={item.object.y} width={item.widthPt} height={item.heightPt} />
                 {/if}
