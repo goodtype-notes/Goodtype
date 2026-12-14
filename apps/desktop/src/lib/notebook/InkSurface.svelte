@@ -82,6 +82,7 @@
   import type { ShapeView } from "./pageView";
   import {
     followHeldLine,
+    nudgeHeldLine,
     shapeFromDrag,
     shapeDashArray,
     shapeCaps,
@@ -255,6 +256,7 @@
         feedbackMs: number | null;
         holdAnchor: Point;
         shapePreview: ShapeDraft | null;
+        nudgeAnchor: Point | null;
         /** Ends a snapped held line may meet, gathered once as it snaps. */
         snapTargets: Point[];
         snapRing: Point | null;
@@ -475,6 +477,7 @@
         feedbackMs: null,
         holdAnchor: pagePoint(event),
         shapePreview: null,
+        nudgeAnchor: null,
         snapTargets: [],
         snapRing: null,
         live: null,
@@ -1075,15 +1078,20 @@
     if (!drawAndHoldShapes || !onInkShapeRecognized || active.strokeTool !== "pen") return;
     holdTimer = setTimeout(() => {
       if (gesture !== active || !onInkShapeRecognized) return;
-      // The same preference that squares a rectangle snaps a line, and by default neither
-      // happens: what was drawn is what is kept.
       active.shapePreview = recognizeHeldShape(
         smoothPoints(active.points, calibration.smoothing),
         shapeStyle,
         { snapDegrees: shapeConstrain ? SHAPE_SNAP_DEGREES : 0, minimumLineLengthPt: heldLineMinimumPt },
       )?.draft ?? null;
       if (active.shapePreview) {
-        if (active.shapePreview.geometry.kind === "line") active.snapTargets = endSnapTargets();
+        if (active.shapePreview.geometry.kind === "line") {
+          active.snapTargets = endSnapTargets();
+          if (!shapeConstrain) {
+            const nudged = nudgeHeldLine(active.shapePreview);
+            if (nudged !== active.shapePreview) active.nudgeAnchor = active.points.at(-1) ?? null;
+            active.shapePreview = nudged;
+          }
+        }
         status = active.shapePreview.geometry.kind === "line"
           ? notice("workspace.releaseToUseLineMoveToAim")
           : notice("workspace.releaseToUseContinueDrawingToKeep", { "kind": shapeMessage(active.shapePreview.geometry.kind) });
@@ -1117,6 +1125,10 @@
     if (held.geometry.kind !== "line") return held;
     const snapped = snappedEnd(active.snapTargets, pen, event);
     active.snapRing = snapped;
+    // Pen-up also calls this path. Ignore jitter until the writer deliberately re-aims.
+    const anchor = active.nudgeAnchor;
+    if (anchor && !snapped && Math.hypot(pen.x - anchor.x, pen.y - anchor.y) <= SHAPE_HOLD_DRIFT_PT / zoom) return held;
+    active.nudgeAnchor = null;
     return followHeldLine(held, snapped ?? pen, shapeConstrain && !snapped);
   }
 

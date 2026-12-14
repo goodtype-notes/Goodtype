@@ -2,6 +2,7 @@ import { extractFocus } from "../helper/editorEntry";
 import { basicSetup, EditorView } from "codemirror";
 import { EditorState, Prec } from "@codemirror/state";
 import { keymap } from "@codemirror/view";
+import { acceptCompletion } from "@codemirror/autocomplete";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { python } from "@codemirror/lang-python";
@@ -50,6 +51,7 @@ export function createCellEditor(onChange: (key: string, source: string) => void
       basicSetup, cellHighlighting, EditorView.lineWrapping, type === "code" ? python() : markdown(),
       EditorState.phrases.of(editorPhrases(translate)),
       Prec.highest(keymap.of([
+        { key: "Tab", run: view => type === "code" && acceptCompletion(view) },
         { key: "Shift-Enter", run: () => { onRun(true); return true; } },
         { key: "Mod-Enter", run: () => { onRun(false); return true; } },
       ])),

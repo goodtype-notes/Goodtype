@@ -785,9 +785,18 @@ function pointsBounds(points: readonly ShapePoint[]): ShapeBounds {
   };
 }
 
-function constrainedLineEnd(start: Point, end: Point): Point {
+/** Only the initial hold gets a gentle 45° nudge. Return the original draft outside the tolerance. */
+export function nudgeHeldLine(held: ShapeDraft): ShapeDraft {
+  const line = held.geometry;
+  if (line.kind !== "line" || held.rotation !== 0) return held;
+  const angle = Math.atan2(line.end.y - line.start.y, line.end.x - line.start.x);
+  const step = Math.PI / 4;
+  if (Math.abs(angle - Math.round(angle / step) * step) > Math.PI / 45) return held;
+  return { ...held, geometry: { ...line, end: constrainedLineEnd(line.start, line.end, step) } };
+}
+
+function constrainedLineEnd(start: Point, end: Point, step = Math.PI / 12): Point {
   const length = distance(start, end);
-  const step = Math.PI / 12;
   const angle = Math.round(Math.atan2(end.y - start.y, end.x - start.x) / step) * step;
   return { x: start.x + Math.cos(angle) * length, y: start.y + Math.sin(angle) * length };
 }
