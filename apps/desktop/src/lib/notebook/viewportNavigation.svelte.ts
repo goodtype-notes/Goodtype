@@ -1,9 +1,10 @@
+import { createTouchInertia } from "../geometry/touchInertia";
 
 import { notice, type UiText } from "../i18n";
 
 import { flushSync } from "svelte";
 
-import { clampZoom, dampedVelocity, pannedScroll, screenToPage, pageToScreen, type Point } from "../geometry/coordinates";
+import { clampZoom, pannedScroll, screenToPage, pageToScreen, type Point } from "../geometry/coordinates";
 
 import { type NotebookManifest, type PageBackground, type PageGeometry, type PagePosition } from "../model";
 
@@ -69,7 +70,6 @@ export function createNavigation(env: NavigationEnvironment) {
 
   let automaticPageFocusLocked = false;
 
-  let touchInertiaFrame: number | undefined;
 
   const pagePointers = new Map<number, string>();
 
@@ -389,44 +389,8 @@ export function createNavigation(env: NavigationEnvironment) {
     return Math.max(Math.hypot(a.x - b.x, a.y - b.y), 1);
   }
 
-  const TOUCH_INERTIA_RETENTION = 0.86;
-
-  function stopTouchInertia() {
-    if (touchInertiaFrame) cancelAnimationFrame(touchInertiaFrame);
-    touchInertiaFrame = undefined;
-  }
-
-  function startTouchInertia(initialVelocity: Point) {
-    stopTouchInertia();
-    if (env.settings.reducedMotion || !env.pageViewport) return;
-    let velocity = {
-      x: Math.max(-1.5, Math.min(1.5, initialVelocity.x)) * env.settings.touchGlide,
-      y: Math.max(-1.5, Math.min(1.5, initialVelocity.y)) * env.settings.touchGlide,
-    };
-    if (Math.hypot(velocity.x, velocity.y) < 0.04) return;
-    let previous = performance.now();
-    const glide = (now: number) => {
-      if (!env.pageViewport) return;
-      // Real time, so a busy frame (a page loading nearby) keeps the glide's distance instead of
-      // quietly stealing it; capped only so a frame after a long stall cannot leap a whole page.
-      const elapsed = Math.min(now - previous, 100);
-      previous = now;
-      env.pageViewport.scrollLeft += velocity.x * elapsed;
-      env.pageViewport.scrollTop += velocity.y * elapsed;
-      // Stop at an edge, not whenever one frame happened not to move.
-      const maxLeft = env.pageViewport.scrollWidth - env.pageViewport.clientWidth;
-      const maxTop = env.pageViewport.scrollHeight - env.pageViewport.clientHeight;
-      if ((velocity.x < 0 && env.pageViewport.scrollLeft <= 0) || (velocity.x > 0 && env.pageViewport.scrollLeft >= maxLeft - 1)) velocity.x = 0;
-      if ((velocity.y < 0 && env.pageViewport.scrollTop <= 0) || (velocity.y > 0 && env.pageViewport.scrollTop >= maxTop - 1)) velocity.y = 0;
-      velocity = dampedVelocity(velocity, elapsed, TOUCH_INERTIA_RETENTION);
-      if (Math.hypot(velocity.x, velocity.y) < 0.025) {
-        touchInertiaFrame = undefined;
-        return;
-      }
-      touchInertiaFrame = requestAnimationFrame(glide);
-    };
-    touchInertiaFrame = requestAnimationFrame(glide);
-  }
+  const inertia = createTouchInertia(() => env.pageViewport, () => env.settings);
+  const { start: startTouchInertia, stop: stopTouchInertia } = inertia;
 
   let longPress: { pointerId: number; x: number; y: number; timer: ReturnType<typeof setTimeout> } | null =
     null;
@@ -657,6 +621,7 @@ export function createNavigation(env: NavigationEnvironment) {
     zoomAt,
     wheelZoom,
     lockPageFocus: () => { automaticPageFocusLocked = true; },
+    unlockPageFocus: () => { automaticPageFocusLocked = false; },
     pagePointAt,
     get zooming() { return zooming; },
     get zoomIntervals() { return zoomIntervals; },
@@ -669,7 +634,7 @@ export function createNavigation(env: NavigationEnvironment) {
     get pinchStart() { return pinchStart; },
     get touchPanStart() { return touchPanStart; },
     get automaticPageFocusLocked() { return automaticPageFocusLocked; },
-    get touchInertiaFrame() { return touchInertiaFrame; },
+    get touchInertiaFrame() { return inertia.frame; },
     get pull() { return pull; },
     get pullPaper() { return pullPaper; },
     get pullFill() { return pullFill; },

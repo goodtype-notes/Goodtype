@@ -28,6 +28,7 @@
     pageSaves,
     reducedMotion = false,
     onOpenPage,
+    onBeside,
     onGoToNumber,
     onReorder,
     onDelete,
@@ -45,6 +46,7 @@
     pageSaves: Record<string, number>;
     reducedMotion?: boolean;
     onOpenPage: (pageId: string) => void;
+    onBeside?: (pageId: string) => void;
     onGoToNumber: (pageNumber: number) => void;
     onReorder: (order: string[]) => void;
     onDelete: (pageIds: string[]) => void;
@@ -500,6 +502,9 @@
 
   {#if selected.length > 0}
     <footer class="selection-bar">
+      {#if selected.length === 1 && onBeside}
+        <button type="button" class="secondary" onclick={() => onBeside?.(selected[0])}>{$t("split.open")}</button>
+      {/if}
       <span class="count">{$t("pageOverview.selected", { count: selected.length })}</span>
       <button type="button" class="secondary" onclick={() => { selected = []; focusTile(rovingId ?? undefined); }}>{$t("pageOverview.clear")}</button>
       <button
@@ -695,6 +700,7 @@
 
   .selection-bar {
     display: flex;
+    flex-wrap: wrap;
     flex: none;
     align-items: center;
     padding: 12px;

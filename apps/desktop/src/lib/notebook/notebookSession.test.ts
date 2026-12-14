@@ -116,6 +116,52 @@ function workspace() {
   return { session, env };
 }
 
+describe("split views", () => {
+  it("keeps revisions and pending edits separate for identical page IDs across roots", async () => {
+    const a = workspace().session, b = workspace().session;
+    b.root = "other";
+    const started = deferred<void>();
+    const gate = deferred<void>();
+    ipc.commit.mockImplementation(async (root, value: NotebookSnapshot) => {
+      if (root === a.root && value.page.revision === 1) { started.resolve(); await gate.promise; }
+      return result({ ...value, page: { ...value.page, revision: value.page.revision + 1 } });
+    });
+    a.addTypstBlock();
+    await started.promise;
+    b.addTypstBlock();
+    a.addTypstBlock();
+    expect(await b.persist()).toBe(true);
+    expect(a.unsavedEdits).toBe(true);
+    expect(b.unsavedEdits).toBe(false);
+    gate.resolve();
+    expect(await a.persistForClose()).toBe(true);
+    expect(ipc.commit.mock.calls.map(([root, next]) => [root, next.page.revision, next.blocks.length]))
+      .toEqual([["old", 1, 1], ["other", 1, 1], ["old", 2, 2]]);
+    expect(a.activeSnapshot?.page.revision).toBe(3);
+    expect(b.activeSnapshot?.page.revision).toBe(2);
+  });
+
+  it("disconnecting one observer keeps the other view of the same page resident", () => {
+    const { session } = workspace();
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private callback: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe() { this.callback([{ isIntersecting: true }]); }
+      disconnect() {}
+    });
+    const bounds = () => ({ top: 0, bottom: 500, left: 0, right: 400 });
+    const first = { getBoundingClientRect: bounds } as HTMLElement;
+    const second = { getBoundingClientRect: bounds } as HTMLElement;
+    const pane = (page: HTMLElement) => ({ contains: (node: HTMLElement) => node === page, getBoundingClientRect: bounds }) as HTMLElement;
+    const one = session.observePage(first, "page-001", pane(first));
+    const two = session.observePage(second, "page-001", pane(second));
+    one.destroy();
+    expect(session.centerPage(pane(second))).toBe("page-001");
+    expect(session.centerPage(pane(first))).toBeNull();
+    two.destroy();
+    expect(session.centerPage(pane(second))).toBeNull();
+  });
+});
+
 describe("notebook session coordination", () => {
   it("previews inherited paper across PDF pages and uses the default before page one", async () => {
     const { session } = workspace();

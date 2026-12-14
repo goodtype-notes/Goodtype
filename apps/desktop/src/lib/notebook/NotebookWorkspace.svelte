@@ -21,7 +21,7 @@
   import { selectionCrop, pdfRegion, selectedObjectTypes } from "../helper/crop";
   import NotebookPalette from "./NotebookPalette.svelte";
   import { createSession } from "./notebookSession.svelte";
-  import { createSelection } from "./selectionEditing.svelte";
+  import { createSelection, createWorkspaceClipboard } from "./selectionEditing.svelte";
   import { createNavigation } from "./viewportNavigation.svelte";
   import { patternLabel, shapeLabel, toolMessage, toolLabel } from "../i18n/labels";
   import { setLanguage, t, locale, formatNumber, displayLocale, notice, renderMessage, type UiText } from "../i18n";
@@ -117,6 +117,7 @@
     const root = destination.kind === "new"
       ? await handoffCreate(destination.parent, destination.name)
       : await handoffOpen(destination.path);
+    if (split && !await closeView(root === secondaryBook?.session.root ? 0 : 1)) throw new Error("handoff.openFailed");
     if (!await session.openNotebookAt(root, {createIfMissing:destination.kind === "new"})) throw new Error("handoff.openFailed");
     const reference = await handoffAccept(root,id,linkFolder);
     const starter = destination.kind === "new" ? session.activePageId : undefined;
@@ -124,38 +125,461 @@
     if (!await session.importPdf(position,starter,undefined,reference,id)) throw new Error("handoff.importFailed");
   }
 
-  const session = createSession({
-    flushCalculations: () => calculations.flush(),
-    calculationRunning: () => calculations.runningIn(session.root),
-    forgetCalculations: (root) => calculations.forgetRoot(root),
-    calculationHistory: (undo, pageScope) => session.activeCalculation
-      ? calculations.history({ root: session.root, pageId: session.activePageId, reference: session.activeCalculation }, undo, pageScope)
-      : Promise.resolve(false),
-    calculationHistoryFlags: () => session.activeCalculation ? calculations.historyFor(session.root, session.activeCalculation) : { canUndo: false, canRedo: false },
-    get addPageOpen() { return addPageOpen; },
-    set addPageOpen(value) { addPageOpen = value; },
-    get collectMetrics() { return collectMetrics; },
-    get followPageText() { return followPageText; },
-    get message() { return message; },
-    get moreOpen() { return moreOpen; },
-    set moreOpen(value) { moreOpen = value; },
-    get navigation() { return navigation; },
-    get pageViewport() { return pageViewport; },
-    set pageViewport(value) { pageViewport = value; },
-    get paletteDragging() { return paletteDragging; },
-    get previews() { return previews; },
-    get resetWorkspaceEditors() { return resetWorkspaceEditors; },
-    get saveTemplate() { return saveTemplate; },
-    get selection() { return selection; },
-    get settings() { return settings; },
-    get shapeView() { return shapeView; },
-    get sideEditor() { return sideEditor; },
-    get sideEditorOpen() { return sideEditorOpen; },
-    get tauriAvailable() { return tauriAvailable; },
-    get tool() { return tool; },
-    set tool(value) { tool = value; },
-    get windowCloseInProgress() { return windowClose.closing; },
+  const tauriAvailable =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  import SplitLayout from "./SplitLayout.svelte";
+  import SplitChooser from "./SplitChooser.svelte";
+  import SplitPdf from "../pdf/SplitPdf.svelte";
+  import type { SplitTarget, Side } from "./splitView";
+  type Book = {
+    session: ReturnType<typeof createSession>;
+    selection: ReturnType<typeof createSelection>;
+    compileTypst: (id: string, request: TypstCompileRequest) => Promise<void>;
+    activeBlockViews: BlockView[];
+    activeResults: Record<string, TypstCompileResult | null>;
+    dispose: () => void;
+  };
+  type View = {
+    zoom: number;
+    visibleId?: string;
+    updateTitle?: () => void;
+    workspace?: HTMLElement;
+    pageViewport?: HTMLElement;
+    pageFrame?: HTMLElement;
+    navigation: ReturnType<typeof createNavigation>;
+    trackActiveFrame: (node: HTMLElement, active: boolean) => { update(value: boolean): void; destroy(): void };
+  };
+
+  function createView(owner: () => Book): View {
+    const view = $state<View>({ zoom: 1 } as View);
+    const navigation = createNavigation({
+      get addPage() { return owner().session.addPage; },
+      get busy() { return owner().session.busy; },
+      set busy(value) { owner().session.busy = value; },
+      get canRedo() { return owner().session.canRedo; },
+      get canUndo() { return owner().session.canUndo; },
+      get collectMetrics() { return collectMetrics; },
+      get directObjectInput() { return owner().selection.directObjectInput; },
+      set directObjectInput(value) { owner().selection.directObjectInput = value; },
+      get notebookManifest() { return owner().session.notebookManifest; },
+      get openContextMenu() { return owner().session.pageInputLocked ? () => {} : owner().selection.openContextMenu; },
+      get pageFrame() { return view.pageFrame; },
+      set pageFrame(value) { view.pageFrame = value; },
+      get pageOpen() { return owner().session.pageOpen; },
+      get pageViewport() { return view.pageViewport; },
+      set pageViewport(value) { view.pageViewport = value; },
+      get routeHistory() { return owner().session.routeHistory; },
+      // While stamping, a navigating finger pans or places; it never grabs the object under it.
+      get routeObjectPointer() { return shapeStamp || owner().session.pageInputLocked ? () => {} : owner().selection.routeObjectPointer; },
+      get scheduleFocus() { return activeView === view ? owner().session.scheduleFocus : () => {}; },
+      get scheduleResidency() { return owner().session.scheduleResidency; },
+      get settings() { return settings; },
+      get tauriAvailable() { return tauriAvailable; },
+      get tool() { return tool; },
+      get transactionFailed() { return owner().session.transactionFailed; },
+      get workspace() { return view.workspace; },
+      set workspace(value) { view.workspace = value; },
+      get zoom() { return view.zoom; },
+      set zoom(value) { view.zoom = value; },
+      get zoomFrameMs() { return zoomFrameMs; },
+      set zoomFrameMs(value) { zoomFrameMs = value; },
+    });
+
+    /// Tracks the frame of whichever page currently has edit focus, so zoom-to-point keeps working
+    /// now that every page renders through one structure.
+    function trackActiveFrame(node: HTMLElement, isActive: boolean) {
+      if (isActive) view.pageFrame = node;
+      return {
+        update(nextActive: boolean) {
+          if (nextActive) view.pageFrame = node;
+          else if (view.pageFrame === node) view.pageFrame = undefined;
+        },
+        destroy() {
+          if (view.pageFrame === node) view.pageFrame = undefined;
+        },
+      };
+    }
+    view.navigation = navigation;
+    view.trackActiveFrame = trackActiveFrame;
+    return view;
+  }
+
+  // Session, selection, compilation and history have one lifetime per open root.
+  // Both viewports of one notebook resolve to this same owner.
+  function createBook(): Book {
+    function target(): View {
+      if (activeBook.session === session) return activeView;
+      return secondaryBook?.session === session ? secondView : firstView;
+    }
+    const previews = createNotebookPreviews(tauriAvailable, ms => { if (collectMetrics) compileMs = ms; });
+    const session = createSession({
+      flushCalculations: () => calculations.flush(),
+      calculationRunning: () => calculations.runningIn(session.root),
+      forgetCalculations: (root) => calculations.forgetRoot(root),
+      calculationHistory: (undo, pageScope) => session.activeCalculation
+        ? calculations.history({ root: session.root, pageId: session.activePageId, reference: session.activeCalculation }, undo, pageScope)
+        : Promise.resolve(false),
+      calculationHistoryFlags: () => session.activeCalculation ? calculations.historyFor(session.root, session.activeCalculation) : { canUndo: false, canRedo: false },
+      get addPageOpen() { return addPageOpen; },
+      set addPageOpen(value) { addPageOpen = value; },
+      get collectMetrics() { return collectMetrics; },
+      get followPageText() { return activeBook.session === session ? followPageText : () => {}; },
+      get message() { return message; },
+      get moreOpen() { return moreOpen; },
+      set moreOpen(value) { moreOpen = value; },
+      get navigation() { return target().navigation; },
+      get pageViewport() { return target().pageViewport; },
+      set pageViewport(value) { target().pageViewport = value; },
+      get paletteDragging() { return paletteDragging; },
+      get previews() { return previews; },
+      get resetWorkspaceEditors() { return activeBook.session === session ? resetWorkspaceEditors : () => {}; },
+      get saveTemplate() { return activeBook.session === session ? saveTemplate : async () => true; },
+      get selection() { return selection; },
+      get settings() { return settings; },
+      get shapeView() { return shapeView; },
+      get sideEditor() { return sideEditor; },
+      get sideEditorOpen() { return sideEditorOpen; },
+      get tauriAvailable() { return tauriAvailable; },
+      get tool() { return tool; },
+      set tool(value) { tool = value; },
+      get windowCloseInProgress() { return windowClose.closing; },
+    });
+
+    const selection = createSelection({
+      get regionBounds() { return region ? {left:region.x,top:region.y,right:region.x+region.width,bottom:region.y+region.height} : null; },
+      get activeInkLayerId() { return session.activeInkLayerId; },
+      set activeInkLayerId(value) { session.activeInkLayerId = value; },
+      get activeInkLayerPath() { return session.activeInkLayerPath; },
+      set activeInkLayerPath(value) { session.activeInkLayerPath = value; },
+      get activePageId() { return session.activePageId; },
+      get activeSnapshot() { return session.activeSnapshot; },
+      addCopiedGroups: (groups) => session.addCopiedGroups(groups),
+      set activeSnapshot(value) { session.activeSnapshot = value; },
+      get changeStrokes() { return session.changeStrokes; },
+      get closeToolCard() { return closeToolCard; },
+      get editContext() { return session.editContext; },
+      get images() { return session.images; },
+      set images(value) { session.images = value; },
+      get message() { return message; },
+      get navigation() { return target().navigation; },
+      get nextReadingOrder() { return session.nextReadingOrder; },
+      get nextVisualZIndex() { return session.nextVisualZIndex; },
+      get pageFrame() { return target().pageFrame; },
+      get pageInputLocked() { return session.pageInputLocked; },
+      get pointerMapping() { return pointerMapping; },
+      get queueCommit() { return session.queueCommit; },
+      get root() { return session.root; },
+      get scheduleInkCommit() { return session.scheduleInkCommit; },
+      get selectedShapes() { return selectedShapes; },
+      get settings() { return settings; },
+      get shapes() { return session.shapes; },
+      set shapes(value) { session.shapes = value; },
+      get status() { return session.status; },
+      set status(value) { session.status = value; },
+      get strokes() { return session.strokes; },
+      set strokes(value) { session.strokes = value; },
+      get tauriAvailable() { return tauriAvailable; },
+      get tool() { return tool; },
+      set tool(value) { tool = value; },
+      get typstBlocks() { return session.typstBlocks; },
+      set typstBlocks(value) { session.typstBlocks = value; },
+      get workspace() { return target().workspace; },
+      set workspace(value) { target().workspace = value; },
+      get zooming() { return target().navigation.zooming; },
+      get zoom() { return target().zoom; },
+      set zoom(value) { target().zoom = value; },
+    }, clipboard);
+
+    // The page being edited renders through the same surface as its neighbours, so its state is
+    // projected into the same view model they use.
+    const activeBlockViews: BlockView[] = $derived(
+      selection.previewBlocks.map(({ transform, result: _result, ...block }) => ({ ...block, ...transform })),
+    );
+
+    const activeResults: Record<string, TypstCompileResult | null> = $derived(
+      Object.fromEntries([
+        ...session.typstBlocks.map((block) => [block.id, block.result] as const),
+        ...(session.pageTypst ? [[session.pageTypst.id, session.pageTypst.result] as const] : []),
+      ]),
+    );
+
+
+    async function compileTypst(id: string, request: TypstCompileRequest) {
+      const requestRoot = session.root, requestGeneration = session.notebookGeneration, pageId = session.activePageId;
+      const result = await previews.compile({ root: requestRoot, pageId, blockId: id,
+        current: () => session.root === requestRoot && session.notebookGeneration === requestGeneration && session.activePageId === pageId }, request, true);
+      if (!result) return;
+      if (session.pageTypst?.id === id) session.pageTypst = { ...session.pageTypst, result };
+      else session.typstBlocks = session.typstBlocks.map(block => block.id === id ? { ...block, result } : block);
+    }
+
+    function shapeView(draft: ShapeDraft, overrides: Partial<ShapeView> = {}): ShapeView {
+      return {
+        id: crypto.randomUUID(),
+        x: draft.x,
+        y: draft.y,
+        rotation: draft.rotation,
+        scale: 1,
+        zIndex: session.nextVisualZIndex(),
+        readingOrder: session.nextReadingOrder(),
+        geometry: draft.geometry,
+        style: draft.style,
+        ...overrides,
+      };
+    }
+
+    return {
+      session, selection, compileTypst,
+      get activeBlockViews() { return activeBlockViews; },
+      get activeResults() { return activeResults; },
+      dispose() { previews.dispose(); session.dispose(pdf?.root === session.root); selection.dispose(); },
+    };
+  }
+
+  let side = $state<Side>(0);
+  let split = $state(false);
+  let pdf = $state<Extract<SplitTarget, {kind: "pdf"}>>();
+  import { releasePdfDocuments } from "../pdf/document";
+  // A PDF may outlive its notebook when the editable pane changes.
+  $effect(() => {
+    const owner = pdf?.root;
+    return () => {
+      if (owner && !bookAt(owner)) void releasePdfDocuments(owner);
+    };
   });
+  let chooser = $state<Side | null>(null);
+  let changingSplit = $state(false);
+  let secondaryBook = $state.raw<Book>();
+  const firstView: View = createView(() => firstBook);
+  const secondView: View = createView(() => secondaryBook ?? firstBook);
+  function newBook(): Book {
+    let book!: Book;
+    const stop = $effect.root(() => { book = createBook(); });
+    const dispose = book.dispose;
+    book.dispose = () => { stop(); dispose(); };
+    return book;
+  }
+  const clipboard = createWorkspaceClipboard();
+  let firstBook = $state.raw<Book>(newBook());
+  const activeBook: Book = $derived(side === 1 && secondaryBook ? secondaryBook : firstBook);
+  const activeView: View = $derived(side === 1 ? secondView : firstView);
+  const session = $derived(activeBook.session);
+  const selection = $derived(activeBook.selection);
+  // Calculation documents and editor states are already keyed by notebook root.
+  const calculations = createCalculationWorkspace(
+    (pageId, document, action, root) => bookAt(root)?.session.calculationSaved(pageId, document, action, root),
+    (pageId, value, root) => bookAt(root)?.session.calculationHeight(pageId, value, root),
+  );
+  const mountCalculationEditor = calculations.mountEditor;
+  const navigation = $derived(activeView.navigation);
+  const pageViewport = $derived(activeView.pageViewport);
+  const pageFrame = $derived(activeView.pageFrame);
+  const workspace = $derived(activeView.workspace);
+  let paletteWorkspace = $state<HTMLElement>();
+  function liveBooks() { return secondaryBook ? [firstBook, secondaryBook] : [firstBook]; }
+  function bookAt(root: string) { return liveBooks().find(b => b.session.root === root); }
+  async function rememberViews() {
+    if (!tauriAvailable) return;
+    try {
+      await recordNotebookSession(firstBook.session.openTabs.map(t => t.root), session.root);
+    } catch (error) {
+      session.status = notice("workspace.couldNotOpenTheNotebook", {value1: message(error)});
+    }
+  }
+
+  function pickPane(which: Side | null) {
+    if (!changingSplit) chooser = which;
+  }
+  function inPicker(event: Event) {
+    return event.target instanceof Element && !!event.target.closest(".picker-body");
+  }
+  function pasteIntoActive(event: ClipboardEvent) { if (!inPicker(event)) void selection.handlePaste(event); }
+  function resetBookContext() {
+    resetWorkspaceEditors();
+    aiPanelOpen = false;
+    codexSelection = null;
+    region = null;
+    dismissPath();
+  }
+  function activateSide(next: Side) {
+    if (chooser === next || side === next || !split || pdf || changingSplit) return;
+    if (secondaryBook) {
+      // No source editor or assistant attachment is transferred to a different root.
+      if (sideEditorStyle) {
+        session.status = notice("split.finishEditor");
+        return;
+      }
+      resetBookContext();
+    }
+    side = next;
+    selection.scheduleSelectionToolbar();
+    navigation.unlockPageFocus();
+    session.scheduleFocus(0);
+  }
+
+  async function saveAll() {
+    let saved = true;
+    for (const book of liveBooks()) {
+      if (!await book.session.persistForClose()) saved = false;
+    }
+    return saved;
+  }
+  function lockBooks() {
+    const releases = liveBooks().map(book => book.session.holdPageInput());
+    return () => releases.forEach(release => release());
+  }
+  async function switchView(change: () => Promise<boolean>) {
+    if (changingSplit || windowClose.closing || liveBooks().some(b => b.session.busy)) return false;
+    if (sideEditorStyle) {
+      session.status = notice("split.finishEditor");
+      return false;
+    }
+    const before = activeBook;
+    changingSplit = true;
+    const unlock = lockBooks();
+    try {
+      if (tauriAvailable && !await saveAll()) return false;
+      const changed = await change();
+      if (before !== activeBook) resetBookContext();
+      return changed;
+    } finally {
+      unlock();
+      changingSplit = false;
+    }
+  }
+  function watchViewport(node: HTMLElement, view: View) {
+    // When the page fits, its frame stays centered in the content box. The pan
+    // gutter is still real scrollable space outside that box.
+    let width = 0;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (!node.clientWidth) return;
+      const next = node.clientWidth;
+      const paper = node.querySelector<HTMLElement>(".page-frame");
+      if (paper && width !== next) {
+        const gutter = node.firstElementChild ? parseFloat(getComputedStyle(node.firstElementChild).paddingLeft) : 0;
+        const center = (size:number) => gutter + Math.max(0, paper.offsetWidth - size) / 2;
+        node.scrollLeft = center(next) + (width ? node.scrollLeft - center(width) : 0);
+      }
+      width = next;
+    });
+    observer.observe(node);
+    const update = () => {
+      if (frame || !split) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const id = (view === firstView ? firstBook : secondaryBook ?? firstBook).session.centerPage(node);
+        if (id) view.visibleId = id;
+      });
+    };
+    view.updateTitle = update;
+    node.addEventListener("scroll", update);
+    return { destroy() { if (view.updateTitle === update) view.updateTitle = undefined; observer.disconnect(); cancelAnimationFrame(frame); node.removeEventListener("scroll", update); } };
+  }
+  function reveal(view: View, pageId: string) {
+    const page = view.pageViewport?.querySelector<HTMLElement>(`[data-page-id="${CSS.escape(pageId)}"]`);
+    if (page) {
+      view.visibleId = pageId;
+      page.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    }
+  }
+  function titleFor(book: Book, view: View) {
+    const n = book.session.pageEntries.findIndex(entry => entry.id === view.visibleId);
+    const status = book.session.transactionFailed ? $t("workspace.needsAttention") : pending(book.session) ? $t("workspace.localSaving") : "";
+    return (status ? status + " · " : "") + book.session.notebookTitle + " · " + $t("workspace.page", { value2: n >= 0 ? n + 1 : book.session.activePageNumber() });
+  }
+
+  async function chooseView(target: SplitTarget, destination: Side = chooser ?? 1) {
+    return switchView(async () => {
+      const current = firstBook;
+      const right = secondaryBook ?? current;
+      let next = bookAt(target.root);
+      if (!next) {
+        const candidate = newBook();
+        candidate.session.openTabs = [...current.session.openTabs];
+        if (!await candidate.session.openNotebookAt(target.root, { skipCurrentPersist: true, background: true })) {
+          candidate.dispose();
+          return false;
+        }
+        next = candidate;
+        current.session.openTabs = next.session.openTabs;
+      }
+      const previous = liveBooks();
+      if (destination === 0) {
+        firstBook = next;
+        secondaryBook = pdf || right === next ? undefined : right;
+      } else {
+        pdf = target.kind === "pdf" ? target : undefined;
+        secondaryBook = pdf || next === current ? undefined : next;
+        split = true;
+      }
+      if (secondaryBook) secondaryBook.session.openTabs = firstBook.session.openTabs;
+      if (pdf || (side === destination && target.kind === "book")) side = 0;
+      chooser = null;
+      await tick();
+      for (const book of previous) if (!liveBooks().includes(book)) book.dispose();
+      if (!pdf || destination === 0) {
+        const view = destination === 0 ? firstView : secondView;
+        const id = target.kind === "page" ? target.id : next.session.activePageId;
+        reveal(view, id);
+        if (view === activeView) {
+          view.navigation.unlockPageFocus();
+          next.session.scheduleFocus(0);
+        }
+      }
+      await rememberViews();
+      return true;
+    });
+  }
+
+  async function closeView(closing: Side) {
+    return switchView(async () => {
+      const keepRight = closing === 0 && !pdf;
+      const scroll = secondView.pageViewport;
+      const position = scroll && { top: scroll.scrollTop, left: scroll.scrollLeft };
+      const discarded = keepRight && secondaryBook ? firstBook : secondaryBook;
+      if (keepRight && secondaryBook) firstBook = secondaryBook;
+      secondaryBook = undefined;
+      side = 0;
+      chooser = null;
+      split = false;
+      pdf = undefined;
+      if (keepRight) {
+        firstView.zoom = secondView.zoom;
+        firstView.visibleId = secondView.visibleId;
+      }
+      await tick();
+      discarded?.dispose();
+      if (keepRight && position) firstView.pageViewport?.scrollTo(position);
+      firstView.navigation.unlockPageFocus();
+      firstBook.session.scheduleFocus(0);
+      await rememberViews();
+      return true;
+    });
+  }
+
+  async function selectTab(root: string) {
+    chooser = null;
+    if (split) {
+      if (root === firstBook.session.root || root === secondaryBook?.session.root) {
+        activateSide(root === firstBook.session.root ? 0 : 1);
+        return true;
+      }
+      if (!await closeView(1)) return false;
+    }
+    return firstBook.session.openNotebookAt(root);
+  }
+  async function closeTab(root: string) {
+    chooser = null;
+    if (split && bookAt(root) && !await closeView(root === firstBook.session.root && secondaryBook ? 0 : 1)) return;
+    await firstBook.session.closeNotebookTab(root);
+    if (secondaryBook) secondaryBook.session.openTabs = firstBook.session.openTabs;
+  }
+  async function showLibrary() {
+    chooser = null;
+    if (!split || await closeView(1)) await firstBook.session.showLibrary();
+  }
+
 
   import { openPage as readHelperPage } from "../ipc/notebook";
   let summaryDraft = $state<{ pageId: string; prompt: string; version: number }>();
@@ -236,7 +660,7 @@
   let codexSelection = $state<{ share: SharePayload; anchor: { left: number; top: number } } | null>(null);
   $effect(() => {
     const handler = (event: KeyboardEvent) => {
-      if (event.ctrlKey && event.shiftKey && event.code === "Space" && (event.target as HTMLElement)?.closest(".cm-editor") && calculations.selected && session.activeSnapshot?.page.calculation && codexAction) {
+      if (event.ctrlKey && event.shiftKey && event.code === "Space" && (event.target as HTMLElement)?.closest(".cm-editor") && calculations.selected?.root === session.root && calculations.selected.pageId === session.activePageId && session.activeSnapshot?.page.calculation && codexAction) {
         event.preventDefault(); event.stopPropagation();
         const ref = session.activeSnapshot.page.calculation;
         void askCellAI(calculations.selected.cellId, calculations.cellsFor(session.root, ref).map(c => c.id));
@@ -253,7 +677,7 @@
   });
   function askSelectedCellAI() {
     const ref = session.activeSnapshot?.page.calculation;
-    if (!ref || !calculations.selected || calculations.selected.pageId !== session.activePageId) return;
+    if (!ref || !calculations.selected || calculations.selected.root !== session.root || calculations.selected.pageId !== session.activePageId) return;
     if (!codexAction) { void explainAISetup(); return; }
     void askCellAI(calculations.selected.cellId, calculations.cellsFor(session.root, ref).map(c => c.id));
   }
@@ -327,88 +751,6 @@
     ? session.typstBlocks.find(block => block.id === codexSelection?.share.objectIds[0])?.source.replace(/\s+/g, " ").trim().slice(0, 120)
     : undefined);
 
-  const observePage = session.observePage;
-
-  const calculations = createCalculationWorkspace((pageId, document, action, root) => session.calculationSaved(pageId, document, action, root), (pageId, value, root) => session.calculationHeight(pageId, value, root));
-  const mountCalculationEditor = calculations.mountEditor;
-  const selection = createSelection({
-    get regionBounds() { return region ? {left:region.x,top:region.y,right:region.x+region.width,bottom:region.y+region.height} : null; },
-    get activeInkLayerId() { return session.activeInkLayerId; },
-    set activeInkLayerId(value) { session.activeInkLayerId = value; },
-    get activeInkLayerPath() { return session.activeInkLayerPath; },
-    set activeInkLayerPath(value) { session.activeInkLayerPath = value; },
-    get activePageId() { return session.activePageId; },
-    get activeSnapshot() { return session.activeSnapshot; },
-    addCopiedGroups: (groups) => session.addCopiedGroups(groups),
-    set activeSnapshot(value) { session.activeSnapshot = value; },
-    get changeStrokes() { return session.changeStrokes; },
-    get closeToolCard() { return closeToolCard; },
-    get editContext() { return session.editContext; },
-    get images() { return session.images; },
-    set images(value) { session.images = value; },
-    get message() { return message; },
-    get navigation() { return navigation; },
-    get nextReadingOrder() { return session.nextReadingOrder; },
-    get nextVisualZIndex() { return session.nextVisualZIndex; },
-    get pageFrame() { return pageFrame; },
-    get pageInputLocked() { return session.pageInputLocked; },
-    get pointerMapping() { return pointerMapping; },
-    get queueCommit() { return session.queueCommit; },
-    get root() { return session.root; },
-    get scheduleInkCommit() { return session.scheduleInkCommit; },
-    get selectedShapes() { return selectedShapes; },
-    get settings() { return settings; },
-    get shapes() { return session.shapes; },
-    set shapes(value) { session.shapes = value; },
-    get status() { return session.status; },
-    set status(value) { session.status = value; },
-    get strokes() { return session.strokes; },
-    set strokes(value) { session.strokes = value; },
-    get tauriAvailable() { return tauriAvailable; },
-    get tool() { return tool; },
-    set tool(value) { tool = value; },
-    get typstBlocks() { return session.typstBlocks; },
-    set typstBlocks(value) { session.typstBlocks = value; },
-    get workspace() { return workspace; },
-    set workspace(value) { workspace = value; },
-    get zooming() { return navigation.zooming; },
-    get zoom() { return zoom; },
-    set zoom(value) { zoom = value; },
-  });
-
-  const navigation = createNavigation({
-    get addPage() { return session.addPage; },
-    get busy() { return session.busy; },
-    set busy(value) { session.busy = value; },
-    get canRedo() { return session.canRedo; },
-    get canUndo() { return session.canUndo; },
-    get collectMetrics() { return collectMetrics; },
-    get directObjectInput() { return selection.directObjectInput; },
-    set directObjectInput(value) { selection.directObjectInput = value; },
-    get notebookManifest() { return session.notebookManifest; },
-    get openContextMenu() { return session.pageInputLocked ? () => {} : selection.openContextMenu; },
-    get pageFrame() { return pageFrame; },
-    set pageFrame(value) { pageFrame = value; },
-    get pageOpen() { return session.pageOpen; },
-    get pageViewport() { return pageViewport; },
-    set pageViewport(value) { pageViewport = value; },
-    get routeHistory() { return session.routeHistory; },
-    // While stamping, a navigating finger pans or places; it never grabs the object under it.
-    get routeObjectPointer() { return shapeStamp || session.pageInputLocked ? () => {} : selection.routeObjectPointer; },
-    get scheduleFocus() { return session.scheduleFocus; },
-    get scheduleResidency() { return session.scheduleResidency; },
-    get settings() { return settings; },
-    get tauriAvailable() { return tauriAvailable; },
-    get tool() { return tool; },
-    get transactionFailed() { return session.transactionFailed; },
-    get workspace() { return workspace; },
-    set workspace(value) { workspace = value; },
-    get zoom() { return zoom; },
-    set zoom(value) { zoom = value; },
-    get zoomFrameMs() { return zoomFrameMs; },
-    set zoomFrameMs(value) { zoomFrameMs = value; },
-  });
-
   // Preview requests and template drafts have instance-local owners in lib/editor.
 
   const ERASER_SIZE_OPTIONS = $derived([
@@ -417,8 +759,6 @@
     { id: "large" as const, label: $t("workspace.large"), diameter: 26 },
   ]);
   const collectMetrics = $derived($developerMode);
-  const tauriAvailable =
-    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   let presetBusy = $state(false);
   /** What Windows can recognize here; null until asked, or outside the desktop app. */
   let recognition = $state<RecognitionCapabilities | null>(null);
@@ -453,7 +793,7 @@
       if (request === addonCommandRequest) contributions = found;
     }).catch(() => { /* Keep the last successful list. */ });
   };
-  let zoom = $state(1);
+  let zoom = $derived(activeView.zoom);
   let tool = $state<InkTool>("pen");
   let activeAddonTool = $state<{ addonId: string; toolId: string } | null>(null);
   const addonTools = $derived(contributions.filter((addon) => addon.enabled)
@@ -542,26 +882,7 @@
   let strokeMetrics = $state<StrokePerformance[]>([]);
   let compileMs = $state<number | null>(null);
   let zoomFrameMs = $state<number | null>(null);
-  const previews = createNotebookPreviews(tauriAvailable, ms => { if (collectMetrics) compileMs = ms; });
-  let workspace = $state<HTMLElement>();
   let paletteElement = $state<HTMLElement>();
-  let pageViewport = $state<HTMLElement>();
-  let pageFrame = $state<HTMLElement>();
-
-  // The page being edited renders through the same surface as its neighbours, so its state is
-  // projected into the same view model they use.
-  const activeBlockViews: BlockView[] = $derived(
-    selection.previewBlocks.map(({ transform, result: _result, ...block }) => ({ ...block, ...transform })),
-  );
-  const activePageTypstView: PageTypstView | null = $derived(session.pageTypst);
-  const activeResults: Record<string, TypstCompileResult | null> = $derived(
-    Object.fromEntries([
-      ...session.typstBlocks.map((block) => [block.id, block.result] as const),
-      ...(session.pageTypst ? [[session.pageTypst.id, session.pageTypst.result] as const] : []),
-    ]),
-  );
-  const activeImageViews: ImageView[] = $derived(selection.previewImages);
-
   // Full-height source view beside the canvas. It is a sibling of the canvas region rather than
   // an overlay, so the canvas genuinely narrows — and the palette, which is positioned inside
   // that region, follows the paper instead of colliding with the panel.
@@ -594,14 +915,11 @@
     report: (message) => { session.status = message; },
   });
   const { open: openTemplate, update: updateTemplate, flush: saveTemplate, close: closeTemplate } = templateEditor;
-  const saveNeedsAttention = $derived(session.transactionFailed || templateEditor.error !== "");
-  const savePending = $derived(
-    session.pendingTransactions > 0 ||
-      session.inkPending ||
-      session.typstDirty ||
-      session.pendingNeighborPages.size > 0 ||
-      !!templateEditor.draft?.dirty,
-  );
+  function pending(owner: Book["session"]) {
+    return owner.pendingTransactions > 0 || owner.inkPending || owner.typstDirty || owner.pendingNeighborPages.size > 0;
+  }
+  const saveNeedsAttention = $derived(liveBooks().some(book => book.session.transactionFailed) || templateEditor.error !== "");
+  const savePending = $derived(liveBooks().some(book => pending(book.session)) || !!templateEditor.draft?.dirty);
   let sideEditorBlockId = $state<string | null>(null);
   let sideEditorPageText = $state(false);
   /// The page a pinned movable block belongs to. Page text instead follows the active page.
@@ -780,20 +1098,6 @@
     void tick().then(() => sideEditor?.focus());
   }
 
-  /// Tracks the frame of whichever page currently has edit focus, so zoom-to-point keeps working
-  /// now that every page renders through one structure.
-  function trackActiveFrame(node: HTMLElement, isActive: boolean) {
-    if (isActive) pageFrame = node;
-    return {
-      update(nextActive: boolean) {
-        if (nextActive) pageFrame = node;
-        else if (pageFrame === node) pageFrame = undefined;
-      },
-      destroy() {
-        if (pageFrame === node) pageFrame = undefined;
-      },
-    };
-  }
   let paletteDock = $state<PaletteDock>("bottom");
   let paletteDragging = $state(false);
   let penPreset = $state<1 | 2>(1);
@@ -1453,26 +1757,27 @@
   let destroyed = false;
   const windowClose = createWindowCloseHandler({
     saveSettings: flushSettings,
-    saveNotebook: session.persistForClose,
+    saveNotebook: saveAll,
     rememberPage: async () => {
-      if (session.notebookChosen && session.root) {
-        await recordNotebookPage(session.root, session.activePageId).catch(() => {});
+      for (const {session: owner} of liveBooks()) {
+        if (owner.notebookChosen && owner.root) await recordNotebookPage(owner.root, owner.activePageId).catch(() => {});
       }
+      if (split) await rememberViews();
     },
     destroy: async () => { await getCurrentWindow().destroy(); },
     failed: error => { session.status = notice("workspace.theNotebookIsSafeButTheWindow", { value1: message(error) }); },
-    holdInput: session.holdPageInput,
-    unsaved: () => session.unsavedEdits,
+    holdInput: lockBooks,
+    unsaved: () => liveBooks().some(book => book.session.unsavedEdits),
   });
 
   onMount(() => {
     void initialize();
     window.addEventListener("keydown", historyShortcut);
     // On the window, not on <main>: with focus on the body a paste never reaches <main>.
-    window.addEventListener("paste", selection.handlePaste);
+    window.addEventListener("paste", pasteIntoActive);
     window.addEventListener("resize", onResizeToolbar);
     if (tauriAvailable) {
-      void listenPresetChanges(session.presetChanged)
+      void listenPresetChanges(change => { firstBook.session.presetChanged(change); secondaryBook?.session.presetChanged(change); })
         .then(remove => {
           if (destroyed) remove();
           else removePresetListener = remove;
@@ -1499,17 +1804,17 @@
     dismissPath();
     destroyed = true;
     clearTimeout(settingsSaveTimer);
-    calculations.dispose();
     templateEditor.dispose();
-    previews.dispose();
-    session.dispose();
-    selection.dispose();
-    navigation.dispose();
+    calculations.dispose();
+    pdf = undefined;
+    for (const book of liveBooks()) book.dispose();
+    firstView.navigation.dispose();
+    secondView.navigation.dispose();
     if (metricsTimer) clearTimeout(metricsTimer);
     removeCloseListener?.();
     removePresetListener?.();
     window.removeEventListener("keydown", historyShortcut);
-    window.removeEventListener("paste", selection.handlePaste);
+    window.removeEventListener("paste", pasteIntoActive);
     window.removeEventListener("resize", onResizeToolbar);
     window.removeEventListener(ADDON_AVAILABILITY_CHANGED, loadAddonCommands);
     window.removeEventListener(ADDON_AVAILABILITY_CHANGED, loadPacks);
@@ -1663,6 +1968,7 @@
    */
   function menuSections(): MenuSection[] {
     const many = session.pageCount > 1;
+    const paper = session.activeBackground;
     if (!session.pageOpen) {
       return [
         {
@@ -1685,6 +1991,11 @@
             kind: "action" as const, id: "addon-insert", label: $t("addons.contributions.insertTitle"),
             icon: "M12 5v14M5 12h14",
             onSelect: () => { formRun = { entries: entries("insert-form"), pageId: session.activePageId, root: session.root }; },
+          }] : []),
+          ...(paper.kind === "pdf" && session === firstBook.session ? [{
+            kind: "action" as const, id: "pdf-beside", label: $t("split.openPdf"),
+            icon: "M3 4h18v16H3zM12 4v16",
+            onSelect: () => void chooseView({kind:"pdf",root:session.root,sourcePath:paper.sourcePath,initialPage:paper.page}),
           }] : []),
           { kind: "action", id: "duplicate", label: $t("workspace.duplicatePage"), icon: "M9 9h10v12H9zM5 15V3h10v2", onSelect: session.duplicateActivePage },
         ],
@@ -1813,15 +2124,6 @@
         })),
       })),
     ];
-  }
-
-  async function compileTypst(id: string, request: TypstCompileRequest) {
-    const requestRoot = session.root, requestGeneration = session.notebookGeneration, pageId = session.activePageId;
-    const result = await previews.compile({ root: requestRoot, pageId, blockId: id,
-      current: () => session.root === requestRoot && session.notebookGeneration === requestGeneration && session.activePageId === pageId }, request, true);
-    if (!result) return;
-    if (session.pageTypst?.id === id) session.pageTypst = { ...session.pageTypst, result };
-    else session.typstBlocks = session.typstBlocks.map(block => block.id === id ? { ...block, result } : block);
   }
 
   /** Where "Eraser goes back to your pen" returns to. Only an eraser picked by hand sets it. */
@@ -2199,7 +2501,7 @@
     const placed = placeFloatingToolbar(
       { left: menu.x, top: menu.y, right: menu.x, bottom: menu.y, width: 0, height: 0 },
       bar.getBoundingClientRect(),
-      workspace.getBoundingClientRect(),
+      workspace.getBoundingClientRect(), 10, 12, [], paletteWorkspace?.getBoundingClientRect(),
     );
     selection.contextBarPosition = { left: placed.left, top: placed.top, ready: true };
   });
@@ -2218,21 +2520,6 @@
       patternSpacing: tool === "shape" ? settings.shapePatternSpacing : inkPatternSpacing(),
       ...(tool === "shape" && settings.shapeKind === "line" && settings.shapeEndCap !== "none"
         ? { endCap: settings.shapeEndCap } : {}),
-    };
-  }
-
-  function shapeView(draft: ShapeDraft, overrides: Partial<ShapeView> = {}): ShapeView {
-    return {
-      id: crypto.randomUUID(),
-      x: draft.x,
-      y: draft.y,
-      rotation: draft.rotation,
-      scale: 1,
-      zIndex: session.nextVisualZIndex(),
-      readingOrder: session.nextReadingOrder(),
-      geometry: draft.geometry,
-      style: draft.style,
-      ...overrides,
     };
   }
 
@@ -2442,7 +2729,11 @@
   });
 
   function historyShortcut(event: KeyboardEvent) {
-    if (formRun || event.defaultPrevented || addonsOpen) return;
+    if (chooser !== null && !event.defaultPrevented && event.key === "Escape") {
+      pickPane(null);
+      return;
+    }
+    if (inPicker(event) || changingSplit || formRun || event.defaultPrevented || addonsOpen) return;
     if (event.key === "Escape" && activeAddonTool) {
       if (addonCard) closeAddonCard();
       else activateTool(tool);
@@ -2470,13 +2761,13 @@
         const next = cycledTab(session.openTabs, session.root, event.shiftKey ? -1 : 1);
         if (next) {
           event.preventDefault();
-          void session.openNotebookAt(next);
+          void selectTab(next);
         }
         return;
       }
       if (event.key.toLowerCase() === "w" && session.openTabs.length > 0) {
         event.preventDefault();
-        void session.closeNotebookTab(session.root);
+        void closeTab(session.root);
         return;
       }
       const zoomShortcuts: Record<string, () => void> = {
@@ -2773,6 +3064,290 @@
   {/if}
 {/snippet}
 
+{#snippet canvas(book: Book, view: View, index: Side)}
+  {@const session = book.session}
+  {@const selection = book.selection}
+  {@const navigation = view.navigation}
+  {@const zoom = view.zoom}
+  {@const focused = side === index}
+  {@const trackActiveFrame = view.trackActiveFrame}
+  {@const observePage = (node: HTMLElement, id: string) => session.observePage(node, id, node.closest<HTMLElement>(".page-scroll-content") ?? undefined, () => view.updateTitle?.())}
+    <section
+      class="pane-canvas" onwheel={navigation.wheelZoom}
+      bind:this={view.workspace}
+      aria-label={$t("workspace.fixedPageWorkspace")}
+      onpointerdowncapture={event => {
+        if (event.pointerType === "touch" && !navigation.fingerDraws(event)) navigation.workspacePointerDown(event);
+        else if (side === index) surroundPointerDown(event);
+        else event.stopPropagation();
+      }}
+      oncontextmenu={event => { if (session.transactionFailed) event.preventDefault(); else selection.canvasContextMenu(event); }}
+      onkeydowncapture={blockFailedSaveTyping}
+      onbeforeinputcapture={blockFailedSaveTyping}
+      oncutcapture={blockFailedSaveTyping}
+      onpastecapture={blockFailedSaveTyping}
+      ondropcapture={blockFailedSaveTyping}
+      onclickcapture={blockFailedSaveClick}
+      ondblclickcapture={blockFailedSaveClick}
+      onpointermovecapture={event => focused ? surroundPointerMove(event) : navigation.workspacePointerMove(event)}
+      onpointerupcapture={event => focused ? surroundPointerEnd(event) : navigation.workspacePointerEnd(event)}
+      onpointercancelcapture={event => focused ? surroundPointerEnd(event) : navigation.workspacePointerEnd(event)}
+      onpointerleave={() => { if (!shapeDragging) hideShapeGhost(); }}
+      onlostpointercapture={event => {
+        if (groupPointer?.id === event.pointerId) surroundPointerEnd(event);
+        navigation.releasePagePointer(event);
+      }}
+    >
+      <div class="page-scroll-content" use:watchViewport={view} bind:this={view.pageViewport} onscroll={() => { if (focused) { session.lastScrollAt = performance.now(); selection.scheduleSelectionToolbar(); session.scheduleFocus(session.FOCUS_SETTLE_MS); } }}>
+        <div
+          class="page-pan-field"
+          class:pulling={navigation.pull !== null}
+          style:transform={navigation.pullShift > 0 ? `translateY(${-navigation.pullShift}px)` : undefined}
+        >
+        {#each session.pageEntries as entry, index (entry.id)}
+          {@const active = entry.id === session.activePageId}
+          <!-- The active page's own state wins; a neighbour that has loaded knows its real size,
+               and one that has not falls back to the manifest's hint so the scroller still
+               reserves the right amount of room for it. -->
+          {@const box = active ? session.activeGeometry : (entry.snapshot?.page.geometry ?? entry.geometry)}
+          <article
+            class:active-page={active}
+            class:calculation-stack-item={Boolean(entry.snapshot?.page.calculation)}
+            class="page-stack-item"
+            style:--page-zoom={zoom}
+            data-page-id={entry.id}
+            aria-label={$t("workspace.page4", { "value1": index + 1 })}
+            aria-current={active ? "page" : undefined}
+            use:observePage={entry.id}
+          >
+            <!-- The arrows sit on every page rather than only the one in view. They used to be
+                 mounted when a page became active, which made them pop in mid-scroll and — because
+                 this row is anchored by its right edge — shove the page number leftwards as they
+                 arrived. Two inert buttons cost less than that, and only the page you are on can
+                 be moved, so elsewhere they are disabled rather than absent. -->
+            <div class="page-number" class:idle={!active}>
+              <span>{$t("workspace.page", { "value2": index + 1 })}</span>
+              {#if !split && session.pageCount > 1}
+                <button type="button" title={$t("split.open")} aria-label={$t("split.beside", {number:index+1})}
+                  onclick={() => void chooseView({kind:"page", root:session.root, id:entry.id},1)}>◫</button>
+              {/if}
+              {#if session.pageCount > 1}
+                <button
+                  type="button"
+                  aria-label={$t("workspace.movePageUp2", { "value1": index + 1 })}
+                  title={active ? $t("workspace.movePageUpCtrlShiftPageUp") : $t("workspace.scrollToThisPageToMoveIt")}
+                  disabled={!active || index === 0 || session.busy}
+                  onclick={() => void session.moveActivePage(-1)}
+                >&uarr;</button>
+                <button
+                  type="button"
+                  aria-label={$t("workspace.movePageDown2", { "value1": index + 1 })}
+                  title={active ? $t("workspace.movePageDownCtrlShiftPageDown") : $t("workspace.scrollToThisPageToMoveIt")}
+                  disabled={!active || index === session.pageCount - 1 || session.busy}
+                  onclick={() => void session.moveActivePage(1)}
+                >&darr;</button>
+              {/if}
+            </div>
+            <div class="page-frame" use:trackActiveFrame={active} style:--page-zoom={zoom} style:--page-width={`${box.widthPt}px`} style:--page-height={`${box.heightPt}px`} style:width="calc(var(--page-width) * var(--page-zoom))" style:height="calc(var(--page-height) * var(--page-zoom))">
+              <ProposalPreview root={session.root} pageId={entry.id} width={box.widthPt} height={box.heightPt} {zoom} />
+              <ShareChip pageId={entry.id} width={box.widthPt} height={box.heightPt} onError={helperError} />
+              <div class="page" use:refreshPageRaster={navigation.zooming} class:computational={Boolean(entry.snapshot?.page.calculation)} style:width={`${box.widthPt}px`} style:height={`${box.heightPt}px`} style:--page-zoom={zoom} style:transform="scale(var(--page-zoom))">
+                {#if entry.snapshot?.page.calculation}
+                  <CalculationPage root={session.root} pageId={entry.id} snapshot={entry.snapshot}
+                    workspace={calculations} active={active && focused} sideOpen={sideEditorOpen} onAskAI={settings.aiHelper.enabled ? codexAction ? askCellAI : explainAISetup : undefined}
+                    activate={() => session.activatePage(entry.id)} openSide={() => void openSideEditor()} />
+                {:else if active || entry.snapshot}
+                  <PageSurface
+                    pageId={entry.id}
+                    zooming={navigation.zooming}
+                    blocks={active ? book.activeBlockViews : blockViewsFromSnapshot(entry.snapshot!)}
+                    pageTypst={active
+                      ? session.pageTypst
+                      : pageTypstViewFromSnapshot(entry.snapshot!)}
+                    images={active ? selection.previewImages : imageViewsFromSnapshot(entry.snapshot!, session.assetUrls(entry.id))}
+                    shapes={active ? (focused ? pathPreviewShapes : selection.previewShapes) : shapeViewsFromSnapshot(entry.snapshot!)}
+                    shapeEndpointEdit={active && focused ? endpointEdit : undefined}
+                    results={active ? book.activeResults : (session.neighborResults[entry.id] ?? {})}
+                    strokes={active ? session.strokes : session.neighborStrokesFor(entry)}
+                    newStrokeZIndex={newInkZIndex(
+                      active ? [...session.typstBlocks, ...session.images, ...session.shapes].map((object) => object.zIndex)
+                        : entry.snapshot!.page.objects.map((object) => object.zIndex),
+                      active ? session.strokes : session.neighborStrokesFor(entry),
+                      tool === "highlighter" && settings.highlighterBehindInk,
+                    )}
+                    selectedStrokeIds={active ? selection.selectedStrokeIds : []}
+                    strokePreview={active ? selection.mixedStrokePreview : null}
+                    materials={entry.snapshot?.page.objects ?? []}
+                    lassoTargets={settings.lassoTargets ?? DEFAULT_LASSO_TARGETS}
+                    onLassoSelect={active ? helperLasso : undefined}
+                    showSelectionBounds={!active || selection.lassoObjectIds.length === 0}
+                    background={active ? session.activeBackground : (entry.snapshot?.page.background ?? { kind: "plain", color: "#ffffff" })}
+                    pageWidthPt={box.widthPt}
+                    pageHeightPt={box.heightPt}
+                    {zoom}
+                    interactive={active && !activeAddonTool}
+                    root={session.root}
+                    sharedStyle={session.sharedStyleSource}
+                    pageTextBaselineGrid={settings.pageTextBaselineGrid}
+                    presetRevision={session.presetRevision}
+                    inlineEditing={focused && !sideEditorOpen}
+                    onAskAI={active && settings.aiHelper.enabled ? codexAction ? (id, focus, restore) => void askEditorAI(focus, id, restore) : explainAISetup : undefined}
+                    onRequestEdit={(id) => openSideEditor(id)}
+                    {tool}
+                    color={inkColor()}
+                    widthPt={inkWidthPt()}
+                    pressure={inkPressure()}
+                    taper={inkTaper()}
+                    taperLengthWidths={activePreset().taperLengthWidths ?? 3}
+                    pattern={inkPattern()}
+                    patternSpacing={inkPatternSpacing()}
+                    opacity={inkOpacity()}
+                    straighten={inkStraighten()}
+                    shapeKind={settings.shapeKind}
+                    shapeStyle={currentShapeStyle()}
+                    shapeConstrain={settings.shapeConstrain}
+                    shapeEndSnap={settings.shapeEndSnap}
+                    drawAndHoldShapes={settings.drawAndHoldShapes}
+                    heldLineMinimumPt={settings.heldLineMinimumPt}
+                    eraseRadiusPt={ERASER_RADIUS_PT[settings.eraserSize]}
+                    eraserReach={settings.eraserReach}
+                    eraserMode={settings.eraserMode}
+                    erasable={(stroke) => !stroke.groupId || (active && stroke.groupId === selection.mixedGroup?.inkGroupId)}
+                    calibration={settings.calibration}
+                    {pointerMapping}
+                    onEraseEnd={returnFromEraser}
+                    onEraserEngaged={() => activateTool("eraser")}
+                    directObjectInput={active && selection.directObjectInput}
+                    selectedBlockId={active ? selection.selectedTypstId : null}
+                    selectedImageId={active ? selection.selectedImageId : null}
+                    selectedShapeId={active ? selection.selectedShapeId : null}
+                    shapesGrabbable={tool !== "eraser"}
+                    moveSnap={active ? selection.moveSnap : undefined}
+                    dimmedGroupChildIds={active && selection.enteredGroup
+                      ? selection.enteredGroup.childIds.filter(id => id !== selection.selectedShapeId && id !== selection.selectedTypstId)
+                      : []}
+                    editingShapeId={active ? selection.editingShapeId : null}
+                    onCompile={(id, request) =>
+                      active
+                        ? book.compileTypst(id, request)
+                        : session.compileNeighborTypst(entry.id, id, request)}
+                    onSourceChange={(id, source) => session.updateTypstSource(id, source)}
+                    onTransform={(id, transform) => {
+                      const group = selection.shapeGroupFor(id);
+                      if (!group || group.id === selection.enteredGroup?.id) session.updateTypstTransform(id, transform);
+                    }}
+                    onSelectBlock={(id) => {
+                      const group = selection.shapeGroupFor(id);
+                      if (group && group.id !== selection.enteredGroup?.id) {
+                        selection.selectGroup(group);
+                        return;
+                      }
+                      selection.selectedTypstId = id;
+                      selection.selectedImageId = null;
+                      selection.selectedShapeId = null;
+                      selection.editingShapeId = null;
+                    }}
+                    onDeselectBlock={() => (selection.selectedTypstId = null)}
+                    onSelectImage={(id) => {
+                      selection.selectedImageId = id;
+                      selection.selectedTypstId = null;
+                      selection.selectedShapeId = null;
+                      selection.editingShapeId = null;
+                    }}
+                    onMoveImage={(id, position) => session.changeImage(id, position)}
+                    onScaleImage={(id, scale) => session.changeImage(id, { scale })}
+                    onSelectShape={selection.selectShape}
+                    onShapeGhost={active ? selection.previewShapeGhost : undefined}
+                    onChangeShape={active ? (shape, commit) => {
+                      const group = selection.shapeGroupFor(shape.id);
+                      if (!group || group.id === selection.enteredGroup?.id) session.changeShape(shape, commit);
+                    } : undefined}
+                    onEditShape={(id, editing) => {
+                      selection.selectShape(id);
+                      if (selection.selectedGroup) {
+                        enterSelectedGroup();
+                        return;
+                      }
+                      selection.editingShapeId = editing ? id : null;
+                      session.status = notice(editing ? "workspace.editingShapeAnchorPoints" : "workspace.shapeSelected");
+                    }}
+                    onStrokeFinalized={(stroke) =>
+                      active
+                        ? session.addStroke(stroke)
+                        : session.commitNeighborInk(entry.id, [...session.neighborStrokesFor(entry), stroke], $t("workspace.addedInk"))}
+                    onShapesErased={active ? session.replaceErasedShapes : undefined}
+                    onShapeFinalized={active ? session.addShape : undefined}
+                    onInkShapeRecognized={active ? session.promoteHeldInk : undefined}
+                    onStrokesChange={(next, replaced) => {
+                      const label = notice(replaced ? "workspace.erasedInk" : "workspace.updatedInk");
+                      if (active) session.changeStrokes(next, label, replaced);
+                      else session.commitNeighborInk(entry.id, next, label);
+                    }}
+                    onSelectionChange={(next) => {
+                      if (active) selection.updateInkSelection(next);
+                    }}
+                    onStrokeMetrics={collectMetrics
+                      ? (metrics) => {
+                          if (active) recordStrokeMetrics(metrics);
+                        }
+                      : undefined}
+                  />
+                  {#if active && focused && selectedAddonTool}
+                    {@const activeTool = selectedAddonTool}
+                    {@const label = contributionText(activeTool.addon, activeTool.tool.label, $locale)}
+                    {#key `${entry.id}/${activeTool.addon.addonId}/${activeTool.tool.id}`}
+                      <AddonToolSurface tool={activeTool.tool} {label} {zoom} style={addonSlot?.style}
+                        objects={session.activeSnapshot?.page.objects ?? []}
+                        pointAt={navigation.pagePointAt}
+                        onApply={(points) => {
+                          if (session.pageInputLocked) return;
+                          const pen = shapePen();
+                          void session.applyAddonObjectAction(activeTool.addon.addonId,
+                            { kind: "tool", id: activeTool.tool.id, points, ...(addonSlot ? { style: addonSlot.style }
+                              : { pen: { strokeColor: pen.color, strokeWidthPt: pen.widthPt } }) }, label);
+                        }} />
+                    {/key}
+                  {/if}
+                  {#if active && focused && (region || (aiPanelOpen && codexSelection?.share.root === session.root && codexSelection.share.pageId === session.activePageId && !summaryDraft && !editorEntry))}
+                    <HelperCrop crop={aiPanelOpen && codexSelection ? codexSelection.share.cropPt : region!} page={session.activeGeometry} {zoom} editable={aiPanelOpen}
+                      onCommit={crop => { if (codexSelection) codexSelection = {...codexSelection, share: {...codexSelection.share, cropPt:crop}}; if(region) region=crop; cropVersion++; }} />
+                  {/if}
+                  {#if active && selection.wasmMarks.length}
+                    <WasmGhost marks={selection.wasmMarks} owner={selection.wasmOwner} />
+                  {/if}
+                  {#if active && selection.mixedSelectionBounds}
+                    <MixedSelection bounds={selection.mixedSelectionBounds} {zoom}
+                      onStart={selection.beginMixedTransform} onPreview={selection.previewMixedTransform} onEnd={selection.endMixedTransform}
+                      onEnter={selection.selectedGroup ? enterSelectedGroup : undefined} />
+                  {/if}
+                  {#if active && focused && placementGuides.length}
+                    <SnapGuides guides={placementGuides} {zoom} />
+                  {/if}
+                  {#if active && selection.snapGuides.length}
+                    <SnapGuides guides={selection.snapGuides} {zoom} />
+                  {/if}
+                  {#if active && keepsSelection(tool) && !shapeStamp && !selectedAddonTool && selection.selectedGroup?.stretch && session.activeSnapshot}
+                    {@const group = selection.previewGroup ?? selection.selectedGroup}
+                    {@const page = session.activeSnapshot.page}
+                    {#key `${session.root}/${page.id}/${group.id}`}
+                      <StretchHandles {group} {zoom} shapes={selection.previewShapes} pageId={page.id} revision={page.revision}
+                        disabled={Boolean(selection.mixedStrokePreview)}
+                        onPreview={value => stretchPreview = value} onCommit={session.stretchGroup} />
+                    {/key}
+                  {/if}
+                {:else}
+                  <span class="page-loading">{$t("workspace.loadingPage")}</span>
+                {/if}
+              </div>
+            </div>
+          </article>
+        {/each}
+        </div>
+      </div>
+
+    </section>
+{/snippet}
+
 <main bind:this={workspaceElement} inert={addonsOpen} tabindex="-1" class="workspace-app" class:ai-open={aiPanelOpen} onpointerdowncapture={event => {
     if (event.target instanceof Element && event.target.closest(".stretch-handles")) return;
     if (event.target instanceof Element && event.target.closest(".active-page") && !event.target.closest(".helper-crop, .selection-actions") && tool !== "lasso") region = null;
@@ -2795,7 +3370,7 @@
       event.preventDefault();
       event.stopPropagation();
     }
-  }} onfocusout={() => session.scheduleFocus()} onwheel={navigation.wheelZoom}>
+  }} onfocusout={() => session.scheduleFocus()}>
 <HelperWorkspace pages={helperPages} {session} bind:activityOpen bind:panelOpen={aiPanelOpen} bind:waiting={aiWaiting} hasConversation={Boolean(codexSelection && $codexStatus)} available={tauriAvailable} onError={helperError}>
 {#snippet conversation(review)}
 {#if codexSelection && $codexStatus}
@@ -2837,11 +3412,17 @@
     </div>
   {:else}
   <NotebookHeader tabs={session.openTabs} activeRoot={session.root} switchingRoot={session.switchingRoot} busy={session.busy} saving={savePending}
-    warning={saveNeedsAttention} onSelect={session.openNotebookAt} onClose={session.closeNotebookTab}
-    onLibrary={() => void session.showLibrary()}>
+    warning={saveNeedsAttention} onSelect={selectTab} onClose={closeTab}
+    onBeside={root => void chooseView({kind:"book",root})}
+    onLibrary={() => void showLibrary()}>
     {#snippet actions()}
     <div class="command-actions">
       {#if session.pageOpen}
+        <button class="icon-button" class:active={split} type="button" aria-label={$t("split.title")}
+          title={$t("split.title")} aria-expanded={chooser !== null} disabled={changingSplit || session.busy || sideEditorStyle}
+          onclick={() => pickPane(chooser === null ? 1 : null)}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
+        </button>
         <div class="export-anchor">
           <button bind:this={exportTrigger} class="icon-button" class:active={exportOpen} type="button" aria-label={$t("workspace.exportPDF")} aria-expanded={exportOpen} title={$t("workspace.exportPDF")} onclick={() => (exportOpen = !exportOpen)} disabled={session.busy}>
             <!-- Arrow up and out of the tray: the page leaves Goodtype. Down read as "download",
@@ -2961,7 +3542,7 @@
       <!-- Typst source is locked with every other edit while a failed save is unresolved. -->
       <div class="side-editor-lock" inert={session.pageInputLocked}>
       {#snippet calculationEditor()}
-        {#if calculations.selected?.pageId === session.activePageId}
+        {#if calculations.selected?.root === session.root && calculations.selected.pageId === session.activePageId}
           <div use:mountCalculationEditor></div>
         {:else}<p>{$t("calculation.selectCell")}</p>{/if}
       {/snippet}
@@ -2969,7 +3550,7 @@
         customEditor={session.activeCalculation ? calculationEditor : undefined}
         customTitle={session.activeCalculation ? $t("calculation.page") : undefined}
         bind:this={sideEditor}
-        onAskAI={settings.aiHelper.enabled && !templateEditor.draft ? session.activeCalculation ? calculations.selected?.pageId === session.activePageId ? askSelectedCellAI : undefined : codexAction ? askEditorAI : explainAISetup : undefined}
+        onAskAI={settings.aiHelper.enabled && !templateEditor.draft ? session.activeCalculation ? calculations.selected?.root === session.root && calculations.selected.pageId === session.activePageId ? askSelectedCellAI : undefined : codexAction ? askEditorAI : explainAISetup : undefined}
         mode={sideEditorMode}
         source={templateEditor.draft ? templateEditor.draft.source : sideEditorStyle ? session.sharedStyleSource : (sideEditorBlock?.source ?? "")}
         styleTitle={templateEditor.draft ? $t("workspace.template2", { "name": templateEditor.draft.name }) : $t("workspace.notebookStyle")}
@@ -3018,271 +3599,29 @@
       />
       </div>
     {/if}
-    <section
-      class="workspace-surround"
-      bind:this={workspace}
-      aria-label={$t("workspace.fixedPageWorkspace")}
-      onpointerdowncapture={surroundPointerDown}
-      oncontextmenu={event => { if (session.transactionFailed) event.preventDefault(); else selection.canvasContextMenu(event); }}
-      onkeydowncapture={blockFailedSaveTyping}
-      onbeforeinputcapture={blockFailedSaveTyping}
-      oncutcapture={blockFailedSaveTyping}
-      onpastecapture={blockFailedSaveTyping}
-      ondropcapture={blockFailedSaveTyping}
-      onclickcapture={blockFailedSaveClick}
-      ondblclickcapture={blockFailedSaveClick}
-      onpointermovecapture={surroundPointerMove}
-      onpointerupcapture={surroundPointerEnd}
-      onpointercancelcapture={surroundPointerEnd}
-      onpointerleave={() => { if (!shapeDragging) hideShapeGhost(); }}
-      onlostpointercapture={event => {
-        if (groupPointer?.id === event.pointerId) surroundPointerEnd(event);
-        navigation.releasePagePointer(event);
-      }}
-    >
-      <div class="page-scroll-content" bind:this={pageViewport} onscroll={() => { session.lastScrollAt = performance.now(); selection.scheduleSelectionToolbar(); session.scheduleFocus(session.FOCUS_SETTLE_MS); }}>
-        <div
-          class="page-pan-field"
-          class:pulling={navigation.pull !== null}
-          style:transform={navigation.pullShift > 0 ? `translateY(${-navigation.pullShift}px)` : undefined}
-        >
-        {#each session.pageEntries as entry, index (entry.id)}
-          {@const active = entry.id === session.activePageId}
-          <!-- The active page's own state wins; a neighbour that has loaded knows its real size,
-               and one that has not falls back to the manifest's hint so the scroller still
-               reserves the right amount of room for it. -->
-          {@const box = active ? session.activeGeometry : (entry.snapshot?.page.geometry ?? entry.geometry)}
-          <article
-            class:active-page={active}
-            class:calculation-stack-item={Boolean(entry.snapshot?.page.calculation)}
-            class="page-stack-item"
-            style:--page-zoom={zoom}
-            data-page-id={entry.id}
-            aria-label={$t("workspace.page4", { "value1": index + 1 })}
-            aria-current={active ? "page" : undefined}
-            use:observePage={entry.id}
-          >
-            <!-- The arrows sit on every page rather than only the one in view. They used to be
-                 mounted when a page became active, which made them pop in mid-scroll and — because
-                 this row is anchored by its right edge — shove the page number leftwards as they
-                 arrived. Two inert buttons cost less than that, and only the page you are on can
-                 be moved, so elsewhere they are disabled rather than absent. -->
-            <div class="page-number" class:idle={!active}>
-              <span>{$t("workspace.page", { "value2": index + 1 })}</span>
-              {#if session.pageCount > 1}
-                <button
-                  type="button"
-                  aria-label={$t("workspace.movePageUp2", { "value1": index + 1 })}
-                  title={active ? $t("workspace.movePageUpCtrlShiftPageUp") : $t("workspace.scrollToThisPageToMoveIt")}
-                  disabled={!active || index === 0 || session.busy}
-                  onclick={() => void session.moveActivePage(-1)}
-                >&uarr;</button>
-                <button
-                  type="button"
-                  aria-label={$t("workspace.movePageDown2", { "value1": index + 1 })}
-                  title={active ? $t("workspace.movePageDownCtrlShiftPageDown") : $t("workspace.scrollToThisPageToMoveIt")}
-                  disabled={!active || index === session.pageCount - 1 || session.busy}
-                  onclick={() => void session.moveActivePage(1)}
-                >&darr;</button>
-              {/if}
-            </div>
-            <div class="page-frame" use:trackActiveFrame={active} style:--page-zoom={zoom} style:--page-width={`${box.widthPt}px`} style:--page-height={`${box.heightPt}px`} style:width="calc(var(--page-width) * var(--page-zoom))" style:height="calc(var(--page-height) * var(--page-zoom))">
-              <ProposalPreview root={session.root} pageId={entry.id} width={box.widthPt} height={box.heightPt} {zoom} />
-              <ShareChip pageId={entry.id} width={box.widthPt} height={box.heightPt} onError={helperError} />
-              <div class="page" use:refreshPageRaster={navigation.zooming} class:computational={Boolean(entry.snapshot?.page.calculation)} style:width={`${box.widthPt}px`} style:height={`${box.heightPt}px`} style:--page-zoom={zoom} style:transform="scale(var(--page-zoom))">
-                {#if entry.snapshot?.page.calculation}
-                  <CalculationPage root={session.root} pageId={entry.id} snapshot={entry.snapshot}
-                    workspace={calculations} {active} sideOpen={sideEditorOpen} onAskAI={settings.aiHelper.enabled ? codexAction ? askCellAI : explainAISetup : undefined}
-                    activate={() => session.activatePage(entry.id)} openSide={() => void openSideEditor()} />
-                {:else if active || entry.snapshot}
-                  <PageSurface
-                    pageId={entry.id}
-                    zooming={navigation.zooming}
-                    blocks={active ? activeBlockViews : blockViewsFromSnapshot(entry.snapshot!)}
-                    pageTypst={active
-                      ? activePageTypstView
-                      : pageTypstViewFromSnapshot(entry.snapshot!)}
-                    images={active ? activeImageViews : imageViewsFromSnapshot(entry.snapshot!, session.assetUrls(entry.id))}
-                    shapes={active ? pathPreviewShapes : shapeViewsFromSnapshot(entry.snapshot!)}
-                    shapeEndpointEdit={active ? endpointEdit : undefined}
-                    results={active ? activeResults : (session.neighborResults[entry.id] ?? {})}
-                    strokes={active ? session.strokes : session.neighborStrokesFor(entry)}
-                    newStrokeZIndex={newInkZIndex(
-                      active ? [...session.typstBlocks, ...session.images, ...session.shapes].map((object) => object.zIndex)
-                        : entry.snapshot!.page.objects.map((object) => object.zIndex),
-                      active ? session.strokes : session.neighborStrokesFor(entry),
-                      tool === "highlighter" && settings.highlighterBehindInk,
-                    )}
-                    selectedStrokeIds={active ? selection.selectedStrokeIds : []}
-                    strokePreview={active ? selection.mixedStrokePreview : null}
-                    materials={entry.snapshot?.page.objects ?? []}
-                    lassoTargets={settings.lassoTargets ?? DEFAULT_LASSO_TARGETS}
-                    onLassoSelect={active ? helperLasso : undefined}
-                    showSelectionBounds={!active || selection.lassoObjectIds.length === 0}
-                    background={active ? session.activeBackground : (entry.snapshot?.page.background ?? { kind: "plain", color: "#ffffff" })}
-                    pageWidthPt={box.widthPt}
-                    pageHeightPt={box.heightPt}
-                    {zoom}
-                    interactive={active && !activeAddonTool}
-                    root={session.root}
-                    sharedStyle={session.sharedStyleSource}
-                    pageTextBaselineGrid={settings.pageTextBaselineGrid}
-                    presetRevision={session.presetRevision}
-                    inlineEditing={!sideEditorOpen}
-                    onAskAI={active && settings.aiHelper.enabled ? codexAction ? (id, focus, restore) => void askEditorAI(focus, id, restore) : explainAISetup : undefined}
-                    onRequestEdit={(id) => openSideEditor(id)}
-                    {tool}
-                    color={inkColor()}
-                    widthPt={inkWidthPt()}
-                    pressure={inkPressure()}
-                    taper={inkTaper()}
-                    taperLengthWidths={activePreset().taperLengthWidths ?? 3}
-                    pattern={inkPattern()}
-                    patternSpacing={inkPatternSpacing()}
-                    opacity={inkOpacity()}
-                    straighten={inkStraighten()}
-                    shapeKind={settings.shapeKind}
-                    shapeStyle={currentShapeStyle()}
-                    shapeConstrain={settings.shapeConstrain}
-                    shapeEndSnap={settings.shapeEndSnap}
-                    drawAndHoldShapes={settings.drawAndHoldShapes}
-                    heldLineMinimumPt={settings.heldLineMinimumPt}
-                    eraseRadiusPt={ERASER_RADIUS_PT[settings.eraserSize]}
-                    eraserReach={settings.eraserReach}
-                    eraserMode={settings.eraserMode}
-                    erasable={(stroke) => !stroke.groupId || (active && stroke.groupId === selection.mixedGroup?.inkGroupId)}
-                    calibration={settings.calibration}
-                    {pointerMapping}
-                    onEraseEnd={returnFromEraser}
-                    onEraserEngaged={() => activateTool("eraser")}
-                    directObjectInput={active && selection.directObjectInput}
-                    selectedBlockId={active ? selection.selectedTypstId : null}
-                    selectedImageId={active ? selection.selectedImageId : null}
-                    selectedShapeId={active ? selection.selectedShapeId : null}
-                    shapesGrabbable={tool !== "eraser"}
-                    moveSnap={active ? selection.moveSnap : undefined}
-                    dimmedGroupChildIds={active && selection.enteredGroup
-                      ? selection.enteredGroup.childIds.filter(id => id !== selection.selectedShapeId && id !== selection.selectedTypstId)
-                      : []}
-                    editingShapeId={active ? selection.editingShapeId : null}
-                    onCompile={(id, request) =>
-                      active
-                        ? compileTypst(id, request)
-                        : session.compileNeighborTypst(entry.id, id, request)}
-                    onSourceChange={(id, source) => session.updateTypstSource(id, source)}
-                    onTransform={(id, transform) => {
-                      const group = selection.shapeGroupFor(id);
-                      if (!group || group.id === selection.enteredGroup?.id) session.updateTypstTransform(id, transform);
-                    }}
-                    onSelectBlock={(id) => {
-                      const group = selection.shapeGroupFor(id);
-                      if (group && group.id !== selection.enteredGroup?.id) {
-                        selection.selectGroup(group);
-                        return;
-                      }
-                      selection.selectedTypstId = id;
-                      selection.selectedImageId = null;
-                      selection.selectedShapeId = null;
-                      selection.editingShapeId = null;
-                    }}
-                    onDeselectBlock={() => (selection.selectedTypstId = null)}
-                    onSelectImage={(id) => {
-                      selection.selectedImageId = id;
-                      selection.selectedTypstId = null;
-                      selection.selectedShapeId = null;
-                      selection.editingShapeId = null;
-                    }}
-                    onMoveImage={(id, position) => session.changeImage(id, position)}
-                    onScaleImage={(id, scale) => session.changeImage(id, { scale })}
-                    onSelectShape={selection.selectShape}
-                    onShapeGhost={active ? selection.previewShapeGhost : undefined}
-                    onChangeShape={active ? (shape, commit) => {
-                      const group = selection.shapeGroupFor(shape.id);
-                      if (!group || group.id === selection.enteredGroup?.id) session.changeShape(shape, commit);
-                    } : undefined}
-                    onEditShape={(id, editing) => {
-                      selection.selectShape(id);
-                      if (selection.selectedGroup) {
-                        enterSelectedGroup();
-                        return;
-                      }
-                      selection.editingShapeId = editing ? id : null;
-                      session.status = notice(editing ? "workspace.editingShapeAnchorPoints" : "workspace.shapeSelected");
-                    }}
-                    onStrokeFinalized={(stroke) =>
-                      active
-                        ? session.addStroke(stroke)
-                        : session.commitNeighborInk(entry.id, [...session.neighborStrokesFor(entry), stroke], $t("workspace.addedInk"))}
-                    onShapesErased={active ? session.replaceErasedShapes : undefined}
-                    onShapeFinalized={active ? session.addShape : undefined}
-                    onInkShapeRecognized={active ? session.promoteHeldInk : undefined}
-                    onStrokesChange={(next, replaced) => {
-                      const label = notice(replaced ? "workspace.erasedInk" : "workspace.updatedInk");
-                      if (active) session.changeStrokes(next, label, replaced);
-                      else session.commitNeighborInk(entry.id, next, label);
-                    }}
-                    onSelectionChange={(next) => {
-                      if (active) selection.updateInkSelection(next);
-                    }}
-                    onStrokeMetrics={collectMetrics
-                      ? (metrics) => {
-                          if (active) recordStrokeMetrics(metrics);
-                        }
-                      : undefined}
-                  />
-                  {#if active && selectedAddonTool}
-                    {@const activeTool = selectedAddonTool}
-                    {@const label = contributionText(activeTool.addon, activeTool.tool.label, $locale)}
-                    {#key `${entry.id}/${activeTool.addon.addonId}/${activeTool.tool.id}`}
-                      <AddonToolSurface tool={activeTool.tool} {label} {zoom} style={addonSlot?.style}
-                        objects={session.activeSnapshot?.page.objects ?? []}
-                        pointAt={navigation.pagePointAt}
-                        onApply={(points) => {
-                          if (session.pageInputLocked) return;
-                          const pen = shapePen();
-                          void session.applyAddonObjectAction(activeTool.addon.addonId,
-                            { kind: "tool", id: activeTool.tool.id, points, ...(addonSlot ? { style: addonSlot.style }
-                              : { pen: { strokeColor: pen.color, strokeWidthPt: pen.widthPt } }) }, label);
-                        }} />
-                    {/key}
-                  {/if}
-                  {#if active && (region || (aiPanelOpen && codexSelection?.share.root === session.root && codexSelection.share.pageId === session.activePageId && !summaryDraft && !editorEntry))}
-                    <HelperCrop crop={aiPanelOpen && codexSelection ? codexSelection.share.cropPt : region!} page={session.activeGeometry} {zoom} editable={aiPanelOpen}
-                      onCommit={crop => { if (codexSelection) codexSelection = {...codexSelection, share: {...codexSelection.share, cropPt:crop}}; if(region) region=crop; cropVersion++; }} />
-                  {/if}
-                  {#if active && selection.wasmMarks.length}
-                    <WasmGhost marks={selection.wasmMarks} owner={selection.wasmOwner} />
-                  {/if}
-                  {#if active && selection.mixedSelectionBounds}
-                    <MixedSelection bounds={selection.mixedSelectionBounds} {zoom}
-                      onStart={selection.beginMixedTransform} onPreview={selection.previewMixedTransform} onEnd={selection.endMixedTransform}
-                      onEnter={selection.selectedGroup ? enterSelectedGroup : undefined} />
-                  {/if}
-                  {#if active && placementGuides.length}
-                    <SnapGuides guides={placementGuides} {zoom} />
-                  {/if}
-                  {#if active && selection.snapGuides.length}
-                    <SnapGuides guides={selection.snapGuides} {zoom} />
-                  {/if}
-                  {#if active && keepsSelection(tool) && !shapeStamp && !selectedAddonTool && selection.selectedGroup?.stretch && session.activeSnapshot}
-                    {@const group = selection.previewGroup ?? selection.selectedGroup}
-                    {@const page = session.activeSnapshot.page}
-                    {#key `${session.root}/${page.id}/${group.id}`}
-                      <StretchHandles {group} {zoom} shapes={selection.previewShapes} pageId={page.id} revision={page.revision}
-                        disabled={Boolean(selection.mixedStrokePreview)}
-                        onPreview={value => stretchPreview = value} onCommit={session.stretchGroup} />
-                    {/key}
-                  {/if}
-                {:else}
-                  <span class="page-loading">{$t("workspace.loadingPage")}</span>
-                {/if}
-              </div>
-            </div>
-          </article>
-        {/each}
-        </div>
-      </div>
-
+    <div class="workspace-surround" class:divided={split || chooser !== null} class:palette-top={paletteDock==="top"} bind:this={paletteWorkspace}>
+      <SplitLayout split={split || chooser !== null} choosing={chooser} fingerDraws={settings.drawWithFinger} pdf={Boolean(pdf)} active={side}
+        titles={[titleFor(firstBook,firstView),pdf ? pdf.sourcePath.split("/").at(-1) ?? $t("split.pdf") : titleFor(secondaryBook ?? firstBook,secondView)]}
+        onChoose={pickPane} onClose={which=>chooser !== null ? pickPane(null) : void closeView(which)} onActivate={activateSide}>
+        {#snippet picker()}
+          {@const choosing = chooser === 1 && secondaryBook ? secondaryBook.session : firstBook.session}
+          <SplitChooser root={choosing.root} tabs={choosing.openTabs} pages={choosing.pageEntries}
+            current={choosing.activePageId} pdfAllowed={chooser === 1}
+            materials={choosing.activeSnapshot?.page.objects.flatMap(o=>o.type === "pdf_material" ? [o] : []) ?? []}
+            location={shelfLocation} coverRevision={choosing.coverRevision} onStatus={message=>choosing.status=message}
+            onChoose={target => chooseView(target)}/>
+        {/snippet}
+        {#snippet primary()}{#key firstBook}{@render canvas(firstBook,firstView,0)}{/key}{/snippet}
+        {#snippet secondary()}
+          {#if split && pdf}
+            <SplitPdf root={pdf.root} sourcePath={pdf.sourcePath} initialPage={pdf.initialPage} touchGlide={settings.touchGlide} reducedMotion={settings.reducedMotion}/>
+          {:else if split}
+            {#key secondaryBook}
+              {@render canvas(secondaryBook ?? firstBook,secondView,1)}
+            {/key}
+          {/if}
+        {/snippet}
+      </SplitLayout>
       {#if overviewOpen && session.notebookManifest}
         <PageOverview
           id={OVERVIEW_ID}
@@ -3297,6 +3636,10 @@
           pageSaves={session.pageSaves}
           reducedMotion={settings.reducedMotion}
           onOpenPage={(pageId) => session.scrollToPage(pageId)}
+          onBeside={id => {
+            overviewOpen = false;
+            void chooseView({ kind: "page", root: session.root, id }, 1);
+          }}
           onGoToNumber={(number) => void session.goToPageNumber(number)}
           onReorder={(order) => void session.reorderTo(order)}
           onDelete={(ids) => void session.deletePages(ids)}
@@ -3365,7 +3708,7 @@
       {/if}
 
       {#if !session.activeCalculation}
-      <NotebookPalette {workspace} {settings} {changeSettings} onStatus={next => { session.status = next; }}
+      <NotebookPalette workspace={paletteWorkspace} {settings} {changeSettings} onStatus={next => { session.status = next; }}
         bind:paletteDock bind:paletteElement bind:paletteDragging bind:baseRailWidth={addonRailWidth} bind:railAvailableWidth={workspaceWidth} {closeToolCard}
         onUndo={session.undo} onRedo={session.redo}
         undoDisabled={session.busy || session.pendingTransactions > 0 || !session.canUndo}
@@ -3664,7 +4007,7 @@
       {/if}
       </NotebookPalette>
       {/if}
-    </section>
+    </div>
     </div>
   {:else}
     <section class="closed-state">
@@ -3692,7 +4035,7 @@
     pageNumber={session.activePageNumber()} pageCount={session.notebookManifest?.pages.length ?? 1} {zoom}
     {saveNeedsAttention} {savePending} onZoom={navigation.changeZoom}
     {overviewOpen} overviewId={OVERVIEW_ID} onToggleOverview={() => void toggleOverview()}
-    onSave={() => void session.persist()}
+    onSave={() => void saveAll()}
     canRetrySave={session.canRetrySave} onRetrySave={() => void session.retrySave()} />
 
   {#if searchOpen}
@@ -3959,6 +4302,10 @@
     background: var(--surround);
   }
 
+  .divided :global(.workspace-chrome) { top: var(--control); }
+  .divided :global(.page-number) { right: 0; top: -36px; }
+  .palette-top :global(.split-pdf .bar) { order: 1; }
+  .pane-canvas { position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
   .page-scroll-content {
     width: 100%;
     height: 100%;

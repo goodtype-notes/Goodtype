@@ -76,7 +76,15 @@ export type SelectionEnvironment = {
 };
 
 /** Instance-owned selection state and operations. Callers supply live values at the boundary. */
-export function createSelection(env: SelectionEnvironment) {
+export function createWorkspaceClipboard() {
+  let bundle = $state.raw<ClipboardBundle | null>(null);
+  return {
+    get value() { return bundle; },
+    set value(next: ClipboardBundle | null) { bundle = next; },
+  };
+}
+
+export function createSelection(env: SelectionEnvironment, shared = createWorkspaceClipboard()) {
 
   let selectedStrokeIds = $state.raw<string[]>([]);
 
@@ -731,7 +739,7 @@ export function createSelection(env: SelectionEnvironment) {
    * after copying something in another program does not bring back a stale Goodtype copy.
    */
   // Raw: a bundle is replaced whole, never edited in place, and may carry image bytes.
-  let clipboard = $state.raw<ClipboardBundle | null>(null);
+  const clipboard = $derived(shared.value);
 
   let pasteCount = 0;
 
@@ -799,7 +807,7 @@ export function createSelection(env: SelectionEnvironment) {
     const bundle = await bundleSelection(selection);
     if (!context.current()) return;
     if (!bundle) return;
-    clipboard = bundle;
+    shared.value = bundle;
     pasteCount = 0;
     try {
       if (!navigator.clipboard) throw new Error("Clipboard unavailable");
@@ -823,7 +831,7 @@ export function createSelection(env: SelectionEnvironment) {
     const context = env.editContext();
     const bundle = await bundleSelection();
     if (!bundle || !context.current()) return;
-    clipboard = bundle;
+    shared.value = bundle;
     pasteCount = 0;
     await pasteBundle(bundle, at);
   }
@@ -1300,7 +1308,8 @@ export function createSelection(env: SelectionEnvironment) {
       return true;
     }
     // The palette and the undo card float over the page too; the bar must not land on them.
-    const chrome = [...env.workspace.querySelectorAll<HTMLElement>(".instrument-palette, .history-pill")]
+    const overlay = env.workspace.closest(".workspace-surround") ?? env.workspace;
+    const chrome = [...overlay.querySelectorAll<HTMLElement>(".instrument-palette, .history-pill")]
       .map((element) => element.getBoundingClientRect());
     const placed = placeFloatingToolbar(
       anchor,
@@ -1309,6 +1318,7 @@ export function createSelection(env: SelectionEnvironment) {
       10,
       12,
       chrome,
+      overlay.getBoundingClientRect(),
     );
     selectionToolbarPosition = { left: placed.left, top: placed.top, ready: true };
     return true;

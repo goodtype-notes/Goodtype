@@ -71,7 +71,7 @@
   $effect(() => { if (document) void workspace.preview(root, pageId, reference, document.metadata.goodtype.revision, $locale); });
   $effect(() => { const current = active && document ? target : null; if (current) untrack(() => workspace.activated(current)); });
   const target = $derived({ root, pageId, reference });
-  const selected = $derived(active && workspace.selected?.pageId === pageId ? workspace.selected.cellId : null);
+  const selected = $derived(active && workspace.selected?.root === root && workspace.selected.pageId === pageId ? workspace.selected.cellId : null);
   const running = $derived(workspace.runningFor(root, reference));
   const runningCell = $derived(workspace.runningCell(root, reference));
   const session = $derived(workspace.sessionFor(root, reference));
