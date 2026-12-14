@@ -845,8 +845,8 @@ export function createSession(env: SessionEnvironment) {
     return Boolean(activeSnapshot?.page.calculation && focused.closest(".side-editor"));
   }
 
-  async function activatePage(pageId: string, automatic = false) {
-    if (!automatic) env.navigation.lockPageFocus();
+  async function activatePage(pageId: string, automatic = false, drawing?: { pointerId: number; current: () => boolean }) {
+    if (!automatic && !drawing) env.navigation.lockPageFocus();
     if (
       !env.tauriAvailable ||
       disposed ||
@@ -903,11 +903,16 @@ export function createSession(env: SessionEnvironment) {
         return;
       }
       // A new contact or scroll may begin while Rust reads the page. Never retarget that gesture.
-      if (env.navigation.pagePointers.size || env.navigation.panFrom || env.navigation.touchPanStart || env.navigation.pinchStart || env.navigation.touchInertiaFrame ||
+      // A drawing that requested its own page can continue on that same keyed surface.
+      // Pointer IDs can be reused, so require the original gesture as well as the page.
+      const pointers = env.navigation.pagePointers;
+      const ownDrawing = drawing && drawing.current() && pointers.size === 1 && pointers.get(drawing.pointerId) === pageId;
+      if ((pointers.size && !ownDrawing) || env.navigation.panFrom || env.navigation.touchPanStart || env.navigation.pinchStart || env.navigation.touchInertiaFrame ||
         (automatic && (env.navigation.automaticPageFocusLocked || typingOnActivePage() || performance.now() - lastScrollAt < FOCUS_SETTLE_MS))) {
         scheduleFocus();
         return;
       }
+      if (drawing) env.navigation.lockPageFocus();
       applySnapshot(result.snapshot);
       void recordNotebookPage(root, pageId).catch(() => {});
       canUndo = result.canUndo;
@@ -919,7 +924,7 @@ export function createSession(env: SessionEnvironment) {
     } finally {
       activating = false;
       if (retry) {
-        if (automatic) scheduleFocus(FOCUS_SETTLE_MS);
+        if (automatic || drawing) scheduleFocus(FOCUS_SETTLE_MS);
         else focusRetryTimer = setTimeout(() => {
           if (generation === notebookGeneration) void activatePage(pageId);
         }, FOCUS_SETTLE_MS);

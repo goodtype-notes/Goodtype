@@ -162,6 +162,7 @@
     onEraseEnd?: () => void;
     /** An erase began from the pen's eraser end or side button while another tool was held. */
     onEraserEngaged?: () => void;
+    onDrawingStart?: (pointerId: number, current: () => boolean) => void;
     onStrokeFinalized?: (stroke: Stroke) => void;
     onShapeFinalized?: (shape: ShapeDraft) => void;
     onInkShapeRecognized?: (stroke: Stroke, shape: ShapeDraft) => void;
@@ -218,6 +219,7 @@
     onShapesErased,
     onEraseEnd,
     onEraserEngaged,
+    onDrawingStart,
     onStrokeFinalized,
     onShapeFinalized,
     onInkShapeRecognized,
@@ -255,6 +257,7 @@
         startedAt: number;
         feedbackMs: number | null;
         holdAnchor: Point;
+        holdSince: number;
         shapePreview: ShapeDraft | null;
         nudgeAnchor: Point | null;
         /** Ends a snapped held line may meet, gathered once as it snaps. */
@@ -439,7 +442,7 @@
     const role = pointerRole(event, tool, pointerMapping);
     if (role === "ignore" || gesture) return;
     event.preventDefault();
-    if (role === "shape" && !onShapeFinalized) {
+    if (role === "shape" && !onShapeFinalized && !onDrawingStart) {
       status = notice("workspace.shapesRequireActivePage");
       return;
     }
@@ -476,6 +479,7 @@
         startedAt: performance.now(),
         feedbackMs: null,
         holdAnchor: pagePoint(event),
+        holdSince: performance.now(),
         shapePreview: null,
         nudgeAnchor: null,
         snapTargets: [],
@@ -484,6 +488,7 @@
         livePaths: new Map(),
       };
       gesture = drawGesture;
+      onDrawingStart?.(event.pointerId, () => gesture === drawGesture);
       armHoldPreview(drawGesture);
       redrawImmediate();
       requestAnimationFrame(() => {
@@ -507,6 +512,8 @@
         endSnap: null,
         snapRing: startSnap,
       };
+      const shapeGesture = gesture;
+      onDrawingStart?.(event.pointerId, () => gesture === shapeGesture);
       redrawImmediate();
       return;
     }
@@ -1073,6 +1080,14 @@
     );
   }
 
+  // A neighbour can become active while this same stroke is still down.
+  // Count the time already held, without arming a timer on an uneditable page.
+  $effect(() => {
+    if (onInkShapeRecognized && gesture?.kind === "draw" && !gesture.shapePreview) {
+      armHoldPreview(gesture);
+    }
+  });
+
   function armHoldPreview(active: Extract<Gesture, { kind: "draw" }>): void {
     clearHoldTimer();
     if (!drawAndHoldShapes || !onInkShapeRecognized || active.strokeTool !== "pen") return;
@@ -1097,7 +1112,7 @@
           : notice("workspace.releaseToUseContinueDrawingToKeep", { "kind": shapeMessage(active.shapePreview.geometry.kind) });
         redrawImmediate();
       }
-    }, SHAPE_HOLD_MS);
+    }, Math.max(0, SHAPE_HOLD_MS - (performance.now() - active.holdSince)));
   }
 
   function updateHoldPreview(active: Extract<Gesture, { kind: "draw" }>, event: PointerEvent): void {
@@ -1111,6 +1126,7 @@
     const drift = active.shapePreview ? SHAPE_RELEASE_DRIFT_PT : SHAPE_HOLD_DRIFT_PT;
     if (Math.hypot(point.x - active.holdAnchor.x, point.y - active.holdAnchor.y) <= drift / zoom) return;
     active.holdAnchor = point;
+    active.holdSince = performance.now();
     active.shapePreview = null;
     armHoldPreview(active);
   }

@@ -25,3 +25,22 @@ it.each(["pointercancel", "lostpointercapture"])("hands the page back to the pen
   surface.pointerCancel({ pointerId: 7 });
   expect(onEraseEnd).toHaveBeenCalledOnce();
 });
+
+it("commits a held stroke as ink if the recognition handler is absent at lift", async () => {
+  const handler = ink.match(/  function pointerUp\([\s\S]*?\r?\n  }\r?\n/)![0];
+  const { code } = await transformWithOxc(handler, "pointerUp.ts");
+  const onStrokeFinalized = vi.fn();
+  const surface = new Function("onStrokeFinalized", `
+    let gesture = { kind: "draw", pointerId: 7, points: [1, 2], strokeTool: "pen", shapePreview: {} };
+    let localStrokes = [], strokeCount = 0, status;
+    const onInkShapeRecognized = undefined, onStrokeMetrics = undefined, straighten = false;
+    const sample = () => 3, calibration = {}, smoothPoints = p => p, quantizePoints = p => p;
+    const completedStroke = (tool, points) => ({ tool, points });
+    const notice = key => key, toolMessage = tool => tool, finishPointer = () => {};
+    ${code}
+    return { pointerUp, strokes: () => localStrokes };
+  `)(onStrokeFinalized);
+  surface.pointerUp({ pointerId: 7, preventDefault() {} });
+  expect(surface.strokes()).toEqual([{ tool: "pen", points: [1, 2, 3] }]);
+  expect(onStrokeFinalized).toHaveBeenCalledExactlyOnceWith(surface.strokes()[0]);
+});
