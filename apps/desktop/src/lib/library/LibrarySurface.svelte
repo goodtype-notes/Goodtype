@@ -45,6 +45,7 @@
   } from "./library";
 
   let {
+    picker,
     tauriAvailable,
     coverRevision = 0,
     location = { view: "library", path: "" },
@@ -59,6 +60,11 @@
     onSettings,
     onAddons,
   }: {
+    picker?: {
+      tabs: import("svelte").Snippet;
+      content?: import("svelte").Snippet;
+      showShelf: () => void;
+    };
     tauriAvailable: boolean;
     coverRevision?: number;
     /**
@@ -73,9 +79,9 @@
     /** Hands back an absolute notebook root, which is what every notebook command takes. */
     onOpen: (root: string) => void;
     /** Same, for a directory that is not a notebook yet and must be filled. */
-    onCreate: (root: string, setup: NotebookSetupValue) => void;
+    onCreate?: (root: string, setup: NotebookSetupValue) => void;
     /** The workspace saves and remaps any open tabs around the Rust-owned filesystem move. */
-    onMove: (paths: string[], destination: string) => Promise<string | null>;
+    onMove?: (paths: string[], destination: string) => Promise<string | null>;
     returnLabel?: string;
     onReturn?: () => void;
     onLocationChange?: (location: ShelfLocation) => void;
@@ -215,7 +221,7 @@
   let moving = $state.raw<MoveIntent | null>(null);
   let drag = $state<DragSession | null>(null);
   let dropTarget = $state<DropTarget | null>(null);
-  let contentsElement: HTMLDivElement | undefined;
+  let contentsElement = $state<HTMLDivElement>();
   let queuedDragPoint: { x: number; y: number } | null = null;
   let dragFrame: number | null = null;
   let suppressClickPath: string | null = null;
@@ -237,7 +243,7 @@
   });
 
   onMount(() => {
-    if (!tauriAvailable) return;
+    if (!tauriAvailable || picker) return;
     const refresh=()=>handoffOpenEntries().then(entries=>{handoffEntries=entries;}).catch(()=>{handoffEntries=[];});
     void refresh();
     window.addEventListener(ADDON_AVAILABILITY_CHANGED,refresh);
@@ -255,6 +261,7 @@
       libraryRoot = await readLibraryRoot();
       if (libraryRoot) {
         await reload();
+        if (picker) return;
         void allImporterStatus()
           .then(async (statuses) => {
             const source = sourceWithJob(statuses);
@@ -355,10 +362,14 @@
   }
 
   async function openNotebook(notebookPath: string) {
+    const generation = listingGeneration;
     busy = true;
     try {
-      onOpen(await openLibraryNotebook(notebookPath));
+      const root = await openLibraryNotebook(notebookPath);
+      if (generation === listingGeneration && !picker?.content) onOpen(root);
+      if (picker && generation === listingGeneration) busy = false;
     } catch (error) {
+      if (generation !== listingGeneration) return;
       failure = message(error);
       busy = false;
     }
@@ -407,7 +418,7 @@
     busy = true;
     try {
       const root = await createLibraryNotebook(path, setup.name);
-      onCreate(root, setup);
+      onCreate?.(root, setup);
     } catch (error) {
       failure = message(error);
       busy = false;
@@ -442,6 +453,7 @@
     picked = null;
     let moveStatus: string | null = null;
     const moved = await mutate(async () => {
+      if (!onMove) return;
       moveStatus = await onMove(sourcePaths, destination);
     });
     if (moved) {
@@ -477,6 +489,7 @@
   }
 
   function beginEntryDrag(event: PointerEvent, entry: LibraryEntry) {
+    if (picker) return;
     if (
       busy ||
       moving ||
@@ -739,8 +752,9 @@
 
 <svelte:window onkeydown={handleWindowKeydown} onblur={() => clearDrag()} />
 
-<div class="library" class:dragging={drag?.active}>
+<div class="library" class:picker class:dragging={drag?.active}>
   <aside class="rail">
+    {#if !picker}
     <div class="brand">
       <BrandMark size={20} title="" />
       <span>goodtype</span>
@@ -753,14 +767,15 @@
       </button>
     {/if}
 
-    {#if libraryRoot}
+    {/if}
+    {#if libraryRoot || picker}
       <nav class="views">
         <button
           type="button"
           class="view"
-          class:current={view === "library"}
-          aria-current={view === "library" ? "page" : undefined}
-          onclick={() => void show("")}
+          class:current={!picker?.content && view === "library"}
+          aria-current={!picker?.content && view === "library" ? "page" : undefined}
+          onclick={() => { picker?.showShelf(); if (libraryRoot) void show(""); }}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 5.5h6.5v13H4zM13.5 5.5H20v13h-6.5z" />
@@ -771,15 +786,16 @@
         <button
           type="button"
           class="view"
-          class:current={view === "favourites"}
-          aria-current={view === "favourites" ? "page" : undefined}
-          onclick={() => void showFavourites()}
+          class:current={!picker?.content && view === "favourites"}
+          aria-current={!picker?.content && view === "favourites" ? "page" : undefined}
+          onclick={() => { picker?.showShelf(); if (libraryRoot) void showFavourites(); }}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="m12 4 2.4 5 5.6.7-4 3.9 1 5.4-5-2.7-5 2.7 1-5.4-4-3.9 5.6-.7L12 4Z" />
           </svg>
           <span class="grow">{$t("library.favourites")}</span>
         </button>
+        {@render picker?.tabs()}
       </nav>
     {/if}
 
@@ -789,7 +805,7 @@
          you would have to put the pen down for. Jumping between branches is what Favoriten and
          search are for, and moving is a drag onto a crumb or a folder tile. -->
 
-    {#if onSettings || onAddons || libraryRoot}
+    {#if !picker && (onSettings || onAddons || libraryRoot)}
       <div class="rail-footer">
         {#if libraryRoot}
           <!-- Where the shelf reads from: the folder's own name, with the full path on hover. Rarely
@@ -828,6 +844,9 @@
     {/if}
   </aside>
 
+  {#if picker?.content}
+    {@render picker.content()}
+  {:else}
   <section class="shelf" aria-busy={busy}>
     <header class="bar">
       {#if view === "favourites"}
@@ -889,6 +908,7 @@
           {/if}
         </div>
 
+        {#if !picker}
         <button
           type="button"
           class="control"
@@ -919,6 +939,7 @@
               <ShelfMenu label={$t("library.new")} items={newItems} onClose={() => (menu = null)} />
             {/if}
           </div>
+        {/if}
         {/if}
       {/if}
     </header>
@@ -1088,6 +1109,7 @@
       {/if}
     </div>
   </section>
+  {/if}
 </div>
 
 {#if drag?.active}
@@ -1115,7 +1137,7 @@
 {#snippet tileMarks(entry: LibraryEntry)}
   {#if selecting}
     <span class="check" class:on={picked?.includes(entry.path)} aria-hidden="true"></span>
-  {:else if !moving}
+  {:else if !moving && !picker}
     <div class="anchor tile-menu">
       <button
         type="button"
@@ -1921,6 +1943,21 @@
     cursor: default;
     opacity: var(--disabled);
   }
+
+  .library.picker { flex-direction: column; }
+  .picker .rail {
+    width: 100%; padding: 4px 12px; border: 0; flex: none;
+    overflow-x: auto; flex-direction: row;
+  }
+  .picker .views { flex-direction: row; flex-wrap: wrap; }
+  .picker .rail { max-height: 45%; overflow-y: auto; }
+  .picker .view { width: auto; white-space: nowrap; gap: 6px; }
+  .picker .shelf { min-height: 0; }
+  .picker .bar { min-height: 48px; padding: 0 16px; gap: 4px; flex-wrap: wrap; }
+  .picker .crumbs { overflow-x: auto; }
+  .picker .contents { padding: 0 16px 96px; }
+  .picker .grid { gap: 16px 12px; }
+  .picker .folders { grid-template-columns: repeat(auto-fill, minmax(min(100%, 180px), 1fr)); }
 
   @media (max-width: 760px) {
     .library { flex-direction: column; }

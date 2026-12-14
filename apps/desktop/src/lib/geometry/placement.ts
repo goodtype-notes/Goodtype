@@ -79,6 +79,7 @@ export function placeFloatingToolbar(
   gap = 10,
   margin = 12,
   avoid: Box[] = [],
+  origin: Pick<ViewRect, "left" | "top"> = boundary,
 ): { left: number; top: number; side: "above" | "below" } {
   const left = Math.min(
     Math.max(anchor.left + (anchor.width - toolbar.width) / 2, boundary.left + margin),
@@ -105,8 +106,8 @@ export function placeFloatingToolbar(
     if (!hit(candidate) && inside(candidate)) { top = candidate; break; }
   }
   return {
-    left: left - boundary.left,
-    top: top - boundary.top,
+    left: left - origin.left,
+    top: top - origin.top,
     side: top >= anchor.top ? "below" : "above",
   };
 }

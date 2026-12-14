@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../i18n";
+  import OverflowMenu from "../workspace/OverflowMenu.svelte";
   import { tick } from "svelte";
   import { cycledTab, type NotebookTab } from "./tabs";
 
@@ -10,6 +11,7 @@
     busy: boolean;
     saving: boolean;
     warning: boolean;
+    onBeside: (root: string) => void;
     onSelect: (root: string) => Promise<boolean>;
     onClose: (root: string) => Promise<void>;
   };
@@ -21,10 +23,12 @@
     busy,
     saving,
     warning,
+    onBeside,
     onSelect,
     onClose,
   }: Props = $props();
   let tablist: HTMLElement;
+  let menu = $state<{tab:NotebookTab; left:number}>();
 
   async function select(root: string) {
     if (!(await onSelect(root))) return;
@@ -65,7 +69,11 @@
         data-tab-root={tab.root}
         title={tab.title}
         disabled={busy}
-        onclick={() => void select(tab.root)}
+        onclick={event => event.shiftKey ? onBeside(tab.root) : void select(tab.root)}
+        oncontextmenu={event => {
+          event.preventDefault();
+          menu = {tab, left: Math.max(8, Math.min(event.currentTarget.getBoundingClientRect().left, window.innerWidth - 320))};
+        }}
       >
         {#if active}
           <span class:warning class:saving class="state-dot"></span>
@@ -86,7 +94,18 @@
   {/each}
 </div>
 
+{#if menu}
+  {@const tab = menu.tab}
+  <div class="tab-actions" style:left={menu.left + "px"}>
+    <OverflowMenu title={tab.title} onClose={() => menu=undefined} sections={[{entries:[
+      { kind:"action", id:"beside", label:$t("split.open"), icon:"M3 4h18v16H3zM12 4v16", onSelect:()=>onBeside(tab.root) },
+    ]}]} />
+  </div>
+{/if}
+
 <style>
+  .tab-actions { position: fixed; top: 50px; z-index: 60; }
+  .tab-actions :global(.overflow-menu) { left: 0; top: 0; }
   .notebook-tabs {
     display: flex;
     min-width: 0;

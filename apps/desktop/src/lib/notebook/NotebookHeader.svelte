@@ -3,11 +3,11 @@
   import { t } from "../i18n";
   import NotebookTabs from "./NotebookTabs.svelte";
   import type { NotebookTab } from "./tabs";
-  let { tabs, activeRoot, switchingRoot, busy, saving, warning, onSelect, onClose, onLibrary, actions }: {
+  let { tabs, activeRoot, switchingRoot, busy, saving, warning, onSelect, onClose, onBeside, onLibrary, actions }: {
     tabs: NotebookTab[]; activeRoot: string; switchingRoot: string | null;
     busy: boolean; saving: boolean; warning: boolean;
     onSelect: (root: string) => Promise<boolean>; onClose: (root: string) => Promise<void>;
-    onLibrary: () => unknown; actions: Snippet;
+    onBeside: (root:string) => void; onLibrary: () => unknown; actions: Snippet;
   } = $props();
 </script>
 
@@ -34,7 +34,8 @@
         saving={saving}
         warning={warning}
         onSelect={onSelect}
-        onClose={onClose}
+        {onClose}
+        {onBeside}
       />
       <button
         class="new-tab-button"

@@ -284,7 +284,18 @@ export function createSession(env: SessionEnvironment) {
    */
   const measuredCalculationHeights = new Map<string, number>();
 
-  const pageNodes = new Map<string, HTMLElement>();
+  // Both viewports may mount the same page. Only the focused viewport chooses
+  // edit focus, but either viewport keeps a nearby page resident.
+  const visibleNodes = new Map<HTMLElement, string>();
+  function markNear(node: HTMLElement, id: string, near: boolean) {
+    if (near) {
+      visibleNodes.set(node, id);
+      nearPageIds.add(id);
+    } else {
+      visibleNodes.delete(node);
+      if (![...visibleNodes.values()].includes(id)) nearPageIds.delete(id);
+    }
+  }
 
   let residencyFrame = 0;
 
@@ -349,6 +360,7 @@ export function createSession(env: SessionEnvironment) {
     options: {
       createIfMissing?: boolean;
       skipCurrentPersist?: boolean;
+      background?: boolean;
       stayInLibrary?: boolean;
       setup?: NotebookSetup;
     } = {},
@@ -358,7 +370,7 @@ export function createSession(env: SessionEnvironment) {
       notebookChosen = !options.stayInLibrary;
       pageOpen = true;
       void writeCover();
-      if (!options.stayInLibrary) {
+      if (!options.stayInLibrary && !options.background) {
         await tick();
         scrollToPage(activePageId, "auto");
       }
@@ -423,13 +435,13 @@ export function createSession(env: SessionEnvironment) {
           new Date().toISOString(),
         );
         await recordNotebookPage(root, snapshot.page.id);
-        if (!(await rememberNotebookSession())) sessionRemembered = false;
+        if (!options.background && !(await rememberNotebookSession())) sessionRemembered = false;
       } catch {
         sessionRemembered = false;
       }
       notebookChosen = !options.stayInLibrary;
       pageOpen = true;
-      if (!options.stayInLibrary) {
+      if (!options.stayInLibrary && !options.background) {
         await tick();
         scrollToPage(snapshot.page.id, "auto");
       }
@@ -755,32 +767,32 @@ export function createSession(env: SessionEnvironment) {
     });
   }
 
-  function observePage(node: HTMLElement, pageId: string) {
-    pageNodes.set(pageId, node);
+  function observePage(node: HTMLElement, pageId: string, viewport = env.pageViewport, onVisibility?: () => void) {
     // One loose observer preloads neighbors well before they enter view.
     const preload = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          nearPageIds.add(pageId);
+          markNear(node, pageId, true);
           const index = pageEntries.findIndex((page) => page.id === pageId);
           for (const page of pageEntries.slice(Math.max(0, index - 1), index + 2)) {
             void ensurePageLoaded(page.id, true);
           }
         } else {
-          nearPageIds.delete(pageId);
+          markNear(node, pageId, false);
         }
         scheduleResidency();
       },
-      { root: env.pageViewport, rootMargin: "100% 0px" },
+      { root: viewport, rootMargin: "100% 0px" },
     );
     // A second, tight observer tracks how much of each page is actually visible so the most
     // centered page can take edit focus — this is what makes undo, New Typst, and paste act on
     // the page you are looking at rather than a page pinned at open.
     const focus = new IntersectionObserver(
       () => {
-        scheduleFocus();
+        onVisibility?.();
+        if (viewport === env.pageViewport) scheduleFocus();
       },
-      { root: env.pageViewport, threshold: [0, 0.25, 0.5, 0.75, 1] },
+      { root: viewport, threshold: [0, 0.25, 0.5, 0.75, 1] },
     );
     preload.observe(node);
     focus.observe(node);
@@ -788,10 +800,17 @@ export function createSession(env: SessionEnvironment) {
       destroy: () => {
         preload.disconnect();
         focus.disconnect();
-        nearPageIds.delete(pageId);
-        if (pageNodes.get(pageId) === node) pageNodes.delete(pageId);
+        markNear(node, pageId, false);
+        scheduleResidency();
       },
     };
+  }
+
+  function centerPage(viewport: HTMLElement) {
+      return pageAtViewportCenter(
+        [...visibleNodes].filter(([node]) => viewport.contains(node)).map(([node, id]) => ({ id, bounds: node.getBoundingClientRect() })),
+        viewport.getBoundingClientRect(),
+      );
   }
 
   function scheduleFocus(delay = 150) {
@@ -805,10 +824,7 @@ export function createSession(env: SessionEnvironment) {
         return;
       }
       if (!env.pageViewport || typingOnActivePage()) return;
-      const bestId = pageAtViewportCenter(
-        [...pageNodes].filter(([id]) => nearPageIds.has(id)).map(([id, node]) => ({ id, bounds: node.getBoundingClientRect() })),
-        env.pageViewport.getBoundingClientRect(),
-      );
+      const bestId = centerPage(env.pageViewport);
       if (bestId && bestId !== activePageId) {
         if (activating || busy || pendingTransactions > 0) scheduleFocus();
         else void activatePage(bestId, true);
@@ -825,7 +841,7 @@ export function createSession(env: SessionEnvironment) {
     const focused = globalThis.document?.activeElement;
     if (!(focused instanceof HTMLElement)) return false;
     if (!focused.isContentEditable && !(focused instanceof HTMLTextAreaElement) && !(focused instanceof HTMLInputElement)) return false;
-    if (pageNodes.get(activePageId)?.contains(focused)) return true;
+    if (env.pageViewport?.querySelector(".active-page")?.contains(focused)) return true;
     return Boolean(activeSnapshot?.page.calculation && focused.closest(".side-editor"));
   }
 
@@ -1294,7 +1310,7 @@ export function createSession(env: SessionEnvironment) {
     scrollToPage(pageId);
     if (!objectId) return;
     await tick();
-    const element = document.querySelector(
+    const element = env.pageViewport?.querySelector(
       `[data-page-id="${CSS.escape(pageId)}"] [data-object-id="${CSS.escape(objectId)}"]`,
     );
     if (!element) return;
@@ -1321,7 +1337,7 @@ export function createSession(env: SessionEnvironment) {
     if (!hit.pdf) return;
     // The match itself, which on a zoomed-in page can be far from the page's centre.
     await tick();
-    const mark = document.querySelector(`[data-page-id="${hit.pageId}"] [data-search-active]`);
+    const mark = env.pageViewport?.querySelector(`[data-page-id="${hit.pageId}"] [data-search-active]`);
     if (!mark) return;
     env.navigation.lockPageFocus();
     mark.scrollIntoView({
@@ -2564,8 +2580,8 @@ export function createSession(env: SessionEnvironment) {
 
   function scrollToPage(pageId: string, behavior?: ScrollBehavior) {
     env.navigation.lockPageFocus();
-    document
-      .querySelector<HTMLElement>(`[data-page-id="${pageId}"]`)
+    env.pageViewport
+      ?.querySelector<HTMLElement>(`[data-page-id="${pageId}"]`)
       ?.scrollIntoView({
         behavior: behavior ?? (env.settings.reducedMotion ? "auto" : "smooth"),
         block: "center",
@@ -2827,7 +2843,7 @@ export function createSession(env: SessionEnvironment) {
     }
   }
   /** The close path flushes first. Unmount only releases this instance's resources. */
-  function dispose() {
+  function dispose(keepPdfDocuments = false) {
     clearTimeout(reactionTimer);
     reactionGeneration += 1;
     disposed = true;
@@ -2843,7 +2859,7 @@ export function createSession(env: SessionEnvironment) {
     neighborCommitters.clear();
     neighborUrls.clear();
     revokeImageUrl();
-    if (root) void releasePdfDocuments(root);
+    if (root && !keepPdfDocuments) void releasePdfDocuments(root);
   }
   return {
     dispose,
@@ -2856,6 +2872,7 @@ export function createSession(env: SessionEnvironment) {
     applySnapshot,
     scheduleResidency,
     observePage,
+    centerPage,
     scheduleFocus,
     activatePage,
     assetUrls,
