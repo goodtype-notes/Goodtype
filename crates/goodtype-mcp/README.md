@@ -10,6 +10,10 @@
 - Goodtype owns current-user ACLs, session approval, grants and all notebook access; the relay only pumps bounded bytes.
 - Same-user malware can read the token: this does not protect against that threat or control the assistant's onward disclosures.
 
+## Multiple page proposals
+
+You can propose several pages in one request or terminal share. Each successful page insertion keeps sibling proposals valid. Other changes to notebook structure or shared inputs still trigger conflict checks. Each page keeps its own review and undo step.
+
 ## Codex setup
 
 Enable Settings → AI helpers in Goodtype, then register the installed executable:
