@@ -68,7 +68,7 @@ export function createNavigation(env: NavigationEnvironment) {
 
   let touchPanStart: TouchPanStart | null = null;
 
-  let automaticPageFocusLocked = false;
+  let focusLock: "zoom" | "explicit" | null = null;
 
 
   const pagePointers = new Map<number, string>();
@@ -89,7 +89,7 @@ export function createNavigation(env: NavigationEnvironment) {
   function beginPan(event: PointerEvent): boolean {
     if (event.button !== 1 || !env.pageViewport) return false;
     stopTouchInertia();
-    automaticPageFocusLocked = false;
+    focusLock = null;
     panFrom = {
       pointerId: event.pointerId,
       x: event.clientX,
@@ -221,7 +221,7 @@ export function createNavigation(env: NavigationEnvironment) {
       event.target.closest(".ink-surface")
     ) return;
     if (touchPoints.size === 1 && !env.directObjectInput && env.pageViewport && env.workspace) {
-      automaticPageFocusLocked = false;
+      focusLock = null;
       touchPanStart = {
         pullAllowed: atScrollEnd(env.pageViewport.scrollTop, env.pageViewport.clientHeight, env.pageViewport.scrollHeight),
         pointerId: event.pointerId,
@@ -248,7 +248,7 @@ export function createNavigation(env: NavigationEnvironment) {
       env.pageViewport.scrollLeft = tapScrollOrigin.left;
       env.pageViewport.scrollTop = tapScrollOrigin.top;
     }
-    automaticPageFocusLocked = true;
+    // pinchStart itself blocks focus, even for a two-finger tap with no zoom.
     touchPanStart = null;
     if (pull?.source === "touch") releasePull(false);
     const points = [...touchPoints.values()];
@@ -373,6 +373,8 @@ export function createNavigation(env: NavigationEnvironment) {
     if (pinchStart) {
       touchPoints.clear();
       pinchStart = null;
+      // The idle timer may already have fired while fingers rested in the margin.
+      if (!zooming && !focusLock) env.scheduleFocus();
       touchPanStart = null;
       event.preventDefault();
       event.stopPropagation();
@@ -447,6 +449,11 @@ export function createNavigation(env: NavigationEnvironment) {
 
   function settleZoom() {
     zooming = false;
+    // A scroll or undo may have claimed focus since the last zoom frame.
+    if (focusLock === "zoom") {
+      focusLock = null;
+      env.scheduleFocus();
+    }
     if (env.collectMetrics) {
       zoomIntervals = zoomIntervalCount
         ? { average: zoomIntervalTotal / zoomIntervalCount, worst: zoomIntervalWorst }
@@ -467,7 +474,7 @@ export function createNavigation(env: NavigationEnvironment) {
     }
     zooming = true;
     clearTimeout(zoomIdleTimer);
-    automaticPageFocusLocked = true;
+    focusLock = "zoom";
     pendingZoom = { zoom: clampZoom(next), clientX, clientY, fixedPagePoint };
     if (!pendingZoomFrame) pendingZoomFrame = requestAnimationFrame(applyPendingZoom);
   }
@@ -587,7 +594,7 @@ export function createNavigation(env: NavigationEnvironment) {
   function wheelZoom(event: WheelEvent) {
     stopTouchInertia();
     if (!event.ctrlKey) {
-      automaticPageFocusLocked = false;
+      focusLock = null;
       pullFromWheel(event);
       return;
     }
@@ -620,8 +627,8 @@ export function createNavigation(env: NavigationEnvironment) {
     changeZoom,
     zoomAt,
     wheelZoom,
-    lockPageFocus: () => { automaticPageFocusLocked = true; },
-    unlockPageFocus: () => { automaticPageFocusLocked = false; },
+    lockPageFocus: () => { focusLock = "explicit"; },
+    unlockPageFocus: () => { focusLock = null; },
     pagePointAt,
     get zooming() { return zooming; },
     get zoomIntervals() { return zoomIntervals; },
@@ -633,7 +640,7 @@ export function createNavigation(env: NavigationEnvironment) {
     set tapScrollOrigin(value: typeof tapScrollOrigin) { tapScrollOrigin = value; },
     get pinchStart() { return pinchStart; },
     get touchPanStart() { return touchPanStart; },
-    get automaticPageFocusLocked() { return automaticPageFocusLocked; },
+    get automaticPageFocusLocked() { return focusLock !== null; },
     get touchInertiaFrame() { return inertia.frame; },
     get pull() { return pull; },
     get pullPaper() { return pullPaper; },

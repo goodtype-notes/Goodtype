@@ -3273,6 +3273,8 @@
                       selection.editingShapeId = editing ? id : null;
                       session.status = notice(editing ? "workspace.editingShapeAnchorPoints" : "workspace.shapeSelected");
                     }}
+                    onDrawingStart={active ? undefined : (pointerId, current) =>
+                      void session.activatePage(entry.id, false, { pointerId, current })}
                     onStrokeFinalized={(stroke) =>
                       active
                         ? session.addStroke(stroke)

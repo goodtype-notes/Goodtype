@@ -203,6 +203,52 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn sibling_pages_survive_own_inserts_but_not_unrelated_changes() {
+        let f = Fixture::new();
+        let first = f.propose("page_text", None).await;
+        let second = f.propose("python", None).await;
+        let a = f.apply(&first, PagePosition::Last).unwrap();
+        let b = f.apply(&second, PagePosition::Last).unwrap();
+        let third = f.propose("blank", None).await;
+        let c = f.apply(&third, PagePosition::Last).unwrap();
+        let pages = &c.structure.snapshot.manifest.pages;
+        assert_eq!(pages[pages.len() - 3].id, a.structure.snapshot.page.id);
+        assert_eq!(pages[pages.len() - 2].id, b.structure.snapshot.page.id);
+        assert_eq!(pages.last().unwrap().id, c.structure.snapshot.page.id);
+        assert!(f.apply(&second, PagePosition::Last).is_err());
+
+        let pending = f.propose("blank", None).await;
+        storage::create_page(&f.root, TIME, &PagePosition::Last, None, None).unwrap();
+        assert!(f.apply(&pending, PagePosition::Last).is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_share_supports_two_pending_pages() {
+        let f = Fixture::new();
+        {
+            let mut state = f.bridge.helper.inner.lock().unwrap();
+            let session = state.sessions.get_mut(&f.bridge.id).unwrap();
+            session.conversation = None;
+            session.request = None;
+            state.share = session.run_share.take();
+        }
+        let first = f.propose("blank", None).await;
+        let second = f.propose("blank", None).await;
+        f.apply(&first, PagePosition::Last).unwrap();
+        f.apply(&second, PagePosition::Last).unwrap();
+    }
+
+    #[tokio::test]
+    async fn separate_requests_do_not_inherit_each_others_insertions() {
+        let f = Fixture::new();
+        let earlier = f.propose("blank", None).await;
+        f.install(false);
+        let later = f.propose("blank", None).await;
+        f.apply(&earlier, PagePosition::Last).unwrap();
+        assert!(f.apply(&later, PagePosition::Last).is_err());
+    }
+
+    #[tokio::test]
     async fn selection_on_an_attached_page_does_not_make_the_page_proposal_stale() {
         let f = Fixture::new();
         let share = |object_ids: Vec<String>| SharePayload {
@@ -825,17 +871,50 @@ pub struct PageProposal {
     #[serde(skip)]
     pub generation: u64,
     #[serde(skip)]
-    pub manifest: Vec<u8>,
+    pub manifest: [u8; 32],
+    #[serde(skip)]
+    pub inserted_manifest: Option<[u8; 32]>,
     #[serde(skip)]
     pub append_base: Option<(String, String, u64, String)>,
     #[serde(skip)]
     pub captured: Arc<CapturedRequestGrant>,
 }
 
-fn signature(snapshot: &NotebookSnapshot) -> Result<Vec<u8>, String> {
+fn signature(snapshot: &NotebookSnapshot) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
     let mut manifest = snapshot.manifest.clone();
     manifest.modified_at.clear();
-    serde_json::to_vec(&manifest).map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+// Follow only successful page insertions from this request (or terminal share).
+// The captured read grant stays frozen, including when another preview is in flight.
+fn expected_manifest(
+    session: &Session,
+    grant: Option<&CapturedRequestGrant>,
+    generation: u64,
+    mut expected: [u8; 32],
+) -> [u8; 32] {
+    let mut inserts: std::collections::HashMap<_, _> = session
+        .proposals
+        .values()
+        .filter_map(|p| {
+            let page = p.new_page.as_ref()?;
+            let after = page.inserted_manifest?;
+            let same_request = match (grant, page.grant.as_deref()) {
+                (Some(a), Some(b)) => a.epoch == b.epoch && a.request_id == b.request_id,
+                (None, None) => generation == page.generation,
+                _ => false,
+            };
+            same_request.then_some((page.manifest, after))
+        })
+        .collect();
+    // Each transition adds one page, so the chain cannot cycle.
+    while let Some(next) = inserts.remove(&expected) {
+        expected = next;
+    }
+    expected
 }
 
 // A follow-up replaces read authority, but an already published review keeps its
@@ -999,9 +1078,13 @@ impl bridge::Bridge {
                 target,
             )
             .await?;
-            if signature(&b)? != signature(&captured.destination)? {
+            let original = signature(&captured.destination)?;
+            let state = self.helper.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let session = state.sessions.get(&self.id).ok_or("session ended")?;
+            if signature(&b)? != expected_manifest(session, stamp.1.as_deref(), stamp.0, original) {
                 return Err("changed: notebook structure changed".into());
             }
+            drop(state);
             let reference = b
                 .page
                 .calculation
@@ -1035,6 +1118,7 @@ impl bridge::Bridge {
                 grant: stamp.1.clone(),
                 generation: stamp.0,
                 manifest: signature(&captured.destination)?,
+                inserted_manifest: None,
                 append_base,
                 captured: captured.clone(),
             }),
@@ -1204,7 +1288,15 @@ pub(crate) fn apply(
         return Err("wrong_page".into());
     }
     let current = storage::open_page(root, &p.page_id)?;
-    if signature(&current).map_err(crate::notebook::NotebookError::other)? != page.manifest {
+    let before = signature(&current).map_err(crate::notebook::NotebookError::other)?;
+    if before
+        != expected_manifest(
+            &s.sessions[&p.session_id],
+            page.grant.as_deref(),
+            page.generation,
+            page.manifest,
+        )
+    {
         return Err(storage::StorageError::ProposalStale(vec![]).into());
     }
     storage::check_proposal_base(root, &current, &p.base)?;
@@ -1359,6 +1451,9 @@ pub(crate) fn apply(
     let result = crate::notebook::advance_structure_result(store, root, snapshot)?;
     let stored = proposals::find_mut(&mut s, &input.proposal_id)
         .map_err(crate::notebook::NotebookError::other)?;
+    let inserted = stored.new_page.as_mut().expect("checked page proposal");
+    inserted.manifest = before;
+    inserted.inserted_manifest = signature(&result.snapshot).ok();
     stored.status = "inserted".into();
     proposals::emit(app, stored);
     Ok(ApplyResult {

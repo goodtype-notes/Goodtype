@@ -16,6 +16,7 @@ function workspace() {
     pageFrame: { getBoundingClientRect: () => ({ left: 100, top: 200, right: 500, bottom: 800 }) },
     pageViewport: { scrollLeft: 10, scrollTop: 20 },
   } as NavigationEnvironment;
+  Object.assign(env, { scheduleFocus: vi.fn() });
   return { env, navigation: createNavigation(env) };
 }
 
@@ -107,13 +108,44 @@ describe("viewport navigation", () => {
     frame(60);
     vi.advanceTimersByTime(179);
     expect(navigation.zooming).toBe(true);
+    expect(navigation.automaticPageFocusLocked).toBe(true);
     vi.advanceTimersByTime(1);
+    expect(navigation.automaticPageFocusLocked).toBe(false);
+    expect(env.scheduleFocus).toHaveBeenCalledOnce();
     expect(navigation.zooming).toBe(false);
     expect(navigation.zoomIntervals).toEqual({ average: 60, worst: 60 });
     navigation.zoomAt(3, 180, 300);
     frame(240);
+    navigation.lockPageFocus();
     vi.advanceTimersByTime(180);
+    expect(navigation.automaticPageFocusLocked).toBe(true);
+    expect(env.scheduleFocus).toHaveBeenCalledOnce();
     expect(navigation.zoomIntervals).toBeNull();
+    navigation.dispose();
+  });
+
+  it("reschedules focus on pinch release if zoom settled while both fingers rested", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Element", class {});
+    const { env, navigation } = workspace();
+    Object.assign(env, { routeObjectPointer: vi.fn(), workspace: { setPointerCapture: vi.fn() } });
+    let frame!: FrameRequestCallback;
+    vi.stubGlobal("requestAnimationFrame", vi.fn(callback => { frame = callback; return 7; }));
+    const touch = (pointerId: number, clientX: number, type: string) => ({
+      pointerId, clientX, clientY: 250, type, button: 0, pointerType: "touch", target: null,
+      timeStamp: performance.now(), preventDefault: vi.fn(), stopPropagation: vi.fn(),
+    }) as unknown as PointerEvent;
+    navigation.workspacePointerDown(touch(1, 120, "pointerdown"));
+    navigation.workspacePointerDown(touch(2, 200, "pointerdown"));
+    navigation.workspacePointerMove(touch(2, 300, "pointermove"));
+    frame(0);
+    vi.advanceTimersByTime(500);
+    expect(navigation.pinchStart).not.toBeNull();
+    vi.mocked(env.scheduleFocus).mockClear();
+    navigation.workspacePointerEnd(touch(2, 300, "pointerup"));
+    expect(navigation.pinchStart).toBeNull();
+    expect(navigation.automaticPageFocusLocked).toBe(false);
+    expect(env.scheduleFocus).toHaveBeenCalledOnce();
     navigation.dispose();
   });
 

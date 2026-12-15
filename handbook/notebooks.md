@@ -12,6 +12,10 @@ Pick a pen, choose a colour and draw on the page. Pen width responds to pressure
 
 ![A blue oscillation drawn over graphite axes with the pen palette visible](media/signal.png)
 
+After zooming, the centred page becomes active once the view settles. Starting a pen stroke or a shape on another page also asks Goodtype to activate it. If that page is still unavailable when you lift the pen, your handwriting stays as ink.
+
+With **Draw and hold** enabled, pause at the end of a line or circle to preview a shape. A line within 4? of a horizontal, vertical or diagonal direction snaps to it. Move the tip more than four screen pixels to aim freely. Undo once to restore the stroke and again to remove it.
+
 Choose **Lasso select** and draw a loop around the graph. Drag the selection to move it as one object. Open the lasso options to choose which kinds of objects to include when a selection contains handwriting, highlights, shapes, images or Typst.
 
 ![The lasso encloses the graph while its heading stays outside the selection](media/selection.png)
@@ -44,6 +48,8 @@ On Windows, select handwriting and choose **Transcribe** to use an installed tex
 ## Add a calculation
 
 In **Add page**, choose a Jupyter page or import an `.ipynb` file. Add Python or Markdown cells and press **Run** to execute Python. Choose a compatible local interpreter or install the optional scientific runtime. Opening a notebook or exporting it never runs a cell.
+
+In a Python cell, press **Tab** to accept the highlighted completion. With no suggestion selected, Tab keeps its usual keyboard behaviour.
 
 Continue a calculation on another page to share variables. Python can use relative paths in its temporary session directory. Save any data or generator you need again in the cell source. Restarting the session clears temporary files.
 
