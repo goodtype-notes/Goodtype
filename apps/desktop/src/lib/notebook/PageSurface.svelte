@@ -115,6 +115,7 @@
     shapeEndpointEdit,
     onEditShape,
     onShapesErased,
+    onDrawingStart,
     onStrokeFinalized,
     onShapeFinalized,
     onInkShapeRecognized,
@@ -205,6 +206,7 @@
     onShapeGhost?: (phase: "start" | "move" | "end", shape: ShapeView) => void;
     onEditShape?: (id: string, editing: boolean) => void;
     onShapesErased?: (replaced: ReadonlyMap<string, ShapeView[]>) => void;
+    onDrawingStart?: (pointerId: number, current: () => boolean) => void;
     onStrokeFinalized?: (stroke: Stroke) => void;
     onShapeFinalized?: (shape: ShapeDraft) => void;
     onInkShapeRecognized?: (stroke: Stroke, shape: ShapeDraft) => void;
@@ -393,6 +395,7 @@
     onShapesErased={interactive ? (replaced) => onShapesErased?.(replaced) : undefined}
     onEraseEnd={interactive ? () => onEraseEnd?.() : undefined}
     onEraserEngaged={interactive ? () => onEraserEngaged?.() : undefined}
+    {onDrawingStart}
     onStrokeFinalized={(stroke) => onStrokeFinalized?.(stroke)}
     {onShapeFinalized}
     {onInkShapeRecognized}

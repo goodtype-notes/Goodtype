@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ShapeStyle } from "../model";
-import { followHeldLine, shapeDashArray, shapeFromDrag, shapePath, splineFromPoints } from "./geometry";
+import { followHeldLine, nudgeHeldLine, shapeDashArray, shapeFromDrag, shapePath, splineFromPoints } from "./geometry";
 
 const style: ShapeStyle = {
   strokeColor: "#16212b",
@@ -127,6 +127,20 @@ describe("spline roundness", () => {
   });
 });
 describe("a held line following the pen", () => {
+  it.each([0, 45, 90, 135, 180, -45, -90, -135])("nudges only the first hold near %i°", degrees => {
+    const tip = (angle: number) => ({
+      x: 100 * Math.cos(angle * Math.PI / 180), y: 100 * Math.sin(angle * Math.PI / 180),
+    });
+    const line = (angle: number) => shapeFromDrag("line", { x: 0, y: 0 }, tip(angle), style)!;
+    const nudged = nudgeHeldLine(line(degrees + 3));
+    if (nudged.geometry.kind !== "line") throw new Error("expected line");
+    expect(nudged.geometry.end.x).toBeCloseTo(tip(degrees).x);
+    expect(nudged.geometry.end.y).toBeCloseTo(tip(degrees).y);
+    const free = line(degrees - 5);
+    expect(nudgeHeldLine(free)).toBe(free);
+    expect(followHeldLine(nudged, tip(degrees - 3), false)).toEqual(line(degrees - 3));
+  });
+
   const held = shapeFromDrag("line", { x: 10, y: 20 }, { x: 60, y: 20 }, style)!;
 
   it("keeps the start fixed and puts the end on the pen", () => {

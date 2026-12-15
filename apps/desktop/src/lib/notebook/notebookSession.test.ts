@@ -491,6 +491,30 @@ describe("notebook session coordination", () => {
     observer.destroy();
   });
 
+  it("activates only the page under the original drawing and saves ink before its shape", async () => {
+    const { session, env } = workspace();
+    const pointers = env.navigation.pagePointers;
+    pointers.set(7, "page-002");
+    await session.activatePage("page-002", false, { pointerId: 7, current: () => false });
+    expect(session.activePageId).toBe("page-001");
+    await session.activatePage("page-003", false, { pointerId: 7, current: () => true });
+    expect(session.activePageId).toBe("page-001");
+    await session.activatePage("page-002", false, { pointerId: 7, current: () => true });
+    expect(session.activePageId).toBe("page-002");
+    pointers.clear();
+    const shape = connectedPage().page.objects[0] as ShapeView;
+    vi.mocked(env.shapeView).mockReturnValue(shape);
+    session.promoteHeldInk(stroke, shape);
+    await session.persist();
+    expect(ipc.commit).toHaveBeenCalledTimes(2);
+    const [raw, promoted] = ipc.commit.mock.calls.map(call => call[1]);
+    expect(raw.page.id).toBe("page-002");
+    expect(raw.inkLayers[0].strokes[0].id).toBe(stroke.id);
+    expect(promoted.page.id).toBe("page-002");
+    expect(promoted.inkLayers[0].strokes).toHaveLength(0);
+    expect(promoted.page.objects.some((o: ShapeView) => o.id === shape.id)).toBe(true);
+  });
+
   it("does not apply a focus reply over typing that happened during the request", async () => {
     const { session } = workspace();
     const focusing = deferred<ReturnType<typeof result>>(), started = deferred<void>();
