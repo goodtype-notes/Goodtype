@@ -46,6 +46,9 @@ wasmtime = { version = "=49.0.7", default-features = false, optional = true }
 # Inspect module declarations before either engine compiles them.
 wasmparser = { version = "=0.258.3", optional = true }
 
+# Remove password protection from a PDF the user unlocks, so the notebook can read it later.
+lopdf = { version = "0.48", default-features = false }
+
 [dev-dependencies]
 rmcp = { version = "=3.8.0", default-features = false, features = ["client"] }
 # Construct hostile Wasm fixtures to exercise W1 admission and interruption.

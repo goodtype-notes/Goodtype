@@ -15,6 +15,7 @@ export type HandoffTarget = {folder:string|null;groupTitle:string;group?:string;
 export type HandoffState = {folder:string|null;followers?:Record<string,boolean>;targets:Record<string,HandoffTarget>};
 /** `linkFolder` links the proposal's group to that folder, only after the pages are imported. */
 export const handoffAccept = (root:string,proposalId:string,linkFolder:string|null) => invoke<string>("handoff_accept",{root,proposalId,linkFolder});
+export const handoffUnlock = (proposalId:string,password:string|null) => invoke<boolean>("handoff_unlock",{proposalId,password});
 export const handoffDismiss = (proposalId:string) => invoke<void>("handoff_dismiss",{proposalId});
 export const handoffProposals = () => invoke<HandoffProposal[]>("handoff_proposals");
 export const handoffError = () => invoke<string|null>("handoff_error");

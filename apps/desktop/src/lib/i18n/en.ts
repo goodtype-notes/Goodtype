@@ -41,6 +41,15 @@ export const en = {
     "cli": "Local CLI addons cannot be loaded. Use an AppContainer session or WebAssembly.",
     "required": "Turn on developer mode to load local addons."
   },
+  pdfPassword: {
+    "title": "PDF password",
+    "lead": "This PDF is protected.",
+    "copy": "Goodtype saves an unlocked copy in this notebook. Anyone who can open the notebook can read it. The password is not stored.",
+    "password": "Password",
+    "wrong": "That password did not work.",
+    "unlock": "Unlock and import",
+    "unlockFailed": "This PDF's protection could not be removed."
+  },
   handoff: {
     "openSourceFailed": "The browser could not be opened. Please try again.",
     "notebookName": "Notebook name",
@@ -48,7 +57,8 @@ export const en = {
     "libraryFailed": "The library folder could not be opened.",
     "outsideLibrary": "Choose a notebook inside the current library.",
 
-    "pdfUnreadable": "This PDF is password-protected or damaged and can't be imported.",
+    "pdfUnreadable": "This PDF is damaged and can't be imported.",
+    "unlockFailed": "This PDF's protection could not be removed.",
     "openFailed": "The notebook could not be opened.",
     "importFailed": "The PDF pages could not be imported.",
 

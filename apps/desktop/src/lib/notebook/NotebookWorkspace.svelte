@@ -1,6 +1,7 @@
 <script lang="ts">
   import { developerMode } from "../settings";
   import HandoffSheet from "../workspace/HandoffSheet.svelte";
+  import PdfPasswordDialog from "../workspace/PdfPasswordDialog.svelte";
   import { handoffAccept, type HandoffDestination } from "../ipc/handoff";
   import { createLibraryNotebook as handoffCreate, libraryRoot as handoffLibrary, openLibraryNotebook as handoffOpen } from "../ipc/library";
   import WasmGhost from "./WasmGhost.svelte";
@@ -3051,6 +3052,7 @@
 </script>
 
 <HandoffSheet current={session.root} currentTitle={session.notebookManifest?.title ?? ""} onInsert={insertHandoff} />
+<PdfPasswordDialog />
 
 {#snippet typstSizeControls()}
   {#if sideEditorBlockId}

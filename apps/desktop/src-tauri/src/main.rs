@@ -7,6 +7,7 @@ mod handoff;
 mod helper;
 mod library;
 mod notebook;
+mod pdf_unlock;
 mod preset;
 mod recognition;
 pub mod sandbox;
@@ -32,6 +33,7 @@ fn main() {
     tauri::Builder::default()
         .manage(updates::install::Pending::default())
         .manage(handoff::Intake::default())
+        .manage(pdf_unlock::LockedPick::default())
         .plugin(tauri_plugin_dialog::init())
         .manage(notebook::NotebookHistories::default())
         .manage(workspace::AllowedRoots::default())
@@ -90,6 +92,7 @@ fn main() {
             handoff::handoff_change_link,
             handoff::handoff_set_follower,
             handoff::handoff_accept,
+            handoff::handoff_unlock,
             handoff::handoff_state,
             handoff::handoff_set_folder,
             handoff::handoff_sources,
@@ -211,6 +214,7 @@ fn main() {
             notebook::edit_calculation,
             notebook::calculation_history,
             notebook::pick_pdf_reference,
+            notebook::unlock_pdf_reference,
             notebook::read_pdf_reference,
             notebook::import_pdf_pages,
             notebook::commit_notebook,

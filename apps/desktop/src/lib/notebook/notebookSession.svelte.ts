@@ -13,7 +13,7 @@ import { errorReason, notebookFailureCode } from "../ipc/errors";
 import { tick } from "svelte";
 import { get } from "svelte/store";
 
-import { commitGroupStretch, type StretchRequest, commitNotebook, createNotebook, createPage, deletePage, deletePages as deletePagesIpc, duplicatePage, focusPage, importPdfPages, openNotebook, openPage, pickPdfReference, reorderPages, runHistory, runStructureHistory } from "../ipc/notebook";
+import { commitGroupStretch, type StretchRequest, commitNotebook, createNotebook, createPage, deletePage, deletePages as deletePagesIpc, duplicatePage, focusPage, importPdfPages, openNotebook, openPage, pickPdfReference, unlockPdfReference, reorderPages, runHistory, runStructureHistory } from "../ipc/notebook";
 import { discardRecoveryCandidate, listRecoveryCandidates, restoreRecoveryCandidate } from "../ipc/recovery";
 import { moveLibraryEntries } from "../ipc/library";
 import { type TypstCompileRequest } from "../ipc/typst";
@@ -33,6 +33,7 @@ import { type InkTool } from "../ink/pipeline";
 import { moveSelected, scaleSelected, transformedPoint } from "../ink/selection";
 
 import { pdfPageGeometries, releasePdfDocuments } from "../pdf/document";
+import { withPdfPassword } from "../pdf/password.svelte";
 
 import { withBlockFont } from "../editor/blockFont";
 
@@ -1582,8 +1583,13 @@ export function createSession(env: SessionEnvironment) {
       if (!(await persist())) return;
       busy = true;
       try {
-        const sourcePath = referencePath ?? await pickPdfReference(root);
+        const sourcePath = referencePath ?? await withPdfPassword(
+          () => pickPdfReference(root),
+          password => unlockPdfReference(root, password),
+        );
         if (!sourcePath) {
+          // Also forgets a PDF whose password prompt was cancelled.
+          if (sourcePath === undefined) await unlockPdfReference(root, null);
           if (replacing) status = notice("workspace.noPdfChosen");
           return;
         }
@@ -1623,7 +1629,10 @@ export function createSession(env: SessionEnvironment) {
         if (replacing) void writeCover();
         return true;
       } catch (error) {
-        status = notice("workspace.couldNotImportPDF", { "value1": env.message(error) });
+        const detail = env.message(error);
+        status = detail === "pdf.unlockFailed"
+          ? notice("pdfPassword.unlockFailed")
+          : notice("workspace.couldNotImportPDF", { "value1": detail });
         if (referencePath) throw error;
       } finally {
         busy = false;
