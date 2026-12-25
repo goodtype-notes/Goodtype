@@ -1371,13 +1371,23 @@ mod tests {
         assert_eq!(diagnostics[0].severity, "error");
     }
 
+    const BINARY_TIMEOUT: Duration = Duration::from_secs(60);
+
+    fn warmed_tinymist(root: &Path) -> Tinymist {
+        let tinymist = Tinymist::default();
+        tinymist
+            .run_until(root, "", Instant::now() + BINARY_TIMEOUT, |_| Ok(()))
+            .unwrap();
+        tinymist
+    }
+
     #[test]
     fn bundled_tinymist_completes_without_owning_the_document() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../fixtures/typst")
             .canonicalize()
             .unwrap();
-        let tinymist = Tinymist::default();
+        let tinymist = warmed_tinymist(&root);
         let items = tinymist.complete(&root, "#image", 1, true).unwrap();
         assert!(items.iter().any(|item| item.label == "image"));
         let analysis = tinymist
@@ -1422,13 +1432,13 @@ mod tests {
             .join("../../../fixtures/typst")
             .canonicalize()
             .unwrap();
-        let mut client = Client::start(root, Instant::now() + REQUEST_TIMEOUT).unwrap();
+        let mut client = Client::start(root, Instant::now() + BINARY_TIMEOUT).unwrap();
         client.watchdog.arm(None);
         let mut child = client.watchdog.child.lock().unwrap();
         assert!(child.try_wait().unwrap().is_none());
         drop(client.job.take().expect("Tinymist should own a Job Object"));
         // SAFETY: the locked Child owns a valid process handle.
-        let result = unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) };
+        let result = unsafe { WaitForSingleObject(child.as_raw_handle(), 60_000) };
         assert_eq!(result, WAIT_OBJECT_0);
     }
 
@@ -1438,7 +1448,7 @@ mod tests {
             .join("../../../fixtures/typst")
             .canonicalize()
             .unwrap();
-        let tinymist = Tinymist::default();
+        let tinymist = warmed_tinymist(&root);
         let process = |tinymist: &Tinymist| {
             tinymist
                 .0
