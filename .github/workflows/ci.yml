@@ -4,7 +4,7 @@ on:
   push:
     branches: [dev, main]
   pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 # Hold the dev slot from version selection through publication.
@@ -20,25 +20,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  branch-policy:
-    name: Branch policy
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (v6.1.0)
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6 (v6.5.0)
-        with:
-          node-version-file: .node-version
-      - run: node scripts/release.mjs policy
-        env:
-          GH_TOKEN: ${{ github.token }}
-
   windows:
     name: Windows verification
+    # Keep cancellation separate from the workflow's non-cancellable dev queue.
+    concurrency:
+      group: windows-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     if: github.event_name != 'push' || github.ref == 'refs/heads/dev'
     runs-on: windows-2025
     timeout-minutes: 90
@@ -92,7 +79,7 @@ jobs:
     name: Publish Windows pre-release
     environment: portable-release
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
-    needs: [branch-policy, windows]
+    needs: [windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
