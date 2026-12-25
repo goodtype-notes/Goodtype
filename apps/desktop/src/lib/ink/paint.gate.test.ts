@@ -1,15 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Stroke } from "../model";
+import { patternedOutlinePoints } from "./pattern";
 import { paintOrder } from "./paint";
 
 // The 5,000-stroke gate, for the display layer specifically. The storage side of the
 // gate is covered by `commits_and_reopens_a_five_thousand_stroke_page` in goodtype-core; this is
 // the half that lives in the browser.
 //
-// Timings are deliberately loose. The point is not to pin a number to this machine — it is to
-// fail if the per-stroke cache in `paint.ts` is ever removed, because without it every pen lift
-// and every frame of a selection drag re-derives all five thousand silhouettes, which measured
-// around 45 ms and lands directly in the interaction.
+// Count cache misses directly so runner load cannot affect the gate.
+vi.mock("./pattern", { spy: true });
 
 function page(count: number, strokesPerColour: number): Stroke[] {
   const colours = ["#1e232b", "#4c8df0", "#e5645e"];
@@ -34,17 +33,6 @@ function page(count: number, strokesPerColour: number): Stroke[] {
   }));
 }
 
-function elapsed(run: () => unknown): number {
-  const started = performance.now();
-  run();
-  return performance.now() - started;
-}
-
-/** Fastest of three runs, each on fresh input, so one GC or JIT pause on a shared CI runner does not fail the gate. */
-function fastest(run: (attempt: number) => unknown): number {
-  return Math.min(...[0, 1, 2].map(attempt => elapsed(() => run(attempt))));
-}
-
 describe("five thousand strokes", () => {
   // Writing switches colour by the paragraph, not by the stroke, so colours arrive in runs — and
   // each spatial bucket within a run merges. More nodes allow raster tiles to cull distant ink.
@@ -65,14 +53,17 @@ describe("five thousand strokes", () => {
     const strokes = page(5000, 60);
     paintOrder(strokes, 0.5);
 
-    // Each attempt adds or moves strokes the cache has not seen, so every run does real work.
-    const added = (attempt: number) => [...strokes, { ...strokes[0], id: `added-${attempt}` }];
-    expect(fastest(attempt => paintOrder(added(attempt), 0.5))).toBeLessThan(25);
+    const outline = vi.mocked(patternedOutlinePoints);
+    outline.mockClear();
+    paintOrder([...strokes, { ...strokes[0], id: "added" }], 0.5);
+    expect(outline).toHaveBeenCalledTimes(1);
 
-    const dragged = (attempt: number) => strokes.map((stroke, index) =>
-      index < 3 ? { ...stroke, transform: { ...stroke.transform, translateX: 4 + attempt } } : stroke,
+    outline.mockClear();
+    const dragged = strokes.map((stroke, index) =>
+      index < 3 ? { ...stroke, transform: { ...stroke.transform, translateX: 4 } } : stroke,
     );
-    expect(fastest(attempt => paintOrder(dragged(attempt), 0.5))).toBeLessThan(25);
+    paintOrder(dragged, 0.5);
+    expect(outline).toHaveBeenCalledTimes(3);
   });
 });
 import { paintStrata, installSilhouette } from "./paint";
