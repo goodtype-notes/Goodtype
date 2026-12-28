@@ -1,0 +1,48 @@
+name: Cross-platform smoke
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-smoke:
+    name: ${{ matrix.os }} build smoke
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (v6.1.0)
+        with:
+          # Schedules start on the default branch, main; portability drift shows up on dev first.
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6 (v6.1.1)
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6 (v6.5.0)
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Reuse compiled Rust dependencies between runs; every runner otherwise rebuilds them all.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      # Tinymist Gate 1 currently ships only the pinned Windows x64 sidecar. Tauri otherwise
+      # derives a target-specific external-binary name here and rejects these source-only smoke
+      # builds before Rust is checked. Keep the native sidecar mandatory in Windows verification;
+      # macOS/Linux continue to compile the contained in-process intelligence fallback.
+      - name: Check Rust workspace without the Windows-only Tinymist sidecar
+        run: cargo check --workspace
+        env:
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+      - run: pnpm build

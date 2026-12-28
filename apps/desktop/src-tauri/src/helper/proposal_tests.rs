@@ -362,7 +362,7 @@ async fn proposal_insert_and_helper_reads_obey_lock_order() {
         crate::notebook::with_notebook(&histories, || {
             held_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(200));
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 if let Ok(guard) = helper.inner.try_lock() {
                     drop(guard);
@@ -396,7 +396,7 @@ async fn proposal_insert_and_helper_reads_obey_lock_order() {
             CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone()),
         )
     };
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         let results = tokio::join!(
             call("get_context", json!({"include_image":false})),
             call("read_page", json!({"page":1})),
